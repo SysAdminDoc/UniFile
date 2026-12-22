@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import unicodedata
+import zlib
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -52,9 +53,11 @@ PAGE_CHARS = 8192
 _SHORTEST, _LONGEST = 2000, 3200
 _MOST_ENLARGED = 4
 _PDF_SIDE = 2400
+_TALL = 2.5  # a receipt or a screenshot longer than this many times its width is read in pieces
+_STAMP = 200  # a page that's mostly a picture and has fewer letters than this is a scan with something stamped on it
 _PDF_SCALE = 300 / 72
 _TESSERACT_SECONDS = 120
-_READING = 1  # part of the cache key. Raise it when pages are prepared or put together differently.
+_READING = 2  # part of the cache key. Raise it when pages are prepared or put together differently.
 
 
 class OcrError(Exception):
@@ -158,17 +161,19 @@ class WindowsOcr:
         engine = OcrEngine.try_create_from_language(Language(language))
         if engine is None:
             raise OcrMissing(_no_language("Windows", language))
-        most = OcrEngine.max_image_dimension
+        most, width = OcrEngine.max_image_dimension, image.width
         if max(image.size) > most:
             image = image.copy()
             image.thumbnail((most, most))
+        scale = width / image.width
         bitmap = SoftwareBitmap(BitmapPixelFormat.GRAY8, image.width, image.height)
         bitmap.copy_from_buffer(image.tobytes())
         words = []
         for line in engine.recognize_async(bitmap).get().lines:
             for word in line.words:
                 box = word.bounding_rect
-                words.append(Word(word.text, box.x, box.y + box.height / 2, box.width, box.height))
+                words.append(Word(word.text, *(
+                    scale * value for value in (box.x, box.y + box.height / 2, box.width, box.height))))
         return words
 
 
@@ -337,6 +342,80 @@ def lines_of(words: Iterable[Word]) -> str:
 _PDFIUM = threading.Lock()  # PDFium works for one thread at a time
 
 
+def _is_tall(width: float, height: float) -> bool:
+    return height > _TALL * width
+
+
+def _length_at_once(size: tuple[float, float]) -> float:
+    """Return how long the part of a page is that's read at once."""
+    return 2 * size[0] if _is_tall(*size) else max(size)
+
+
+def _too_wide(size: tuple[float, float], scale: float, least: float) -> None:
+    if size[0] > _TALL * size[1] and scale < least:
+        raise OcrError("The picture is too wide to read.")
+
+
+def _is_scan(page: Any) -> bool:
+    """Tell whether a page of a PDF says more than its own text does."""
+    from pypdfium2 import raw
+    letters = sum(not char.isspace() for char in page.get_textpage().get_text_bounded())
+    if letters >= _STAMP:
+        return False
+    half, covered = page.get_width() * page.get_height() / 2, 0.0
+    for item in page.get_objects():
+        if item.type == raw.FPDF_PAGEOBJ_IMAGE:
+            left, bottom, right, top = item.get_bounds()
+            covered += (right - left) * (top - bottom)
+        if covered >= half or not letters and item.type != raw.FPDF_PAGEOBJ_TEXT:
+            return True
+    return False
+
+
+def _own_pages(path: str, pages: int) -> dict[int, tuple[str, bool]] | None:
+    """The text of the pages of a PDF that aren't scans, and whether each is the last. None when no page is a scan."""
+    try:
+        import pypdfium2
+        from pdfminer.high_level import extract_text
+        with _PDFIUM:
+            document = pypdfium2.PdfDocument(path)
+            try:
+                count = len(document)
+                scans = {number for number in range(min(pages, count)) if _is_scan(document[number])}
+            finally:
+                document.close()
+        if not scans:
+            return None
+        return {number: (extract_text(path, page_numbers=[number]).strip()[:PAGE_CHARS], number + 1 == count)
+                for number in range(min(pages, count)) if number not in scans}
+    except Exception as exc:  # whatever a damaged file sets off. Its text was found, and that has to do.
+        logger.info("Couldn't look for scanned pages: %s", exc)
+        return None
+
+
+def _check_pictures(page: Any) -> None:
+    """Raise when a picture on a page of a PDF is damaged. PDFium draws what's missing in white or gray."""
+    from PIL import Image
+    from pypdfium2 import raw
+    for item in page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE]):
+        left, bottom, right, top = item.get_bounds()
+        if (right - left) * (top - bottom) < page.get_width() * page.get_height() / 100:
+            continue  # a small logo
+        filters = item.get_filters()
+        if filters == ["FlateDecode"]:
+            packed, unpack = io.BytesIO(bytes(item.get_data())[2:]), zlib.decompressobj(-zlib.MAX_WBITS)
+            while not unpack.eof:
+                more = unpack.unconsumed_tail or packed.read(1 << 16)
+                if not more:
+                    raise ValueError("cut off")
+                unpack.decompress(more, 1 << 20)
+        elif filters and filters[-1] in ("DCTDecode", "JPXDecode"):
+            with Image.open(io.BytesIO(item.get_data(decode_simple=True))) as picture:
+                picture.load()
+        else:
+            item.get_bitmap()
+
+
 def _draw_pdf(path: str, number: int) -> tuple[Image, bool]:
     import pypdfium2
     with _PDFIUM:
@@ -344,7 +423,13 @@ def _draw_pdf(path: str, number: int) -> tuple[Image, bool]:
         try:
             document.init_forms()  # draws filled-in form fields too
             page = document[number]
-            scale = min(_PDF_SCALE, _PDF_SIDE / max(page.get_size()))
+            try:
+                _check_pictures(page)
+            except Exception as exc:
+                raise OcrError(f"There's a damaged picture on page {number + 1}.") from exc
+            size = page.get_size()
+            scale = min(_PDF_SCALE, _PDF_SIDE / _length_at_once(size))
+            _too_wide(size, scale, 1)
             return page.render(scale=scale, grayscale=True).to_pil().copy(), number + 1 >= len(document)
         finally:
             document.close()
@@ -361,6 +446,11 @@ def _open_image(path: str, number: int) -> tuple[Image, bool]:
         if number:
             image.seek(number)
         upright = ImageOps.exif_transpose(image)
+        if upright.mode.startswith(("I", "F")):  # more than 8 bits, which would all turn white
+            exact = upright.convert("I").convert("F") if upright.mode != "F" else upright
+            darkest, brightest = exact.getextrema()
+            scale = 255 / (brightest - darkest) if brightest > darkest else 0
+            upright = exact.point(lambda value: value * scale + (255 - brightest * scale))
         if upright.has_transparency_data:
             paper = Image.new("RGBA", upright.size, "white")
             paper.alpha_composite(upright.convert("RGBA"))
@@ -373,6 +463,8 @@ def draw_page(path: str, number: int = 0) -> tuple[Image, bool]:
     from PIL import Image
     try:
         image, last = (_draw_pdf if path.lower().endswith(".pdf") else _open_image)(path, number)
+    except OcrError:
+        raise
     except ImportError as exc:
         raise OcrMissing(f"UniFile can't open this kind of file without the {exc.name} package.") from exc
     except OSError as exc:
@@ -383,8 +475,9 @@ def draw_page(path: str, number: int = 0) -> tuple[Image, bool]:
         raise OcrError("The picture is too large to open.") from exc
     except Exception as exc:  # PdfiumError, and whatever a damaged picture sets off in Pillow
         raise OcrError(f"The file can't be opened: {str(exc).strip().rstrip('.')}.") from exc
-    longest = max(image.size)
+    longest = _length_at_once(image.size)
     side = min(max(longest, min(_SHORTEST, longest * _MOST_ENLARGED)), _LONGEST)
+    _too_wide(image.size, side / longest, 0.5)
     if side != longest:
         size = [max(1, round(length * side / longest)) for length in image.size]
         image = image.resize(size, Image.Resampling.LANCZOS, reducing_gap=2.0)
@@ -482,7 +575,7 @@ def _content(path: str, *, only_known: bool) -> tuple[str, tuple[int, int]]:
 
 # Text -------------------------------------------------------------------------------
 def _scan_text(path: str, pages: int, engine: str, language: str, cancel: Callable[[], bool] | None,
-               only_known: bool) -> FileText:
+               only_known: bool, own: dict[int, tuple[str, bool]] | None = None) -> FileText:
     reader, language = choose(engine, language)
     name = f"{reader.key} {language} {_READING}"
     texts: list[str] = []
@@ -492,14 +585,16 @@ def _scan_text(path: str, pages: int, engine: str, language: str, cancel: Callab
         for number in range(pages):
             if cancel and cancel():
                 raise OcrStopped
-            known = cache.get(file, name, number)
+            known = own.get(number) if own else None
+            if known is None:
+                known = cache.get(file, name, number)
             if known is None:
                 if only_known:
                     raise NotRead("Its text hasn't been read.")
                 image, last = draw_page(path, number)
                 if _stamp(path) != stamp:
                     raise OcrError("The file changed while it was being read.")
-                known = lines_of(_read(reader, image, language))[:PAGE_CHARS], last
+                known = lines_of(_read_page(reader, image, language))[:PAGE_CHARS], last
                 cache.put(file, name, number, *known)
                 fresh = True
             texts.append(known[0])
@@ -508,7 +603,32 @@ def _scan_text(path: str, pages: int, engine: str, language: str, cancel: Callab
                 break
     except OSError as exc:
         raise OcrError(f"The file can't be read: {exc.strerror or exc}.") from exc
-    return FileText("\n\n".join(filter(None, texts)), scan=True, more=not last, fresh=fresh)
+    more = not last or any(len(text) >= PAGE_CHARS for text in texts)
+    return FileText("\n\n".join(filter(None, texts)), scan=True, more=more, fresh=fresh)
+
+
+def _read_page(reader: Engine, image: Image, language: str) -> list[Word]:
+    """Read a page, a long one piece by piece. The pieces overlap, so no line is cut in two."""
+    width, height = image.size
+    if not _is_tall(width, height):
+        return _read(reader, image, language)
+    words: list[Word] = []
+    shared, top = width // 4, 0
+    while True:
+        bottom = min(top + 2 * width, height)
+        first, last = (top + shared / 2 if top else 0), (bottom - shared / 2 if bottom < height else height)
+        above = [word for word in words if word.middle > first - shared]
+        for word in _read(reader, image.crop((0, top, width, bottom)), language):
+            word = word._replace(middle=word.middle + top)
+            # A line right on the border can count for both pieces or for neither, so it's looked for.
+            near = word.height / 2
+            if first - near <= word.middle < last and not any(
+                    abs(other.middle - word.middle) < near and other.left < word.left + word.width
+                    and word.left < other.left + other.width for other in above):
+                words.append(word)
+        if bottom == height:
+            return words
+        top = bottom - shared
 
 
 def _read(reader: Engine, image: Image, language: str) -> list[Word]:
@@ -522,7 +642,7 @@ def _read(reader: Engine, image: Image, language: str) -> list[Word]:
 
 def file_text(path: str, *, pages: int = PAGES, engine: str = "auto", language: str = "",
               cancel: Callable[[], bool] | None = None, only_known: bool = False) -> FileText:
-    """Return the text in a file. A picture, or a PDF without text of its own, is read as a scan.
+    """Return the text in a file. A picture and the pages of a PDF without text of their own are read as scans.
 
     Raises OcrError when there's a scan that can't be read, because "no text" would be the
     wrong answer. ``cancel`` is asked before every page, and OcrStopped is raised when it says
@@ -531,9 +651,10 @@ def file_text(path: str, *, pages: int = PAGES, engine: str = "auto", language: 
     from unifile.engine import extract_file_text, text_limit
     if is_placeholder_file(path):
         raise OcrError("It's only in the cloud, and opening it would download it.")
-    ext = os.path.splitext(path)[1].lower()
+    ext, own = os.path.splitext(path)[1].lower(), None
     if ext not in IMAGE_EXTS:
         text = extract_file_text(path, pages)
-        if text or ext != ".pdf":
+        own = _own_pages(path, pages) if text and ext == ".pdf" else None
+        if own is None and (text or ext != ".pdf"):
             return FileText(text, more=len(text) >= text_limit(pages))
-    return _scan_text(path, pages, engine, language, cancel, only_known)
+    return _scan_text(path, pages, engine, language, cancel, only_known, own)

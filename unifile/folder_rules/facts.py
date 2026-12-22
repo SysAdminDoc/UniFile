@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import zipfile
+import zlib
 from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
@@ -12,6 +13,7 @@ from functools import cached_property
 from typing import Any
 from urllib.parse import urlsplit
 
+from unifile.cloud_storage import is_placeholder_file
 from unifile.folder_rules.receipts import Receipt, read_receipt
 from unifile.folder_rules.tokens import Uncertain
 from unifile.ocr import PAGES, FileText, NotRead, OcrError, file_text
@@ -63,13 +65,16 @@ def split_name(filename: str) -> tuple[str, str]:
     return stem, ext[1:]
 
 
-def _docx_text(path: str) -> str:
+def _docx_text(path: str) -> FileText:
+    if is_placeholder_file(path):
+        raise OcrError("It's only in the cloud, and opening it would download it.")
     try:
         with zipfile.ZipFile(path) as archive, archive.open("word/document.xml") as handle:
-            raw = handle.read(_DOCX_TEXT_LIMIT).decode("utf-8", "replace")
-    except (OSError, KeyError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
-        return ""
-    return re.sub(r"<[^>]+>", "", raw.replace("</w:p>", "\n"))
+            raw = handle.read(_DOCX_TEXT_LIMIT)
+    except (OSError, KeyError, zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError) as exc:
+        raise OcrError("The document can't be opened. It may be damaged or need a password.") from exc
+    text = re.sub(r"<[^>]+>", "", raw.decode("utf-8", "replace").replace("</w:p>", "\n"))
+    return FileText(text, more=len(raw) == _DOCX_TEXT_LIMIT)
 
 
 def _parse_taken(value: Any) -> datetime | None:
@@ -253,7 +258,7 @@ class FileFacts:
 
     def _read_text(self) -> FileText:
         if self._source_ext == "docx":
-            return FileText(_docx_text(self.source))
+            return _docx_text(self.source)
         return file_text(self.source, pages=self.pages, cancel=self._cancel, only_known=self._only_known)
 
     @cached_property

@@ -66,7 +66,7 @@ def extract_file_text(path: str, pages: int = 3) -> str:
     if ext in _TEXT_EXTS:
         try:
             with open(path, encoding='utf-8', errors='replace') as f:
-                return f.read(_CONTENT_READ_LIMIT)
+                return f.read(text_limit(pages))
         except Exception:
             return ''
     if ext == '.pdf':

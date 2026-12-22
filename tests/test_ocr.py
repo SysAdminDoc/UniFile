@@ -2,6 +2,8 @@
 import os
 import random
 import types
+import zipfile
+import zlib
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -12,7 +14,7 @@ from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtWidgets import QApplication
 
 from tests.folder_rules_kit import make_pdf, move, rename, rule
-from tests.scan_kit import forget_everything
+from tests.scan_kit import add_picture, forget_everything
 from unifile import ocr
 from unifile.dialogs import folder_rules as window_module
 from unifile.folder_rules import model
@@ -73,6 +75,34 @@ def test_files_with_text_of_their_own_are_not_scans(scans, tmp_path):
     found = [ocr.file_text(str(tmp_path / name)) for name in ("bill.pdf", "note.txt", "tool.exe")]
     assert [item.text for item in found] == ["Invoice 12", "Invoice 13", ""]
     assert not any(item.scan for item in found) and scans.read_pages == []
+
+
+def test_the_scanned_pages_of_a_pdf_with_text_are_read_too(scans, tmp_path):
+    scan = scans.make("page.png", "Total 33.75")
+    path = tmp_path / "bill.pdf"
+    path.write_bytes(make_pdf("Invoice 12, see the receipt", "", "Scanned with an app",
+                              "A cover letter with plenty to say.\n" * 9))
+    for page in (1, 2, 3):
+        add_picture(path, Image.open(scan), page=page)
+    first = ocr.file_text(str(path), pages=2)
+    assert (first.text, first.scan, first.more) == ("Invoice 12, see the receipt\n\nTotal 33.75", True, True)
+    whole = ocr.file_text(str(path), pages=4)
+    assert whole.text.count("Total 33.75") == 2 and whole.text.endswith("plenty to say.") and not whole.more
+    assert scans.read_pages == ["Total 33.75"] * 2
+
+    path.write_bytes(make_pdf("Invoice 12"))
+    assert ocr.file_text(str(add_picture(path, Image.open(scan), cover=0.3))).text == "Invoice 12"
+
+
+def test_text_that_was_cut_off_is_never_called_complete(scans, tmp_path):
+    (tmp_path / "long.txt").write_text("Total 5.00\n" + "filler\n" * 1500 + "Total 999.00\n", encoding="utf-8")
+    short, long = (ocr.file_text(str(tmp_path / "long.txt"), pages=pages) for pages in (3, 10))
+    assert short.more and "999.00" not in short.text and not long.more and "999.00" in long.text
+
+    path = str(scans.make("long.png", "word " * 2000))
+    for _again in range(2):  # off the picture, then out of the cache
+        found = ocr.file_text(path, pages=10)
+        assert found.more and len(found.text) == ocr.PAGE_CHARS
 
 
 def test_what_cannot_be_read_is_not_called_empty(scans, tmp_path):
@@ -208,6 +238,99 @@ def test_pictures_are_upright_on_white_and_a_good_size(tmp_path):
     assert image.size == (1600, 3200) and image.getpixel((5, 5)) == 255
 
 
+class Stripes:
+    """Reads a picture with a dark stripe for every line. The shade of a stripe says which line it is."""
+    key, label = "stripes", "Stripes"
+
+    def __init__(self):
+        self.sizes = []
+
+    def read(self, image, _language):
+        self.sizes.append(image.size)
+        words, start = [], None
+        column = [*image.crop((image.width // 2, 0, image.width // 2 + 1, image.height)).tobytes(), 255]
+        for row, shade in enumerate(column):
+            if shade < 240 and start is None:
+                start = row
+            elif shade >= 240 and start is not None:
+                middle = (start + row) / 2
+                words.append(ocr.Word(f"{column[int(middle)]}", 10, middle, image.width - 20, row - start))
+                start = None
+        return words
+
+
+@pytest.mark.parametrize("pitch", [30, 31, 37, 50])
+def test_a_long_receipt_is_read_in_pieces_without_losing_a_line(tmp_path, pitch):
+    count = 12_000 // pitch
+    image = Image.new("L", (1000, count * pitch), "white")
+    shades = [number % 200 for number in range(count)]
+    for number, shade in enumerate(shades):
+        image.paste(shade, (0, number * pitch + 5, 1000, number * pitch + 25))
+    image.save(tmp_path / "long.png")
+    drawn, last = ocr.draw_page(str(tmp_path / "long.png"))
+    reader = Stripes()
+    text = ocr.lines_of(ocr._read_page(reader, drawn, "en"))
+    assert last and drawn.width == 1000 and all(height <= 2000 for _width, height in reader.sizes)
+    assert [int(line) for line in text.splitlines() if line] == shades
+
+
+def test_a_till_pdf_is_drawn_large_enough(tmp_path):
+    Image.new("L", (300, 4000), "white").save(tmp_path / "till.pdf", resolution=100)
+    assert ocr.draw_page(str(tmp_path / "till.pdf"))[0].width >= 900
+
+
+def test_a_picture_that_would_be_too_small_to_read_is_not_called_empty(scans, tmp_path):
+    Image.new("L", (9000, 700), "white").save(tmp_path / "wide.png")
+    with pytest.raises(ocr.OcrError, match="too wide"):
+        ocr.file_text(str(tmp_path / "wide.png"))
+
+
+@pytest.mark.parametrize(("mode", "dark", "bright"), [("I;16", 3000, 60_000), ("I;16", 90, 4095), ("F", 0.1, 0.9)])
+def test_pictures_with_more_than_8_bits_keep_their_letters(tmp_path, mode, dark, bright):
+    image = Image.new(mode, (3000, 2000), bright)
+    image.paste(Image.new(mode, (1500, 2000), dark), (0, 0))
+    image.save(tmp_path / "deep.tif")
+    drawn = ocr.draw_page(str(tmp_path / "deep.tif"))[0]
+    assert drawn.getpixel((100, 100)) < 10 and drawn.getpixel((2900, 100)) > 245
+
+
+def test_a_page_with_a_damaged_picture_is_not_called_read(scans, tmp_path):
+    noise = Image.effect_noise((600, 800), 90)
+    for cut in (1.0, 0.6):
+        path = tmp_path / f"{cut}.pdf"
+        path.write_bytes(make_pdf(""))
+        add_picture(path, noise, cut=cut)
+    ocr.draw_page(str(tmp_path / "1.0.pdf"))
+    with pytest.raises(ocr.OcrError, match="damaged picture on page 1"):
+        ocr.draw_page(str(tmp_path / "0.6.pdf"))
+
+    Image.effect_noise((600, 800), 90).convert("RGB").quantize(16).save(tmp_path / "packed.png")
+    document = zlib.compress(noise.tobytes())
+    for part, damaged in ((len(document), False), (len(document) // 2, True)):
+        path = tmp_path / "packed.pdf"
+        path.write_bytes(_flate_pdf(document[:part]))
+        if damaged:
+            with pytest.raises(ocr.OcrError, match="damaged picture"):
+                ocr.draw_page(str(path))
+        else:
+            ocr.draw_page(str(path))
+
+
+def _flate_pdf(data):
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+               b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R "
+               b"/Resources << /XObject << /I 5 0 R >> >> >>",
+               b"<< /Length 29 >>\nstream\nq 600 0 0 800 0 0 cm /I Do Q \nendstream",
+               b"<< /Type /XObject /Subtype /Image /Width 600 /Height 800 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+               b"/Filter /FlateDecode /Length %d >>\nstream\n" % len(data) + data + b"\nendstream"]
+    out, places = b"%PDF-1.4\n", []
+    for number, body in enumerate(objects, 1):
+        places.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    return out + b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % place for place in places) + (
+        b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % len(out))
+
+
 def test_every_page_of_a_tiff_and_one_frame_of_a_gif(scans):
     assert ocr.file_text(str(scans.make("fax.tiff", "One", "Two"))).text == "One\n\nTwo"
     assert ocr.file_text(str(scans.make("cat.gif", "Tail", "Paw"))).text == "Tail"
@@ -253,6 +376,23 @@ def test_scans_are_only_read_when_the_rest_of_the_rule_leaves_it_open(scans, box
     box.run(made)
     assert scans.read_pages == []
     assert box.tree() == (["Bills/photo.png"] if made["match"] == "any" else ["photo.png"])
+
+
+def test_word_files_that_cannot_be_read_are_not_called_empty(box, monkeypatch):
+    path = box.file("letter.docx", "PK damaged")
+    assert "It may be damaged" in problem_of(path)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("word/document.xml", "<w:p>Invoice 12</w:p>" + "x" * 5_000_000)
+    found = FileFacts(str(path), str(box.inbox)).file_text
+    assert found.more and found.text.startswith("Invoice 12")
+    monkeypatch.setattr("unifile.folder_rules.facts.is_placeholder_file", lambda _path: True)
+    assert "only in the cloud" in problem_of(path)
+
+
+def problem_of(path):
+    with pytest.raises(Uncertain) as caught:
+        _ = FileFacts(str(path), str(path.parent)).text
+    return str(caught.value)
 
 
 @pytest.mark.parametrize("op", ["contains", "not_contains"])

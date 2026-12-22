@@ -45,6 +45,25 @@ class Scans:
         return path
 
 
+def add_picture(path, picture, *, page=0, cover=1.0, cut=1.0):
+    """Lay a picture over the lower part of a page of a PDF. With *cut* only that much of its data is there."""
+    import io
+
+    import pypdfium2
+    data = io.BytesIO()
+    picture.save(data, "JPEG", quality=95)
+    document = pypdfium2.PdfDocument(path.read_bytes())
+    sheet = document[page]
+    image = pypdfium2.PdfImage.new(document)
+    image.load_jpeg(io.BytesIO(data.getvalue()[:int(len(data.getvalue()) * cut)]), inline=True, autoclose=True)
+    image.set_matrix(pypdfium2.PdfMatrix().scale(sheet.get_width(), sheet.get_height() * cover))
+    sheet.insert_obj(image)
+    sheet.gen_content()
+    document.save(str(path))
+    document.close()
+    return path
+
+
 def install(folder, monkeypatch):
     """Let the app read scans with the pretend one, and keep its cache inside the test."""
     scans = Scans(folder)
