@@ -38,6 +38,9 @@ All notable changes to UniFile will be documented in this file.
 - The Nexa SDK backend. The package it needs changed and it could no longer load a model. If you had it turned on, UniFile tells you once and uses Ollama.
 
 ### Fixed
+- The main window fits a 1280x800 screen. Options, buttons and column titles that were cut off or on top of each other have their own room, and a short window scrolls instead of squeezing the results to a single row.
+- After a scan, a short window moves down to the results by itself. The overview above them is readable again, and every second row is no longer white in the dark themes.
+- "Scan & Categorize" and other names with "&" show it.
 - The main window said "AI Ready" when Ollama was off or had no model. It shows the real state now, with what to do about it.
 - Scanning a folder turned its HEIC and WebP photos into JPGs, deleted the originals and overwrote any JPG with the same name. Scans don't change files any more, and the two settings behind it are gone.
 - `--dry-run` really moved folders in the Categorize and Smart Rename modes. It moves nothing in any mode now and prints what would go where. The files stay in the list, so you can still apply them.

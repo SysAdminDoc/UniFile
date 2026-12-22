@@ -30,6 +30,7 @@ from unifile.accessibility import ensure_accessible_metadata
 from unifile.cloud_storage import is_placeholder_file
 from unifile.color_extraction import COLOR_SWATCHES, parse_color_query
 from unifile.config import get_active_theme
+from unifile.dialogs.common import scrolling
 from unifile.tagging.library import SearchCancelled, TagLibrary
 from unifile.tagging.models import TAG_COLORS
 from unifile.thumbnail_cache import load_thumbnail_pixmap
@@ -201,7 +202,7 @@ class TagLibraryPanel(QWidget):
         self.lbl_stats = QLabel("")
         self.lbl_stats.setMinimumWidth(260)
         self.lbl_stats.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        top_row.addWidget(self.lbl_stats)
+        top_row.addWidget(self.lbl_stats, 0, Qt.AlignmentFlag.AlignTop)
         h_lay.addLayout(top_row)
 
         action_grid = QGridLayout()
@@ -280,7 +281,6 @@ class TagLibraryPanel(QWidget):
         ns_row.setHorizontalSpacing(6)
         ns_row.setVerticalSpacing(4)
         self.lbl_ns_filter = QLabel("Namespace:")
-        self.lbl_ns_filter.setFixedWidth(70)
         ns_row.addWidget(self.lbl_ns_filter, 0, 0, 1, 2)
         self.cmb_ns_filter = QComboBox()
         self.cmb_ns_filter.addItem("All namespaces")
@@ -377,7 +377,7 @@ class TagLibraryPanel(QWidget):
         ts_row.addWidget(self.btn_tagstudio_export, 1, 1)
         tag_lay.addLayout(ts_row)
 
-        splitter.addWidget(self.tag_panel)
+        splitter.addWidget(scrolling(self.tag_panel))
 
         # ── Right: Entry List + Preview ──────────────────────────────────
         self.entry_panel = QFrame()
@@ -443,7 +443,6 @@ class TagLibraryPanel(QWidget):
         color_row.addWidget(self.lbl_color_search)
         self.btn_color_clear = QPushButton("All")
         self.btn_color_clear.setProperty("class", "toolbar")
-        self.btn_color_clear.setFixedWidth(34)
         self.btn_color_clear.setToolTip("Clear the dominant-color filter")
         self.btn_color_clear.setAccessibleName("Clear dominant color filter")
         self.btn_color_clear.clicked.connect(self._clear_color_swatch)
@@ -540,7 +539,6 @@ class TagLibraryPanel(QWidget):
         self._rating_btns = []
         for star_i in range(5):
             sb = QPushButton("☆")
-            sb.setFixedSize(22, 22)
             sb.setProperty("class", "toolbar")
             sb.clicked.connect(lambda checked, si=star_i: self._set_rating(si + 1))
             rating_row.addWidget(sb)
@@ -560,7 +558,7 @@ class TagLibraryPanel(QWidget):
         db_lay.addLayout(rating_row)
         entry_lay.addWidget(self.detail_bar)
 
-        splitter.addWidget(self.entry_panel)
+        splitter.addWidget(scrolling(self.entry_panel))
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
 
@@ -599,6 +597,7 @@ class TagLibraryPanel(QWidget):
         for previous, current in zip(tab_widgets, tab_widgets[1:], strict=False):
             self.setTabOrder(previous, current)
         self.apply_theme()
+        self._update_stats()
 
     # ── Preview Panel ────────────────────────────────────────────────────
 
@@ -910,7 +909,7 @@ class TagLibraryPanel(QWidget):
             color = COLOR_SWATCHES[name]
             button.setStyleSheet(
                 f"QPushButton#color_swatch {{ background: {color}; "
-                "min-width: 0px; min-height: 0px; max-width: 24px; max-height: 24px; "
+                "min-width: 20px; min-height: 20px; max-width: 20px; max-height: 20px; "
                 "padding: 0px; font-size: 1px; "
                 f"border: 2px solid {theme['border']}; border-radius: 12px; }}"
                 f"QPushButton#color_swatch:hover {{ border-color: {theme['accent']}; }}"

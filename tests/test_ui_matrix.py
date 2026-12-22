@@ -6,8 +6,8 @@ import os
 import tempfile
 
 import pytest
-from PyQt6.QtCore import QPoint, Qt, qInstallMessageHandler
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import QPoint, QPointF, Qt, qInstallMessageHandler
+from PyQt6.QtGui import QFont, QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QAbstractItemView,
@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QScrollArea,
     QTabWidget,
@@ -25,6 +26,7 @@ from PyQt6.QtWidgets import (
 )
 
 from unifile.config import THEMES, _build_theme_qss
+from unifile.models import FileItem
 
 _KNOWN_OFFSCREEN_MESSAGES = (
     "QFontDatabase: Cannot find font directory",
@@ -319,3 +321,93 @@ def test_settings_dialogs_fit_a_720p_screen(qapp, qtbot, monkeypatch, tmp_path, 
             assert child.accessibleName() and child.accessibleDescription(), child
     finally:
         qapp.setStyleSheet(previous)
+
+
+@pytest.fixture
+def main_window(qapp, qtbot, monkeypatch):
+    from unifile.main_window import UniFile
+
+    monkeypatch.setattr("unifile.config._cached_font_size", 13)
+    window = UniFile()
+    qtbot.addWidget(window)
+    window.resize(1280, 800)
+    window.show()
+    return window
+
+
+def _scan_done(window, count=12):
+    window.cmb_op.setCurrentIndex(window.OP_FILES)
+    window._content_stack.setCurrentIndex(0)
+    window._hide_empty_state()
+    window.file_items = []
+    for number in range(count):
+        item = FileItem()
+        item.name = item.display_name = f"photo {number}.jpg"
+        item.full_src = f"C:/photos/{item.name}"
+        item.category = "Images"
+        window.file_items.append(item)
+    window.virtual_tbl.set_items(window.file_items, source_root="C:/photos", category_colors={})
+    window._on_files_scan_done()
+
+
+@pytest.mark.parametrize("theme_name", tuple(THEMES), ids=lambda value: value.lower().replace(" ", "-"))
+def test_nothing_is_cut_in_the_main_window_at_1280_by_800(qapp, main_window, theme_name):
+    window = main_window
+    window._on_theme_changed(theme_name)
+
+    def check(page):
+        for _ in range(3):
+            qapp.processEvents()
+        assert (window.width(), window.height()) == (1280, 800)
+        assert window.minimumSizeHint().width() <= 1280 and window.minimumSizeHint().height() <= 800, page
+        assert not _layout_problems(window), page
+
+    for mode in range(window.cmb_op.count()):
+        window.cmb_op.setCurrentIndex(mode)
+        check(window.cmb_op.itemText(mode))
+    for index in range(1, window._content_stack.count()):
+        window._content_stack.setCurrentIndex(index)
+        check(type(window._content_stack.widget(index)).__name__)
+
+    _scan_done(window)
+    for control in (window.btn_map_toggle, window.btn_events, window.cmb_face_filter, window.prog_panel):
+        control.show()  # everything a scan can add to the page
+    check("after a scan")
+    window._toast_timer.stop()
+    window.lbl_toast.hide()
+    shown = window.grab().toImage()
+    for row in range(2):
+        spot = QPoint(200, window.virtual_tbl.rowViewportPosition(row) + 4)
+        assert shown.pixelColor(window.virtual_tbl.viewport().mapTo(window, spot)).lightness() < 128
+
+
+def test_ampersands_show_in_buttons_and_menus(main_window):
+    main_window.cmb_op.setCurrentIndex(main_window.OP_CAT)
+    texts = [button.text() for button in main_window.findChildren(QAbstractButton)]
+    texts += [action.text() for menu in main_window.findChildren(QMenu) for action in menu.actions()]
+    assert "Scan && Categorize" in texts and "AI && Intelligence" in texts
+    assert not [text for text in texts if " & " in text]
+
+
+def test_results_come_into_view_after_a_scan(qapp, qtbot, main_window):
+    bar = main_window._organizer_scroll.verticalScrollBar()
+    main_window.cmb_op.setCurrentIndex(main_window.OP_FILES)
+    qapp.processEvents()
+    assert bar.value() == 0
+    _scan_done(main_window)
+    qtbot.waitUntil(lambda: bar.value() > 0)
+    assert not main_window.btn_grid_toggle.visibleRegion().isEmpty()
+
+
+def test_the_wheel_does_not_change_a_setting_below_the_pointer(qapp, main_window):
+    main_window.cmb_op.setCurrentIndex(main_window.OP_FILES)
+    qapp.processEvents()
+    source = main_window.cmb_pc_src
+    chosen = source.currentIndex()
+    main_window.txt_pc_src.setFocus()
+    middle = QPointF(source.rect().center())
+    turn = QWheelEvent(middle, source.mapToGlobal(middle), QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton,
+                       Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    qapp.sendEvent(source, turn)
+    assert source.currentIndex() == chosen
+    assert not turn.isAccepted()  # so Qt hands it on to the page

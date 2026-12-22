@@ -495,7 +495,7 @@ class PCCategoryEditorDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_apply_cat = QPushButton("Apply Changes"); btn_apply_cat.clicked.connect(self._apply_edit)
         btn_row.addWidget(btn_apply_cat); btn_row.addStretch()
-        btn_save = QPushButton("Save & Close"); btn_save.setObjectName("btn_save")
+        btn_save = QPushButton("Save && Close"); btn_save.setObjectName("btn_save")
         btn_save.clicked.connect(self._save_close)
         btn_row.addWidget(btn_save)
         rv.addLayout(btn_row)

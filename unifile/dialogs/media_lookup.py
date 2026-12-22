@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -305,10 +306,10 @@ class MediaLookupPanel(QWidget):
         h_lay.addLayout(header_copy)
         h_lay.addStretch()
 
-        self.lbl_status = QLabel("")
+        self.lbl_status = QLabel("Enter a title, then search")
         self.lbl_status.setMinimumWidth(220)
         self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        h_lay.addWidget(self.lbl_status)
+        h_lay.addWidget(self.lbl_status, 0, Qt.AlignmentFlag.AlignTop)
         lay.addWidget(self.header)
 
         # ── Search Bar ────────────────────────────────────────────────────
@@ -359,71 +360,59 @@ class MediaLookupPanel(QWidget):
         # Provider credentials/status
         self.credentials_bar = QFrame()
         self.credentials_bar.setProperty("class", "card")
-        key_lay = QHBoxLayout(self.credentials_bar)
+        key_lay = QGridLayout(self.credentials_bar)
         key_lay.setContentsMargins(16, 10, 16, 10)
         key_lay.setSpacing(8)
 
         self.lbl_key_status = QLabel("")
         self.lbl_key_status.setWordWrap(True)
-        self.lbl_key_status.setMinimumWidth(260)
-        key_lay.addWidget(self.lbl_key_status, 1)
+        key_lay.addWidget(self.lbl_key_status, 0, 0, 1, 4)
 
         self.txt_tmdb_key = QLineEdit()
         self.txt_tmdb_key.setPlaceholderText("TMDb API key")
         self.txt_tmdb_key.setAccessibleName("TMDb API key")
         self.txt_tmdb_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.txt_tmdb_key.setFixedHeight(28)
-        key_lay.addWidget(self.txt_tmdb_key)
+        key_lay.addWidget(self.txt_tmdb_key, 1, 0)
 
         self.txt_omdb_key = QLineEdit()
         self.txt_omdb_key.setPlaceholderText("OMDb API key")
         self.txt_omdb_key.setAccessibleName("OMDb API key")
         self.txt_omdb_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.txt_omdb_key.setFixedHeight(28)
-        key_lay.addWidget(self.txt_omdb_key)
+        key_lay.addWidget(self.txt_omdb_key, 1, 1)
 
         self.txt_tvdb_key = QLineEdit()
         self.txt_tvdb_key.setPlaceholderText("TVDB API key")
         self.txt_tvdb_key.setAccessibleName("TVDB API key")
         self.txt_tvdb_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.txt_tvdb_key.setFixedHeight(28)
-        key_lay.addWidget(self.txt_tvdb_key)
+        key_lay.addWidget(self.txt_tvdb_key, 1, 2)
 
         self.txt_tvdb_pin = QLineEdit()
         self.txt_tvdb_pin.setPlaceholderText("TVDB PIN (optional)")
         self.txt_tvdb_pin.setAccessibleName("TVDB subscriber PIN")
         self.txt_tvdb_pin.setEchoMode(QLineEdit.EchoMode.Password)
-        self.txt_tvdb_pin.setFixedHeight(28)
-        self.txt_tvdb_pin.setFixedWidth(115)
-        key_lay.addWidget(self.txt_tvdb_pin)
+        key_lay.addWidget(self.txt_tvdb_pin, 1, 3)
 
         self.txt_opensubtitles_key = QLineEdit()
         self.txt_opensubtitles_key.setPlaceholderText("OpenSubtitles API key")
         self.txt_opensubtitles_key.setAccessibleName("OpenSubtitles API key")
         self.txt_opensubtitles_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.txt_opensubtitles_key.setFixedHeight(28)
-        self.txt_opensubtitles_key.setFixedWidth(145)
-        key_lay.addWidget(self.txt_opensubtitles_key)
+        key_lay.addWidget(self.txt_opensubtitles_key, 2, 0)
 
         self.txt_opensubtitles_username = QLineEdit()
         self.txt_opensubtitles_username.setPlaceholderText("OpenSubtitles user")
         self.txt_opensubtitles_username.setAccessibleName("OpenSubtitles username")
-        self.txt_opensubtitles_username.setFixedHeight(28)
-        self.txt_opensubtitles_username.setFixedWidth(125)
-        key_lay.addWidget(self.txt_opensubtitles_username)
+        key_lay.addWidget(self.txt_opensubtitles_username, 2, 1)
 
         self.txt_opensubtitles_password = QLineEdit()
         self.txt_opensubtitles_password.setPlaceholderText("OpenSubtitles password")
         self.txt_opensubtitles_password.setAccessibleName("OpenSubtitles password")
         self.txt_opensubtitles_password.setEchoMode(QLineEdit.EchoMode.Password)
-        self.txt_opensubtitles_password.setFixedHeight(28)
-        self.txt_opensubtitles_password.setFixedWidth(125)
-        key_lay.addWidget(self.txt_opensubtitles_password)
+        key_lay.addWidget(self.txt_opensubtitles_password, 2, 2)
 
         self.btn_save_keys = QPushButton("Save Keys")
         self.btn_save_keys.setProperty("class", "toolbar")
         self.btn_save_keys.clicked.connect(self._on_save_api_keys)
-        key_lay.addWidget(self.btn_save_keys)
+        key_lay.addWidget(self.btn_save_keys, 2, 3)
 
         lay.addWidget(self.credentials_bar)
 
@@ -582,7 +571,7 @@ class MediaLookupPanel(QWidget):
         self.btn_save_chapters.setEnabled(False)
         self.btn_save_chapters.clicked.connect(self._on_save_chapters)
         chapter_row.addWidget(self.btn_save_chapters)
-        self.btn_embed_cover = QPushButton("Fetch & Embed Artwork")
+        self.btn_embed_cover = QPushButton("Fetch && Embed Artwork")
         self.btn_embed_cover.setProperty("class", "success")
         self.btn_embed_cover.setAccessibleName("Fetch and embed cover artwork")
         self.btn_embed_cover.setAccessibleDescription(

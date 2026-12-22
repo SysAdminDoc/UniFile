@@ -271,7 +271,7 @@ QSpinBox {{
     font-size: 12px;
 }}
 QSpinBox:hover, QDoubleSpinBox:hover {{ border-color: {t['border_hover']}; }}
-QTableWidget, QTreeWidget, QListWidget {{
+QTableView, QTreeWidget, QListWidget {{
     background-color: {t['input_bg']}; alternate-background-color: {t['bg_alt']};
     color: {t['fg']}; border: 1px solid {t['border']}; border-radius: 12px;
     gridline-color: transparent; font-size: {fs_sm}px; outline: none;

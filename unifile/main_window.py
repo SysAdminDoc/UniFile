@@ -92,6 +92,7 @@ from unifile.dialogs import (
     RuleEditorDialog,
     _FileBrowserDialog,
 )
+from unifile.dialogs.common import scrolling
 from unifile.dialogs_mixin import DialogsMixin
 from unifile.duplicates import ConflictResolver
 from unifile.engine import EventGrouper, RenameTemplateEngine, RuleEngine
@@ -739,7 +740,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         menu_tools.addAction("File Health Monitor...", self._open_file_health)
         menu_tools.addAction("Color Theme...", self._open_theme_picker)
         menu_tools.addSeparator()
-        menu_ai = menu_tools.addMenu("AI & Intelligence")
+        menu_ai = menu_tools.addMenu("AI && Intelligence")
         menu_ai.addAction("AI Providers...", self._open_ai_providers)
         menu_ai.addAction("Provider Health...", self._open_provider_health)
         menu_ai.addAction("Whisper Audio...", self._open_whisper_settings)
@@ -810,7 +811,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
 
         self.btn_scan = QPushButton("Scan")
         self.btn_scan.setProperty("class", "primary")
-        self.btn_scan.setFixedHeight(38)
         self.btn_scan.setDefault(True)
         self.btn_scan.clicked.connect(self._on_scan)
         self.btn_scan.setAccessibleName("Scan")
@@ -819,7 +819,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
 
         self.btn_apply = QPushButton("Apply Changes")
         self.btn_apply.setProperty("class", "apply")
-        self.btn_apply.setFixedHeight(38)
         self.btn_apply.setEnabled(False)
         self.btn_apply.clicked.connect(self._on_apply)
         self.btn_apply.setAccessibleName("Apply Changes")
@@ -827,7 +826,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         primary_actions.addWidget(self.btn_apply)
 
         self.btn_preview = QPushButton("Preview Plan")
-        self.btn_preview.setFixedHeight(38)
         self.btn_preview.setAccessibleName("Preview Plan")
         self.btn_preview.setAccessibleDescription("Review planned file changes before applying them")
         self.btn_preview.clicked.connect(self._show_preview)
@@ -835,7 +833,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         primary_actions.addWidget(self.btn_preview)
 
         self.btn_undo = QPushButton("Undo History")
-        self.btn_undo.setFixedHeight(38)
         self.btn_undo.setAccessibleName("Undo History")
         self.btn_undo.setAccessibleDescription("Review and reverse previous file operations")
         self.btn_undo.clicked.connect(self._show_undo_timeline)
@@ -847,7 +844,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         primary_actions.addWidget(sep_ab)
 
         self.btn_replay = QPushButton("Repeat Last Scan")
-        self.btn_replay.setFixedHeight(32)
         self.btn_replay.setAccessibleName("Repeat Last Scan")
         self.btn_replay.setAccessibleDescription("Run the most recently saved scan configuration")
         self.btn_replay.setToolTip("Replay the last scan configuration")
@@ -859,7 +855,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         secondary_actions.addWidget(self.btn_replay)
 
         self.btn_export = QPushButton("Export CSV")
-        self.btn_export.setFixedHeight(32); self.btn_export.setEnabled(False)
+        self.btn_export.setEnabled(False)
         self.btn_export.setAccessibleName("Export CSV")
         self.btn_export.setAccessibleDescription("Save the current classification plan as a CSV file")
         self.btn_export.setToolTip("Export the classification plan as CSV")
@@ -868,7 +864,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         secondary_actions.addWidget(self.btn_export)
 
         self.btn_export_html = QPushButton("Export HTML")
-        self.btn_export_html.setFixedHeight(32); self.btn_export_html.setEnabled(False)
+        self.btn_export_html.setEnabled(False)
         self.btn_export_html.setAccessibleName("Export HTML")
         self.btn_export_html.setAccessibleDescription("Save the current classification plan as an HTML report")
         self.btn_export_html.setToolTip("Export scan results as a styled HTML report")
@@ -877,7 +873,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         secondary_actions.addWidget(self.btn_export_html)
 
         self.btn_open_dest = QPushButton("Open Folder")
-        self.btn_open_dest.setFixedHeight(32)
         self.btn_open_dest.setAccessibleName("Open Destination Folder")
         self.btn_open_dest.setAccessibleDescription("Open the current destination folder in Explorer")
         self.btn_open_dest.setToolTip("Open the current destination folder in Explorer")
@@ -889,7 +884,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
 
         # Watch Mode toggle (right side of action bar)
         self.btn_watch = QPushButton("Watch Mode")
-        self.btn_watch.setFixedHeight(32)
         self.btn_watch.setCheckable(True)
         self.btn_watch.setAccessibleName("Watch Mode")
         self.btn_watch.setAccessibleDescription("Toggle automatic organization for watched folders")
@@ -1006,7 +1000,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.txt_src.setAccessibleName("Source folder")
         self.txt_src.setAccessibleDescription("Folder to scan and organize")
         row_src.addWidget(self.txt_src, 1)
-        btn_src = QPushButton("Browse"); btn_src.setFixedWidth(84); btn_src.setFixedHeight(32)
+        btn_src = QPushButton("Browse"); btn_src.setFixedWidth(84)
         btn_src.setAccessibleName("Browse source folder")
         btn_src.setAccessibleDescription("Choose the folder to scan")
         btn_src.clicked.connect(self._browse_src)
@@ -1033,7 +1027,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.txt_dst.setAccessibleName("Output folder")
         self.txt_dst.setAccessibleDescription("Destination root for organized folders")
         row_dst.addWidget(self.txt_dst, 1)
-        btn_dst = QPushButton("Browse"); btn_dst.setFixedWidth(84); btn_dst.setFixedHeight(32)
+        btn_dst = QPushButton("Browse"); btn_dst.setFixedWidth(84)
         btn_dst.setAccessibleName("Browse output folder")
         btn_dst.setAccessibleDescription("Choose the destination folder")
         btn_dst.clicked.connect(self._browse_dst)
@@ -1070,7 +1064,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.txt_pc_src.setAccessibleName("PC organizer source folder")
         self.txt_pc_src.setAccessibleDescription("Custom source folder for the PC file organizer")
         row_pc_src.addWidget(self.txt_pc_src, 1)
-        btn_pc_src = QPushButton("Browse"); btn_pc_src.setFixedWidth(84); btn_pc_src.setFixedHeight(32)
+        btn_pc_src = QPushButton("Browse"); btn_pc_src.setFixedWidth(84)
         btn_pc_src.setAccessibleName("Browse PC organizer source")
         btn_pc_src.setAccessibleDescription("Choose the PC organizer source folder")
         btn_pc_src.clicked.connect(self._browse_pc_src)
@@ -1091,7 +1085,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         pc_dst_scroll = QScrollArea()
         pc_dst_scroll.setWidget(self.pc_dst_map_w)
         pc_dst_scroll.setWidgetResizable(True)
-        pc_dst_scroll.setMaximumHeight(180)
+        self._pc_dst_scroll = pc_dst_scroll
         pc_dst_scroll.setStyleSheet("QScrollArea{background:transparent;border:none;}")
         pc_io.addWidget(pc_dst_scroll)
         self._rebuild_pc_dst_map()
@@ -1100,6 +1094,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
 
         # ── Options row (inline with directory panel) ────────────────────
         opts_row = QHBoxLayout(); opts_row.setSpacing(12)
+        files_row = QHBoxLayout(); files_row.setSpacing(12)
 
         self.chk_llm = QCheckBox("Use AI guidance")
         self.chk_llm.setAccessibleName("Use AI guidance")
@@ -1157,7 +1152,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.lbl_type_filter.setStyleSheet(
             f"color: {_t['sidebar_btn_active_fg']}; font-weight: bold; font-size: 11px; background: transparent;")
         self.lbl_type_filter.setVisible(False)
-        opts_row.addWidget(self.lbl_type_filter)
+        files_row.addWidget(self.lbl_type_filter)
         self.cmb_type_filter = QComboBox()
         self.cmb_type_filter.addItems(list(_SCAN_FILTERS.keys()))
         self.cmb_type_filter.setFixedWidth(130)
@@ -1172,21 +1167,20 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.cmb_type_filter.setVisible(False)
         self.cmb_type_filter.setAccessibleName("File type filter")
         self.cmb_type_filter.setAccessibleDescription("Restrict the scan to a specific category of file types")
-        opts_row.addWidget(self.cmb_type_filter)
+        files_row.addWidget(self.cmb_type_filter)
 
         opts_row.addStretch()
+        files_row.addStretch()
 
         # PC mode config buttons
         self.btn_pc_cats = QPushButton("Categories")
-        self.btn_pc_cats.setFixedHeight(28)
         self.btn_pc_cats.setToolTip("Edit PC file categories and extension rules")
         self.btn_pc_cats.setStyleSheet(_SEC_BTN)
         self.btn_pc_cats.setVisible(False)
         self.btn_pc_cats.clicked.connect(self._open_pc_cat_editor)
-        opts_row.addWidget(self.btn_pc_cats)
+        files_row.addWidget(self.btn_pc_cats)
 
         self.btn_photo = QPushButton("Photo Settings")
-        self.btn_photo.setFixedHeight(28)
         self.btn_photo.setToolTip("Configure photo library organization features")
         self.btn_photo.setStyleSheet(
             f"QPushButton {{ font-size: 11px; padding: 2px 10px; background: {_t['selection']};"
@@ -1194,10 +1188,10 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             f"QPushButton:hover {{ background: {_t['btn_hover']}; }}")
         self.btn_photo.setVisible(False)
         self.btn_photo.clicked.connect(self._open_photo_settings)
-        opts_row.addWidget(self.btn_photo)
+        files_row.addWidget(self.btn_photo)
 
         dp_lay.addLayout(opts_row)
-        org_lay.addWidget(dir_panel)
+        dp_lay.addLayout(files_row)
 
         # ══════════════════════════════════════════════════════════════════
         #  MAIN CONTENT BODY (results area)
@@ -1205,7 +1199,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         body = QWidget()
         main = QVBoxLayout(body)
         main.setSpacing(6)
-        main.setContentsMargins(12, 8, 12, 6)
+        main.setContentsMargins(12, 8, 12, 0)
 
         # ── Selection toolbar + filter ───────────────────────────────────
         toolbar = QHBoxLayout(); toolbar.setSpacing(4)
@@ -1221,22 +1215,17 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         btn_uchk.setToolTip("Uncheck highlighted rows"); btn_uchk.clicked.connect(self._uncheck_selected)
         toolbar.addWidget(btn_uchk)
 
-        sep_t = QFrame(); sep_t.setFrameShape(QFrame.Shape.VLine)
-        sep_t.setStyleSheet(f"QFrame{{background-color:{_t['btn_bg']};}}"); sep_t.setFixedHeight(20)
-        toolbar.addWidget(sep_t)
-
         # View toggles
+        view_row = QHBoxLayout(); view_row.setSpacing(4)
         self.btn_grid_toggle = QPushButton("Grid View")
-        self.btn_grid_toggle.setFixedHeight(28)
         self.btn_grid_toggle.setCheckable(True)
         self.btn_grid_toggle.setToolTip("Toggle thumbnail grid view")
         self.btn_grid_toggle.setStyleSheet(_TOGGLE_BTN)
         self.btn_grid_toggle.setVisible(False)
         self.btn_grid_toggle.clicked.connect(self._toggle_grid_view)
-        toolbar.addWidget(self.btn_grid_toggle)
+        view_row.addWidget(self.btn_grid_toggle)
 
         self.btn_map_toggle = QPushButton("Map")
-        self.btn_map_toggle.setFixedHeight(28)
         self.btn_map_toggle.setCheckable(True)
         self.btn_map_toggle.setToolTip("Show geotagged photos on map")
         self.btn_map_toggle.setStyleSheet(
@@ -1246,28 +1235,25 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             f"QPushButton:checked {{ background: {_t['green']}; color: {_t['sidebar_brand']}; }}")
         self.btn_map_toggle.setVisible(False)
         self.btn_map_toggle.clicked.connect(self._toggle_map_view)
-        toolbar.addWidget(self.btn_map_toggle)
+        view_row.addWidget(self.btn_map_toggle)
 
         self.btn_graph_toggle = QPushButton("Graph")
-        self.btn_graph_toggle.setFixedHeight(28)
         self.btn_graph_toggle.setCheckable(True)
         self.btn_graph_toggle.setToolTip("Show file relationship graph")
         self.btn_graph_toggle.setStyleSheet(_TOGGLE_BTN)
         self.btn_graph_toggle.setVisible(False)
         self.btn_graph_toggle.clicked.connect(self._toggle_graph_view)
-        toolbar.addWidget(self.btn_graph_toggle)
+        view_row.addWidget(self.btn_graph_toggle)
 
         self.btn_preview_toggle = QPushButton("File Info")
-        self.btn_preview_toggle.setFixedHeight(28)
         self.btn_preview_toggle.setCheckable(True)
         self.btn_preview_toggle.setToolTip("Toggle file preview panel")
         self.btn_preview_toggle.setStyleSheet(_TOGGLE_BTN)
         self.btn_preview_toggle.setVisible(False)
         self.btn_preview_toggle.clicked.connect(self._toggle_preview_panel)
-        toolbar.addWidget(self.btn_preview_toggle)
+        view_row.addWidget(self.btn_preview_toggle)
 
         self.btn_before_after = QPushButton("Before/After")
-        self.btn_before_after.setFixedHeight(28)
         self.btn_before_after.setToolTip("Show before/after directory comparison")
         self.btn_before_after.setStyleSheet(
             f"QPushButton {{ font-size: 11px; padding: 2px 8px; background: {_t['selection']};"
@@ -1275,10 +1261,9 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             f"QPushButton:hover {{ background: {_t['btn_hover']}; }}")
         self.btn_before_after.setVisible(False)
         self.btn_before_after.clicked.connect(self._show_before_after)
-        toolbar.addWidget(self.btn_before_after)
+        view_row.addWidget(self.btn_before_after)
 
         self.btn_events = QPushButton("Events")
-        self.btn_events.setFixedHeight(28)
         self.btn_events.setToolTip("AI Event Grouping - cluster photos by event")
         self.btn_events.setStyleSheet(
             f"QPushButton {{ font-size: 11px; padding: 2px 8px; background: {_t['selection']};"
@@ -1286,15 +1271,14 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             f"QPushButton:hover {{ background: {_t['btn_hover']}; }}")
         self.btn_events.setVisible(False)
         self.btn_events.clicked.connect(self._show_event_grouping)
-        toolbar.addWidget(self.btn_events)
-
-        toolbar.addStretch()
+        view_row.addWidget(self.btn_events)
+        view_row.addStretch()
 
         # Filter / search
         self.txt_search = QLineEdit()
         self.txt_search.setClearButtonEnabled(True)
         self.txt_search.setPlaceholderText("Filter… ext:pdf cat:Documents name:invoice size:>1mb")
-        self.txt_search.setFixedWidth(300)
+        self.txt_search.setMinimumWidth(160)
         self.txt_search.textChanged.connect(self._apply_filter)
         self.txt_search.returnPressed.connect(self._search_save_history)
         self.txt_search.textEdited.connect(self._on_search_text_edited)
@@ -1309,7 +1293,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self._history_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self._history_completer.setFilterMode(Qt.MatchFlag.MatchContains)
         self.txt_search.setCompleter(self._history_completer)
-        toolbar.addWidget(self.txt_search)
+        toolbar.addWidget(self.txt_search, 1)
 
         lbl_cf = QLabel("Confidence floor")
         self._themed_lbl_cf = lbl_cf
@@ -1335,16 +1319,18 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.cmb_face_filter.addItem("All Persons")
         self.cmb_face_filter.currentTextChanged.connect(self._apply_filter)
         self.cmb_face_filter.hide()
-        toolbar.addWidget(self.cmb_face_filter)
+        view_row.addWidget(self.cmb_face_filter)
 
         main.addLayout(toolbar)
+        main.addLayout(view_row)
 
         # ── Scan Results Dashboard ───────────────────────────────────────
-        self.dashboard_panel = QWidget()
+        self.dashboard_panel = QFrame()
+        self.dashboard_panel.setObjectName("dashboard_panel")
         self.dashboard_panel.setStyleSheet(
-            f"background: {_t['header_bg']}; border: 1px solid {_t['border']}; border-radius: 14px; padding: 6px;"
+            f"QFrame#dashboard_panel {{ background: {_t['header_bg']}; border: 1px solid {_t['border']}; "
+            "border-radius: 14px; }"
         )
-        self.dashboard_panel.setFixedHeight(82)
         self.dashboard_panel.hide()
         dash_lay = QVBoxLayout(self.dashboard_panel)
         dash_lay.setContentsMargins(12, 8, 12, 8); dash_lay.setSpacing(4)
@@ -1385,7 +1371,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         dash_top.addWidget(self.btn_dash_health)
         btn_hide_dash = QPushButton("Hide overview")
         self._themed_btn_hide_dash = btn_hide_dash
-        btn_hide_dash.setFixedHeight(28)
         btn_hide_dash.setStyleSheet(f"QPushButton{{font-size:10px;color:{_t['muted']};background:{_t['sidebar_brand']};"
                                      f"border:1px solid {_t['border']};border-radius:3px}}"
                                      f"QPushButton:hover{{color:{_t['fg']}}}")
@@ -1472,6 +1457,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.preview_panel.hide()
         self._content_splitter.addWidget(self.preview_panel)
         self._content_splitter.setSizes([800, 300])
+        self._content_splitter.setMinimumHeight(230)
         main.addWidget(self._content_splitter, 1)
 
         # ── System Tray (for Watch Mode) ─────────────────────────────────
@@ -1550,7 +1536,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             f"color: {_t['fg_bright']}; font-size: 13px; font-weight: bold;"
             f"padding: 12px 20px; border-radius: 12px;"
             f"border: 1px solid {_t['border']}; }}")
-        self.lbl_toast.setFixedHeight(50)
         self.lbl_toast.hide()
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
@@ -1607,7 +1592,18 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         prog_bottom.addWidget(self.lbl_prog_speed)
         prog_layout.addLayout(prog_bottom)
 
-        main.addWidget(self.prog_panel)
+        setup_and_results = QVBoxLayout()
+        setup_and_results.setSpacing(0)
+        setup_and_results.setContentsMargins(0, 0, 0, 0)
+        setup_and_results.addWidget(dir_panel)
+        setup_and_results.addWidget(body, 1)
+        self._organizer_scroll = scrolling(setup_and_results)
+        org_lay.addWidget(self._organizer_scroll, 1)
+
+        foot = QVBoxLayout()
+        foot.setContentsMargins(12, 0, 12, 6)
+        foot.addWidget(self.prog_panel)
+        org_lay.addLayout(foot)
 
         # ── Console Log (collapsible) ────────────────────────────────────
         self.log_container = QWidget()
@@ -1647,9 +1643,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             f"font-size: 11px; border: 1px solid {_t['border']}; border-radius: 4px; padding: 4px; }}")
         self.txt_log.setVisible(False)
         log_outer.addWidget(self.txt_log)
-        main.addWidget(self.log_container)
-
-        org_lay.addWidget(body, 1)
+        foot.addWidget(self.log_container)
 
         self._content_stack.addWidget(organizer_page)   # index 0
 
@@ -1747,7 +1741,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                 "preview": "Preview Changes",
                 "open": "Open Source",
                 "hint": "Scan archive folders, review the strongest project-file match, then rename only the folders you trust.",
-                "search": "Filter source names, destinations, or statuses…",
+                "search": "Filter names or statuses…",
                 "empty_title": "Choose a source folder to scan",
                 "empty_detail": "UniFile will inspect folders, propose clearer names, and keep everything reviewable before you rename anything.",
                 "next": "Browse a source folder, scan for candidates, preview the rename plan, then apply the final set."
@@ -1761,7 +1755,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                 "preview": "Preview Destinations",
                 "open": "Open Output",
                 "hint": "Build a category plan from folders, review uncertain matches, then move approved items into clean destinations.",
-                "search": "Filter by folder, category, confidence, or method…",
+                "search": "Filter folders or categories…",
                 "empty_title": "Select a source and output folder",
                 "empty_detail": "You’ll get a categorized move plan first, then decide what should actually be applied.",
                 "next": "Choose a source and output root, scan to build the move plan, then apply only the rows you keep checked."
@@ -1775,7 +1769,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                 "preview": "Preview Destinations",
                 "open": "Open Output",
                 "hint": "Combine categorization and rename cleanup in one pass, then review both structure and naming before apply.",
-                "search": "Filter renamed folders, categories, confidence, or methods…",
+                "search": "Filter folders or categories…",
                 "empty_title": "Select a source and output folder",
                 "empty_detail": "UniFile can categorize folders, clean up awkward names, and show the full move plan before anything changes.",
                 "next": "Set the source and output folders, scan to generate the combined plan, then preview the final structure."
@@ -1789,7 +1783,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                 "preview": "Preview Moves",
                 "open": "Open Output",
                 "hint": "Scan loose files, tune the confidence floor or filters, then apply a calmer destination plan with duplicates in view.",
-                "search": "Filter names, folders, categories, tags, or methods… (ext: cat: dir: tag:)",
+                "search": "Filter results, or use ext: cat: dir: tag:",
                 "empty_title": "Choose a file source to scan",
                 "empty_detail": "UniFile will map loose files into category destinations, flag uncertain matches, and keep the plan reviewable.",
                 "next": "Pick a source folder, scan to classify files, review confidence and filters, then apply the checked rows."
@@ -1821,7 +1815,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         )
         if hasattr(self, 'lbl_action_hint'):
             self.lbl_action_hint.setText(copy["hint"])
-        self.btn_scan.setText(translate(copy["scan"]))
+        self.btn_scan.setText(translate(copy["scan"]).replace("&", "&&"))
         self.btn_apply.setText(translate(copy["apply"]))
         self.btn_preview.setText(translate(copy["preview"]))
         self.btn_open_dest.setText(translate(copy["open"]))
@@ -2803,7 +2797,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
             header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
             for column, width in ((0, 40), (1, 48), (2, 180), (4, 30),
-                                  (5, 100), (7, 70), (8, 45), (9, 80), (10, 60)):
+                                  (5, 100), (7, 70), (8, 60), (9, 80), (10, 70)):
                 self.virtual_tbl.setColumnWidth(column, width)
             self.virtual_tbl.verticalHeader().setDefaultSectionSize(40)
             return
@@ -2815,13 +2809,22 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.tbl.setColumnWidth(0,40); self.tbl.setColumnWidth(1,48)
         self.tbl.setColumnWidth(2,180)
         self.tbl.setColumnWidth(4,30); self.tbl.setColumnWidth(5,100)
-        self.tbl.setColumnWidth(7,70); self.tbl.setColumnWidth(8,45)
-        self.tbl.setColumnWidth(9,80); self.tbl.setColumnWidth(10,60)
+        self.tbl.setColumnWidth(7,70); self.tbl.setColumnWidth(8,60)
+        self.tbl.setColumnWidth(9,80); self.tbl.setColumnWidth(10,70)
         self.tbl.verticalHeader().setDefaultSectionSize(40)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        if hasattr(self, '_pc_dst_scroll'):
+            # What's left of the height once everything else has its room.
+            self._pc_dst_scroll.setFixedHeight(min(180, max(66, (self.height() - 740) // 4)))
+            for badge in (self.lbl_workspace_trust, self.lbl_workspace_guard):
+                badge.setVisible(self.height() >= 1080)
         self._position_table_overlays()
+
+    def _show_results(self):
+        """In a short window, bring the results up from below the setup."""
+        self._organizer_scroll.verticalScrollBar().setValue(self._themed_dir_panel.height())
 
     def _update_phase(self, phase_label: str, method_label: str):
         """Called when a worker transitions to a new processing phase."""
@@ -2923,10 +2926,10 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
     def _show_scan_toast(self, text, duration_ms=6000):
         """Show a toast banner overlaid on the table and flash the taskbar."""
         self.lbl_toast.setText(text)
-        self.lbl_toast.adjustSize()
         tw = self.tbl.viewport().width()
-        toast_w = min(tw - 40, self.lbl_toast.sizeHint().width() + 40)
-        self.lbl_toast.setFixedWidth(toast_w)
+        text_w = self.lbl_toast.fontMetrics().horizontalAdvance(text)
+        toast_w = min(tw - 40, text_w + 60)
+        self.lbl_toast.setFixedSize(toast_w, max(50, self.lbl_toast.heightForWidth(toast_w)))
         self.lbl_toast.move((tw - toast_w) // 2, 12)
         self.lbl_toast.raise_()
         self.lbl_toast.show()

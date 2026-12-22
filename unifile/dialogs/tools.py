@@ -934,7 +934,7 @@ class PluginManagerDialog(QDialog):
         self.btn_script_save.setProperty("class", "toolbar")
         self.btn_script_save.clicked.connect(self._save_workflow_script)
         editor_controls.addWidget(self.btn_script_save)
-        self.btn_script_trust = QPushButton("Trust & Enable")
+        self.btn_script_trust = QPushButton("Trust && Enable")
         self.btn_script_trust.setProperty("class", "toolbar")
         self.btn_script_trust.clicked.connect(self._trust_workflow_script)
         editor_controls.addWidget(self.btn_script_trust)

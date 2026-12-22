@@ -1,19 +1,54 @@
 """Shared dialog UI helpers."""
 
-from PyQt6.QtCore import QThread
-from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QLayout, QScrollArea, QVBoxLayout, QWidget
+from PyQt6.QtCore import QEvent, QSize, Qt, QThread
+from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QComboBox,
+    QFrame,
+    QLabel,
+    QLayout,
+    QScrollArea,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
 
 _jobs: list[QThread] = []
 
 
-def scrolling(content: QLayout) -> QScrollArea:
-    """Put a layout in a pane that scrolls when the window is too small for it."""
-    page = QWidget()
-    page.setLayout(content)
-    area = QScrollArea()
+class _Pane(QScrollArea):
+    def quiet_wheel(self) -> None:
+        """Scroll the pane, not the value of a control the pointer happens to be over."""
+        for kind in (QComboBox, QAbstractSpinBox, QSlider):
+            for control in self.widget().findChildren(kind):
+                if control.focusPolicy() == Qt.FocusPolicy.WheelFocus:
+                    control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                control.installEventFilter(self)
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.Wheel and watched is not self.widget() and not watched.hasFocus():
+            event.ignore()
+            return True
+        return super().eventFilter(watched, event)
+
+    def minimumSizeHint(self) -> QSize:
+        wide = self.widget().minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width()
+        return QSize(wide, super().minimumSizeHint().height())
+
+
+def scrolling(content: QLayout | QWidget) -> QScrollArea:
+    """Put a layout or widget in a pane that scrolls when the window is too short for it."""
+    if isinstance(content, QLayout):
+        page = QWidget()
+        page.setLayout(content)
+    else:
+        page = content
+    area = _Pane()
     area.setWidgetResizable(True)
     area.setFrameShape(QFrame.Shape.NoFrame)
     area.setWidget(page)
+    area.quiet_wheel()
     return area
 
 

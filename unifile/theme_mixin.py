@@ -233,7 +233,8 @@ class ThemeMixin:
         # ── Dashboard ────────────────────────────────────────────────────
         if hasattr(self, 'dashboard_panel'):
             self.dashboard_panel.setStyleSheet(
-                f"background: {t['header_bg']}; border: 1px solid {t['border']}; border-radius: 14px; padding: 6px;")
+                f"QFrame#dashboard_panel {{ background: {t['header_bg']}; border: 1px solid {t['border']}; "
+                "border-radius: 14px; }")
         if hasattr(self, 'lbl_dash_kicker'):
             self.lbl_dash_kicker.setStyleSheet(
                 f"color: {t['muted']}; font-size: 10px; font-weight: 700; letter-spacing: 1.3px;")

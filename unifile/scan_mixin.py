@@ -205,6 +205,7 @@ class ScanMixin:
         else:
             pending = sum(1 for it in self.aep_items if it.selected and it.status == "Pending")
         self.btn_apply.setEnabled(pending > 0)
+        QTimer.singleShot(0, self._show_results)
 
     # Throttle for per-file status label updates so we don't spam the UI thread
     # when scanning tens of thousands of files. 100 ms is the empirical sweet
