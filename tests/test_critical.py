@@ -4,6 +4,7 @@ Scope: hit the golden-path API of each module end-to-end using tmp_path
 fixtures so no network, Ollama, or GUI is required.
 """
 import os
+import shutil
 import sqlite3
 import tempfile
 import types
@@ -390,3 +391,49 @@ def test_scan_broken_files_flags_invalid_jpeg(tmp_path):
     paths = {r.path for r in results}
     assert str(bad) in paths
     assert str(good) not in paths
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shortcuts")
+def test_a_shortcut_windows_can_still_follow_is_not_broken(tmp_path, monkeypatch):
+    from unifile import cleanup
+    pytest.importorskip("win32com.shell")
+    links, there, old = tmp_path / "links", tmp_path / "there", tmp_path / "old place"
+    for folder in (links, there, tmp_path / "Sorted", old / "app"):
+        folder.mkdir(parents=True)
+    for name in ("renamed", "moved", "deleted", "deleted later"):
+        (there / f"{name}.txt").write_text(name * 50, encoding="utf-8")
+        _shortcut(links / f"{name}.lnk", there / f"{name}.txt")
+    _shortcut(links / "variable.lnk", "%NoSuchVariable%\\app.exe")
+    (old / "app" / "tool.txt").write_text("x", encoding="utf-8")
+    _shortcut(old / "tool.lnk", old / "app" / "tool.txt")
+    before = {path: path.read_bytes() for path in links.iterdir()}
+    os.rename(there / "renamed.txt", there / "another name entirely.txt")
+    os.rename(there / "moved.txt", tmp_path / "Sorted" / "moved.txt")
+    os.rename(there / "deleted later.txt", tmp_path / "Sorted" / "deleted later.txt")
+    os.remove(there / "deleted.txt")
+    shutil.copytree(old, tmp_path / "new place")
+    shutil.rmtree(old)
+    monkeypatch.setattr(cleanup, "is_protected", lambda _path: False)
+
+    def broken(folder):
+        return [os.path.basename(item.path) for item in cleanup.scan_orphaned_shortcuts(str(folder))]
+
+    assert broken(links) == ["deleted.lnk"] and broken(tmp_path / "new place") == []
+    assert {path: path.read_bytes() for path in links.iterdir()} == before
+    os.remove(tmp_path / "Sorted" / "deleted later.txt")
+    assert broken(links) == ["deleted later.lnk", "deleted.lnk"]
+
+
+def test_a_file_that_changed_since_the_cleanup_scan_stays(tmp_path, monkeypatch):
+    from unifile import cleanup
+
+    monkeypatch.setattr(cleanup, "is_protected", lambda _path: False)
+    for name in ("notes.bak", "old.bak"):
+        (tmp_path / name).write_text("old", encoding="utf-8")
+    items = cleanup.scan_temp_files(str(tmp_path))
+    assert len(items) == 2
+    (tmp_path / "notes.bak").write_text("something new", encoding="utf-8")
+    said = []
+    assert cleanup.delete_items(items, use_trash=False, progress_cb=said.append)[:2] == (1, 1)
+    assert os.listdir(tmp_path) == ["notes.bak"]
+    assert any("It changed since the scan." in line for line in said)

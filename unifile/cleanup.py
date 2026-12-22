@@ -481,6 +481,9 @@ def scan_duplicate_folders(root: str, *, depth: int = 3,
 
 # ── Orphaned Shortcut Scanner (Windows) ──────────────────────────────────────
 
+_VARIABLE = re.compile(r"%[^%\\]+%")
+
+
 def scan_orphaned_shortcuts(root: str, *, depth: int = 99,
                             progress_cb: Callable = None, item_cb: Callable = None,
                             skipped: Skipped | None = None) -> list[CleanupItem]:
@@ -509,18 +512,28 @@ def _missing_target(shortcut: str, drives: dict[str, bool]) -> str:
     *drives* remembers which are there, since an offline server takes seconds to not answer.
     """
     targets = _shortcut_targets(shortcut)
-    for target in targets:
-        drive = os.path.splitdrive(target)[0] + os.sep
-        if drive not in drives:
-            drives[drive] = _is_fixed(drive)
-        # Windows cuts off targets that are too long for a shortcut.
-        if not drives[drive] or len(target) >= 259 or not is_gone(target):
-            return ""
-    return targets[0] if targets else ""
+    if not targets or not all(_surely_missing(target, drives) for target in targets):
+        return ""
+    # A double click still finds a target that was renamed, moved, or copied along with its shortcut.
+    found = _shortcut_targets(shortcut, resolve=True)
+    return targets[0] if found and all(_surely_missing(target, drives) for target in found) else ""
 
 
-def _shortcut_targets(shortcut: str) -> list[str]:
-    """Where a .lnk leads, as it's written down and as Windows finds it. Empty when it isn't a file."""
+def _surely_missing(target: str, drives: dict[str, bool]) -> bool:
+    # Windows cuts off targets that are too long for a shortcut, and a variable can be known to another user.
+    if len(target) >= 259 or _VARIABLE.search(target):
+        return False
+    drive = os.path.splitdrive(target)[0] + os.sep
+    if drive not in drives:
+        drives[drive] = _is_fixed(drive)
+    return drives[drive] and is_gone(target)
+
+
+def _shortcut_targets(shortcut: str, *, resolve: bool = False) -> list[str]:
+    """Where a .lnk leads, as it's written down and as Windows finds it. Empty when it isn't a file.
+
+    With *resolve*, Windows also looks for what was renamed or moved. It never changes the shortcut.
+    """
     if sys.platform != 'win32':
         return []
     try:
@@ -534,6 +547,12 @@ def _shortcut_targets(shortcut: str) -> list[str]:
         link = pythoncom.CoCreateInstance(
             shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
         link.QueryInterface(pythoncom.IID_IPersistFile).Load(shortcut)
+        if resolve:
+            no_window, no_saving, no_guessing, two_seconds = 0x1, 0x8, 0x10, 2000 << 16
+            try:
+                link.Resolve(0, no_window | no_saving | no_guessing | two_seconds)
+            except pythoncom.com_error:
+                pass  # Windows didn't find it either
         found = [os.path.expandvars(link.GetPath(how)[0]) for how in (shell.SLGP_RAWPATH, 0)]
     except pythoncom.com_error:  # not a real shortcut
         return []
@@ -666,10 +685,14 @@ def _still_empty(folder: str) -> bool:
 def _check_again(item: CleanupItem) -> None:
     """Raise StepError when what the scan said about *item* isn't so any more."""
     try:
+        info = os.lstat(item.path)
         if item.category == "empty_folder" and not _still_empty(item.path):
             raise StepError("There's something in it now.")
-        if item.category == "empty_file" and os.lstat(item.path).st_size:
+        if item.category == "empty_file" and info.st_size:
             raise StepError("There's something in it now.")
+        if item.category != "empty_folder" and item.modified and (info.st_size, info.st_mtime) != (
+                item.size, item.modified):
+            raise StepError("It changed since the scan.")
         if item.category == "orphaned_shortcut" and not _missing_target(item.path, {}):
             raise StepError("It may work again.")
     except OSError as exc:

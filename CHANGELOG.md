@@ -102,6 +102,10 @@ All notable changes to UniFile will be documented in this file.
 - An empty folder that got a file after the scan isn't removed by Cleanup.
 - The archive index downloaded archives that were only in the cloud. It leaves them alone now and indexes them once they're on your PC.
 - An archive that couldn't be read once was never tried again until it changed. Now it's read again on the next scan.
+- Cleanup no longer lists a shortcut as broken when Windows can still find what it leads to after a move or a new name.
+- Cleanup leaves a file alone that changed since the scan.
+- `unifile watch` stops sorting when another drive takes the place of the one you're watching, and says so. Giving a folder a capital letter doesn't make the files in it new.
+- A folder with an installed app in it is no longer moved because there's a project file next to the app.
 - A damaged RAR, 7z or tar file was indexed as if it were empty or complete. The archive index shows an error for it now and tries again next time.
 
 ## [v9.3.34] - Roadmap Drain
