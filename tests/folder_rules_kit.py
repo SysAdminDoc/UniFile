@@ -66,6 +66,7 @@ class Box:
     def zip(self, name, members, *, mark="", folder=None):
         """Put a ZIP in the folder. *mark* is what Windows notes on it when it's a download."""
         path = (folder or self.inbox) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             for member, text in members.items():
                 archive.writestr(member, text)

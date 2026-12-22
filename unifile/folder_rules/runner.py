@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from collections import Counter
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 
 from unifile.config import is_protected
@@ -57,12 +59,24 @@ class UndoResult:
         return text
 
 
+class _Changed(fileops.StepError):
+    """A file isn't what it was when the plan was made, so nothing more happens to it for now."""
+
+
 def _unchanged(plan: FilePlan) -> bool:
     try:
         info = os.lstat(plan.path)
     except OSError:
         return False
     return (info.st_size, info.st_mtime_ns) == (plan.size, plan.mtime)
+
+
+def _check_same(path: str, size: int, mtime: int, *, moved: bool = False) -> None:
+    """Refuse to recycle a file that was written to since the plan. Some drives round the date of a moved one."""
+    with suppress(OSError):  # one that's gone gets a message of its own
+        info = os.lstat(path)
+        if info.st_size != size or abs(info.st_mtime_ns - mtime) > (2_000_000_000 if moved else 0):
+            raise _Changed("The file changed in the meantime, so it was kept.")
 
 
 def _perform(step: Step) -> str:
@@ -96,7 +110,7 @@ def _already_there(new: str, old: str) -> bool:
 def _extract(step: Step, activity: Activity, result: RunResult, origin: str) -> str:
     """Put the content of an archive into a folder, all of it or nothing. Returns a note for the log."""
     names = {"origin": origin, "rule": step.rule, "rule_key": step.rule_key}
-    made: list[tuple[int, str]] = []
+    made: dict[str, int | None] = {}
     placed: list[tuple[int, str, str, os.stat_result]] = []
     there = 0
 
@@ -109,8 +123,10 @@ def _extract(step: Step, activity: Activity, result: RunResult, origin: str) -> 
                 folder = os.path.normpath(os.path.join(step.dst, os.path.relpath(parent, staged)))
                 if os.path.isdir(folder) and is_protected(folder):
                     raise fileops.StepError(f"Files would go into a protected location: {folder}")
-                for new in fileops.make_folders(folder):
-                    made.append((activity.add_step(result.run_id, op="mkdir", src=new, status="done", **names), new))
+                new_folders = fileops.make_folders(folder)
+                made.update(dict.fromkeys(new_folders))
+                for new in new_folders:
+                    made[new] = activity.add_step(result.run_id, op="mkdir", src=new, status="done", **names)
                 for name in sorted(files):
                     new, wanted = os.path.join(parent, name), os.path.join(folder, name)
                     if _already_there(new, wanted):
@@ -125,18 +141,17 @@ def _extract(step: Step, activity: Activity, result: RunResult, origin: str) -> 
                                    new, path, info))
                     fileops.move_file(new, path)
                     activity.finish_step(placed[-1][0], "done")
-        except (OSError, fileops.StepError) as exc:
+        except (OSError, sqlite3.Error, fileops.StepError) as exc:
             for step_id, new, path, _info in reversed(placed):
-                try:
+                with suppress(fileops.StepError, sqlite3.Error):  # it stays in the log, so undo can still take it away
                     if not os.path.lexists(new):
                         fileops.move_file(path, new)
                     activity.drop_step(step_id)
-                except fileops.StepError:
-                    pass  # it stays in the log, so undo can still take it away
-            for step_id, folder in reversed(made):
+            for folder in reversed(made):
                 _remove_if_empty(folder)
-                if not os.path.isdir(folder):
-                    activity.drop_step(step_id)
+                if made[folder] is not None and not os.path.isdir(folder):
+                    with suppress(sqlite3.Error):
+                        activity.drop_step(made[folder])
             if isinstance(exc, OSError):
                 fileops._raise_readable(exc, step.src)
             raise
@@ -175,6 +190,7 @@ def run_plan(plan: FolderPlan, activity: Activity, *, trigger: str = "you", only
 def _run_file(item: FilePlan, activity: Activity, result: RunResult, trigger: str) -> None:
     run_id = result.run_id
     final: str | None = item.path
+    size, mtime = item.size, item.mtime
     context = {"origin": item.path, "size": item.size, "mtime": item.mtime}
     if trigger == AUTO and activity.hops(item.path) >= MAX_HOPS:
         message = "Stopped: rules keep sending this file around in a circle."
@@ -191,7 +207,10 @@ def _run_file(item: FilePlan, activity: Activity, result: RunResult, trigger: st
             if step.dst and step.op != "extract":
                 for folder in fileops.make_folders(os.path.dirname(step.dst)):
                     activity.add_step(run_id, op="mkdir", src=folder, status="done", **names, **context)
+            if step.op == "recycle":  # what was copied or packed before is only a copy of what was there then
+                _check_same(step.src, size, mtime, moved=step.src != item.path)
             if step.replace and os.path.lexists(step.dst):
+                _check_same(step.dst, step.old_size, step.old_mtime)
                 old = os.lstat(step.dst)  # undo looks for this file in the Recycle Bin, not for the new one
                 step_id = activity.add_step(run_id, op="recycle", src=step.dst, origin=item.path, size=old.st_size,
                                             mtime=old.st_mtime_ns, **names)
@@ -203,10 +222,12 @@ def _run_file(item: FilePlan, activity: Activity, result: RunResult, trigger: st
         except fileops.StepError as exc:
             # A file that moved already isn't in the folder any more, so it can't wait there.
             away = fileops.missing_drive(step.dst) if step.dst and final == item.path else ""
-            if away or isinstance(exc, fileops.FileBusy):
+            if away or isinstance(exc, (fileops.FileBusy, _Changed)):
                 activity.drop_step(step_id)
                 if away:
                     result.waiting.append((item.path, away))
+                elif isinstance(exc, _Changed):
+                    result.changed.append(item.path)
                 else:
                     result.busy.append(item.path)
             else:
@@ -238,6 +259,10 @@ def _run_file(item: FilePlan, activity: Activity, result: RunResult, trigger: st
             final = None
         elif step.op == "notify":
             result.notices.append(step.text)
+        elif step.op == "run":
+            with suppress(OSError):  # what the program did to the file is part of the rule
+                info = os.lstat(step.src)
+                size, mtime = info.st_size, info.st_mtime_ns
     if final:
         activity.mark_handled(result.set_id, final, item.rule_keys, item.size, item.mtime)
     result.done += 1

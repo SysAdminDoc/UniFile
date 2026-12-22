@@ -1,6 +1,7 @@
 """Folder rules: matching, templates, planning, running, undo and watching."""
 import json
 import os
+import sqlite3
 import tarfile
 import time
 import zipfile
@@ -865,15 +866,31 @@ FULL = os.path.abspath(os.sep)
     (rule(ANY, move("{unknown}")), "isn't a tag UniFile knows"),
     (rule(ANY, move("{archive}")), None),
     (rule([("name", "is", "{list:nope}")], move("{archive}")), None),
+    (rule([("name", "is", "{list:full}")], move("A")), "only works with"),
+    (rule([("name", "contains", "x {Full}")], move("A")), "only works with"),
+    (rule([("name", "one_of", "x, {full}")], move("A")), "{list:name}"),
+    (rule([("name", "one_of", "{list:full")], move("A")), "{list:name}"),
+    (rule([("name", "one_of", "{lists: full}")], move("A")), "{list:name}"),
+    (rule([("name", "one_of", "{list:full}, {5A1C}, {listing}")], move("A")), None),
 ])
 def test_wrong_use_of_shared_names_is_explained(row, message):
-    document = {"lists": [{"name": "empty", "items": " , "}], "tags": [{"name": "tagged", "find": "x"}],
+    document = {"lists": [{"name": "empty", "items": " , "}, {"name": "full", "items": "x"}], "tags": [{"name": "tagged", "find": "x"}],
                 "folders": [{"name": name, "path": path} for name, path in (
                     ("archive", FULL + "Archive"), ("near", "Archive"), ("twice", FULL), ("twice", FULL), ("tagged", FULL),
                     ("name", FULL))]}
     problems = [item.message for item in model.rule_problems(model.normalize_rule(row), document["tags"], document)]
     assert len(problems) == (message is not None), problems
     assert message is None or message in problems[0]
+
+
+def test_a_tag_cannot_quietly_take_the_name_of_a_shared_folder(box, tmp_path):
+    box.file("a.txt")
+    document = shared_box(box, rule(ANY, move("{archive}")), folders={"archive": tmp_path / "one"})
+    document["tags"].append({"name": "archive", "source": "{name}", "find": "(.)", "replace": r"\1"})
+    plan, _result = box.service.organize(document["sets"][0], document)
+    assert [problem.message for problem in plan.problems] == [
+        '"archive" is a tag and a shared folder. Rename one of them.']
+    assert box.tree() == ["a.txt"]
 
 
 def test_a_rule_with_a_broken_shared_name_stops_the_folder(box):
@@ -987,6 +1004,24 @@ def test_export_and_import_carry_shared_lists_and_folders(tmp_path):
     assert all(model.rule_problems(item, mine["tags"], mine) == [] for ruleset in mine["sets"] for item in ruleset["rules"])
 
 
+def test_an_imported_tag_that_means_something_else_gets_its_own_name(tmp_path):
+    def document(find, *more):
+        return model.normalize_document({
+            "tags": [{"name": "client", "source": "{name}", "find": find, "replace": r"\1"}, *more],
+            "sets": [{"name": find, "folder": FULL + "In", "rules": [rule(ANY, move("{client:upper}/{same}"))]}]})
+
+    same = {"name": "same", "source": "", "find": "(x)", "replace": ""}
+    theirs, target = document("^(A)", same), str(tmp_path / "rules.json")
+    model.export_sets(target, theirs["sets"], theirs["tags"], theirs)
+    mine = document("^(B)", {**same, "source": "{name}", "replace": r"\1"})
+    _added, notes = shared.add_import(mine, target)
+    assert notes == ['You already have "client", so the imported one is called "client_2".']
+    assert [(tag["name"], tag["find"]) for tag in mine["tags"]] == [
+        ("client", "^(B)"), ("same", "(x)"), ("client_2", "^(A)")]
+    assert [item["rules"][0]["actions"][0]["folder"] for item in mine["sets"]] == [
+        "{client:upper}/{same}", "{client_2:upper}/{same}"]
+
+
 @pytest.mark.parametrize("name", list(packs.PACKS))
 def test_starter_packs_are_valid(name):
     for item in packs.pack_rules(name):
@@ -1046,6 +1081,48 @@ def test_undo_after_a_replace_puts_both_files_back(box):
     assert (box.inbox / "a.txt").read_text(encoding="utf-8") == "newer"
 
 
+@pytest.mark.parametrize(("name", "action"), [
+    ("copy_file", {"type": "copy", "folder": "Out"}), ("compress", {"type": "compress", "folder": "Out"}),
+    ("move_file", move("Out"))])
+def test_a_file_written_to_after_it_was_copied_is_not_recycled(box, monkeypatch, name, action):
+    path, real = box.file("a.txt", "one"), getattr(fileops, name)
+
+    def and_then_it_grows(src, dst):
+        real(src, dst)
+        with open(dst if name == "move_file" else src, "a", encoding="utf-8") as handle:
+            handle.write(" two")
+
+    monkeypatch.setattr(fileops, name, and_then_it_grows)
+    _plan, result = box.run(rule(ANY, action, RECYCLE))
+    assert (result.changed, result.failed, result.done) == ([str(path)], [], 0)
+    assert list(box.trash.iterdir()) == []
+    assert "one two" in [item.read_text(encoding="utf-8") for item in box.inbox.rglob("*.txt")]
+    assert "recycle" not in [step["op"] for step in box.service.activity.steps()]
+
+
+def test_a_file_is_recycled_after_a_program_worked_on_it(box, monkeypatch):
+    path = box.file("a.txt", "one")
+    monkeypatch.setattr(fileops, "run_program", lambda _program, _arguments: path.write_text("smaller"))
+    _plan, result = box.run(rule(ANY, {"type": "run", "program": "optimize"}, RECYCLE))
+    assert (result.done, result.changed) == (1, []) and box.tree() == []
+
+
+@pytest.mark.parametrize("action", [move("Out", "replace"), {"type": "copy", "folder": "Out", "clash": "replace"}])
+def test_a_file_that_changed_since_the_preview_is_not_replaced(box, action):
+    path = box.file("a.txt", "new")
+    out = box.file("Out/a.txt", "old", days_old=9)
+    ruleset = box.rules(rule(ANY, action))
+    plan = box.service.preview(ruleset)
+    assert plan.ready[0].steps[0].replace
+    out.write_text("edited since", encoding="utf-8")
+    result = box.service.apply(plan)
+    assert result.changed == [str(path)] and result.summary() == "Inbox: 0 files organized, 1 changed since the preview."
+    assert out.read_text(encoding="utf-8") == "edited since" and path.read_text(encoding="utf-8") == "new"
+    assert box.service.activity.steps() == [] and list(box.trash.iterdir()) == []
+    assert box.service.organize(ruleset)[1].done == 1  # the next preview shows the new one
+    assert out.read_text(encoding="utf-8") == "new"
+
+
 # Compress and extract ---------------------------------------------------------
 
 on_windows = pytest.mark.skipif(os.name != "nt", reason="NTFS streams and Windows paths")
@@ -1071,6 +1148,30 @@ def test_compress_keeps_the_original_and_what_was_there(box):
 
     assert box.service.undo().summary() == "1 change undone."
     assert box.tree() == ["Zipped/report.zip", "report.txt"] and list((box.root / "temp").iterdir()) == []
+
+
+def test_the_same_file_is_not_packed_again(box):
+    path = box.file("report.txt", "new")
+    box.zip("Zipped/report.zip", {"report.txt": "old"})  # another version, so it stays and doesn't count
+    ruleset = box.rules(rule([("extension", "is", "txt")], compress(), {"type": "run", "program": "not there"}))
+    for _ in range(3):
+        _plan, result = box.service.organize(ruleset, redo=True)
+        assert len(result.failed) == 1
+    assert box.tree() == ["Zipped/report (1).zip", "Zipped/report.zip", "report.txt"]
+
+    path.write_text("newer", encoding="utf-8")
+    box.service.organize(ruleset, redo=True)
+    assert names_in(box.inbox / "Zipped/report (2).zip") == {"report.txt": "newer"}
+
+
+def test_a_damaged_zip_does_not_count_as_the_packed_file(box):
+    box.file("a.txt", "text" * 100)
+    made = box.zip("Out/a.zip", {"a.txt": "text" * 100})
+    data = bytearray(made.read_bytes())
+    data[40] ^= 0xFF  # inside the packed text
+    made.write_bytes(data)
+    _plan, result = box.run(rule(ANY, compress("Out"), RECYCLE))
+    assert result.done == 1 and names_in(box.inbox / "Out/a (1).zip") == {"a.txt": "text" * 100}
 
 
 def test_undo_keeps_a_zip_that_was_changed(box):
@@ -1196,6 +1297,22 @@ def test_an_extraction_that_breaks_off_is_taken_back(box, monkeypatch):
     assert result.failed == [(str(box.inbox / "a.zip"), "The drive is full.")]
     assert box.tree() == ["a.zip"] and not (box.inbox / "Out").exists()
     assert [step["op"] for step in box.service.activity.steps(run_id=result.run_id)] == ["extract"]
+
+
+def test_an_extraction_is_taken_back_when_the_history_cannot_be_written(box, monkeypatch):
+    box.zip("a.zip", {"docs/one.txt": "1", "docs/two.txt": "2"})
+    real, asked = box.service.activity.add_step, []
+
+    def full(run_id, **values):
+        asked.append(values["op"])
+        if asked.count("unpack") == 2:
+            raise sqlite3.OperationalError("database or disk is full")
+        return real(run_id, **values)
+
+    monkeypatch.setattr(box.service.activity, "add_step", full)
+    with pytest.raises(sqlite3.OperationalError):
+        box.run(rule(ZIPS, extract("Out")))
+    assert box.tree() == ["a.zip"] and not (box.inbox / "Out").exists()
 
 
 def test_what_is_not_an_archive_is_never_recycled_after_extract(box):
@@ -1664,6 +1781,33 @@ def test_new_rules_get_a_new_question(box, watch):
     box.service.store.save({"sets": [{**ruleset, "limit": 0}], "tags": []})
     watch(6)
     assert box.service.held_runs() == [] and len(box.tree(box.inbox / "Elsewhere")) == 3
+
+
+@pytest.mark.parametrize("run", [True, False])
+def test_an_answer_does_not_count_for_other_rules(box, watch, run):
+    ruleset = held_box(box)
+    watch()
+    held = box.service.held_runs()[0]
+    ruleset["rules"][0]["actions"][0]["folder"] = "Elsewhere"
+    box.service.store.save({"sets": [ruleset], "tags": []})  # the watcher hasn't seen it yet
+    assert box.service.answer_held(held, run=run) is None
+    assert box.tree() == ["00.txt", "01.txt", "02.txt"]
+    [fresh] = box.service.held_runs()
+    assert "Elsewhere" in fresh.plan.files[0].steps[0].dst
+    watch(1)
+    assert box.service.held_runs()[0].at == fresh.at
+    assert box.service.answer_held(fresh, run=run).done == (3 if run else 0)
+    watch(1000)
+    assert len(box.tree(box.inbox / "Elsewhere")) == (3 if run else 0)
+
+
+def test_an_answer_for_a_folder_that_is_gone_does_nothing(box, watch):
+    held_box(box)
+    watch()
+    held = box.service.held_runs()[0]
+    box.service.store.save({"sets": [], "tags": []})
+    assert box.service.answer_held(held, run=True) is None
+    assert box.service.held_runs() == [] and box.tree() == ["00.txt", "01.txt", "02.txt"]
 
 
 def test_a_held_run_survives_a_restart_and_a_pause(box, watch):

@@ -19,6 +19,7 @@ from unifile.folder_rules.tokens import TOKENS, template_problem
 VALUE = {"lists": "items", "folders": "path"}
 LIST_OPS = ("one_of", "not_one_of")
 _LIST = re.compile(r"\{\s*list:\s*([^{}]*?)\s*\}", re.IGNORECASE)
+_ALMOST_LIST = re.compile(r"\{\s*lists?\b", re.IGNORECASE)
 _NAME = re.compile(r"\{\s*(\w+)\s*\}")
 _PATHS = ("folder", "program", "args", "message")
 _SLASH = r"[\\/]+"
@@ -69,6 +70,15 @@ def reference_problems(rule: dict[str, Any], document: dict[str, Any]) -> list[s
     for name in _list_names(rule):
         found.append(entry_problem("lists", lists[name], document) if name in lists
                      else f'There\'s no shared list called "{name}".')
+    for row in rule["conditions"] + rule["except"]:
+        text = f"{row.get('value', '')} {row.get('value2', '')}"
+        if row.get("op") not in LIST_OPS:
+            found += ['A shared list only works with "is one of" and "is none of".'
+                      for name in _LIST.findall(text) + _NAME.findall(text) if name.lower() in lists]
+        else:
+            rest = _LIST.sub("", text)
+            if _ALMOST_LIST.search(rest) or any(name.lower() in lists for name in _NAME.findall(rest)):
+                found.append("Write a shared list as {list:name}.")
     for entry in document.get("folders", []):
         if _is_tag(entry["name"], document):
             continue
@@ -230,11 +240,14 @@ def add_import(document: dict[str, Any], path: str) -> tuple[int, list[str]]:
     known = {tag["name"] for tag in document["tags"]}
     names = {key: {entry["name"] for entry in document[key] + incoming[key]} for key in VALUE}
     names["folders"] |= known | {tag["name"] for tag in incoming["tags"]} | TOKENS.keys()
+    here = {tag["name"]: _meaning(tag) for tag in document["tags"]}
     for tag in incoming["tags"]:
-        if tag["name"] in known:
+        old = tag["name"]
+        if here.get(old) == _meaning(tag):
             continue
-        if any(entry["name"] == tag["name"] for entry in document["folders"]):
-            tag["name"] = _renamed(incoming["sets"], "tags", tag["name"], names["folders"])
+        if old in here or any(entry["name"] == old for entry in document["folders"]):
+            tag["name"] = _renamed(incoming["sets"], "tags", old, names["folders"])
+            notes.append(f'You already have "{old}", so the imported one is called "{tag["name"]}".')
         document["tags"].append(tag)
     for key, value in VALUE.items():
         for entry in incoming[key]:
@@ -254,6 +267,10 @@ def _renamed(sets: list[dict[str, Any]], key: str, old: str, taken: set[str]) ->
     taken.add(new)
     rename(sets, key, old, new)
     return new
+
+
+def _meaning(tag: dict[str, str]) -> tuple[str, str, str]:
+    return tag.get("source") or "{name}", tag.get("find", ""), tag.get("replace") or r"\1"
 
 
 def _same(key: str, one: str, other: str) -> bool:

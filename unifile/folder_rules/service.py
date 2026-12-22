@@ -6,6 +6,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -129,11 +130,19 @@ class FolderRules:
         """Carry out a held run exactly as it was shown, or skip it.
 
         Skipped files count as handled until they or the rules change. Returns None when
-        the plan was answered or changed since it was shown, and then nothing happens.
+        the plan was answered, or it or the rules changed since it was shown, and then nothing happens.
         """
         with self._busy:
             state = self.activity.held_state(held.set_id)
             if state is None or state[0] != held.at:
+                return None
+            document = self.document()
+            ruleset = next((item for item in document["sets"] if item["id"] == held.set_id), None)
+            if ruleset is None:
+                self.activity.drop_held(held.set_id)
+                return None
+            if state[1] != rules_key(ruleset, document):  # saved a moment ago, before the watcher saw it
+                self.plan_held_again(ruleset, document, _look_up(item.path for item in held.plan.files))
                 return None
             if not run:
                 for item in held.plan.files:
@@ -158,6 +167,14 @@ class FolderRules:
 
 def _still_there(files: Iterable[FileEntry]) -> list[FileEntry]:
     return [entry for entry in files if os.path.lexists(entry[0])]
+
+
+def _look_up(paths: Iterable[str]) -> list[FileEntry]:
+    found = []
+    for path in paths:
+        with suppress(OSError):
+            found.append((path, os.lstat(path)))
+    return found
 
 
 class _Watched:

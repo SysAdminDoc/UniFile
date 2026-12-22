@@ -194,7 +194,7 @@ def folder_problem(folder: str) -> str:
     return ""
 
 
-def validate_tag(tag: dict[str, str], others: list[str]) -> str:
+def validate_tag(tag: dict[str, str], others: list[str], shared: dict[str, Any] | None = None) -> str:
     from unifile.folder_rules.tokens import RECEIPT_TOKENS, TOKENS, template_problem
 
     name = tag.get("name", "")
@@ -204,6 +204,8 @@ def validate_tag(tag: dict[str, str], others: list[str]) -> str:
         return f'Tag "{name}" is already a built-in tag.'
     if others.count(name) > 1:
         return f'Tag "{name}" is defined twice.'
+    if any(entry["name"] == name for entry in (shared or {}).get("folders", [])):
+        return f'"{name}" is a tag and a shared folder. Rename one of them.'
     problem = template_problem(tag.get("source") or "{name}", kind="text", tags=[])
     if problem:
         return f'Tag "{name}": {problem}'
@@ -224,9 +226,9 @@ def validate_tag(tag: dict[str, str], others: list[str]) -> str:
     return ""
 
 
-def tag_problems(tags: list[dict[str, str]]) -> list[Problem]:
+def tag_problems(tags: list[dict[str, str]], shared: dict[str, Any] | None = None) -> list[Problem]:
     names = [tag.get("name", "") for tag in tags]
-    return [Problem(message) for message in (validate_tag(tag, names) for tag in tags) if message]
+    return [Problem(message) for message in (validate_tag(tag, names, shared) for tag in tags) if message]
 
 
 def rule_problems(rule: dict[str, Any], tags: list[dict[str, str]],

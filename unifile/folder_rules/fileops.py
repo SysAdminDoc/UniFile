@@ -9,8 +9,11 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from functools import lru_cache
 
 from unifile import archive_indexer
 from unifile.cloud_storage import is_placeholder_file
@@ -41,7 +44,7 @@ _MOUNTED = re.compile(r"/Volumes/[^/]+|(?:/run)?/media/[^/]+/[^/]+")
 __all__ = [
     "TEMP_SUFFIX", "FileBusy", "NameTaken", "StepError", "_raise_readable", "_recycle_problem", "compress",
     "copy_file", "drive_of", "free_name", "make_folders", "missing_drive", "move_file", "open_file", "print_file",
-    "recycle", "restore_recycled", "run_program", "same_content", "shortcut", "split_arguments", "unpacked",
+    "recycle", "restore_recycled", "run_program", "same_content", "shortcut", "split_arguments", "unpacked", "zip_holds",
 ]
 
 
@@ -94,6 +97,27 @@ def compress(src: str, dst: str) -> None:
     """Put a file into a new ZIP at *dst*, which must be free and in a folder that exists."""
     with _made_from(src, archive_indexer.compressed_file) as made:
         move_file(made, dst)
+
+
+def zip_holds(archive: str, source: str, name: str) -> bool:
+    """Return whether a ZIP holds only the file *source*, under this name and readable to its last byte."""
+    try:
+        return not is_placeholder_file(archive) and _zip_holds(archive, stamp(archive), source, stamp(source), name)
+    except (OSError, RuntimeError, ValueError, EOFError, zlib.error, zipfile.BadZipFile):
+        return False
+
+
+@lru_cache(maxsize=4096)  # a watched folder asks again at every check
+def _zip_holds(archive: str, _archive_stamp: object, source: str, _source_stamp: object, name: str) -> bool:
+    with zipfile.ZipFile(archive) as packed:
+        members = packed.infolist()
+        if [(member.filename, member.file_size) for member in members] != [(name, os.path.getsize(source))]:
+            return False
+        with packed.open(members[0]) as inside, open(source, "rb") as outside:
+            while block := inside.read(1 << 20):
+                if block != outside.read(1 << 20):
+                    return False
+            return not outside.read(1)
 
 
 def unpacked(archive: str) -> AbstractContextManager[str]:

@@ -854,7 +854,7 @@ class FolderRulesDialog(QDialog):
         if rule is None:
             self.lbl_test.setText("Add a rule to see which files it matches." if ruleset else "")
             return
-        if rule_problems(rule, self.draft["tags"], self.draft) or tag_problems(self.draft["tags"]):
+        if rule_problems(rule, self.draft["tags"], self.draft) or tag_problems(self.draft["tags"], self.draft):
             self.lbl_test.setText("Finish the rule to see which files it matches.")
             return
         if folder_problem(ruleset["folder"]):
@@ -1077,7 +1077,7 @@ class FolderRulesDialog(QDialog):
 
         def done(result: Any) -> None:
             if result is None:
-                self.say("The files changed in the meantime, so here's the new list.")
+                self.say("The files or the rules changed in the meantime, so here's the new list.")
             elif run:
                 self._applied(result)
             else:
@@ -1188,7 +1188,7 @@ class FolderRulesDialog(QDialog):
         facts = FileFacts(self.txt_sample.text() or "example.txt", "", os.stat_result([0] * 10))
         problems = []
         for row, tag in enumerate(self.draft["tags"]):
-            problem = validate_tag(tag, names)
+            problem = validate_tag(tag, names, self.draft)
             problems += [problem] if problem else []
             value = "" if problem else Expander([tag], lambda _facts: "")._custom(tag, facts)
             cell = QTableWidgetItem("Needs a look" if problem else value or "(nothing found)")
@@ -1202,12 +1202,16 @@ class FolderRulesDialog(QDialog):
             return
         self.draft["tags"][item.row()][_TAG_FIELDS[item.column()]] = item.text().strip() if item.column() < 2 \
             else item.text()
+        self._tags_changed()
+
+    def _tags_changed(self) -> None:
         self._show_tag_examples()
+        self._show_used_by()  # a shared folder can't have the name of a tag
         self._show_rules()
         self._changed()
 
     def add_tag(self) -> None:
-        used = {tag["name"] for tag in self.draft["tags"]}
+        used = {entry["name"] for entry in self.draft["tags"] + self.draft["folders"]}
         name = next(f"tag{number}" for number in range(1, 1000) if f"tag{number}" not in used)
         self.draft["tags"].append({"name": name, "source": "{name}", "find": r"^(\S+)", "replace": r"\1"})
         self._show_tags()
@@ -1218,8 +1222,7 @@ class FolderRulesDialog(QDialog):
         if 0 <= row < len(self.draft["tags"]):
             self.draft["tags"].pop(row)
             self._show_tags()
-            self._show_rules()
-            self._changed()
+            self._tags_changed()
 
     # Shared lists and folders --------------------------------------------------
     def _show_shared(self) -> None:
@@ -1250,6 +1253,7 @@ class FolderRulesDialog(QDialog):
 
     def _shared_changed(self) -> None:
         self._show_shared()
+        self._show_tag_examples()
         self._rule_selected()  # the editor may show a name that just changed
         self._show_rules()
         self._changed()

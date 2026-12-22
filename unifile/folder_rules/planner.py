@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -15,7 +16,7 @@ from unifile.config import is_protected
 from unifile.folder_rules.activity import Activity, born, path_key
 from unifile.folder_rules.conditions import rule_matches
 from unifile.folder_rules.facts import FileFacts
-from unifile.folder_rules.fileops import drive_of, missing_drive, split_arguments
+from unifile.folder_rules.fileops import drive_of, missing_drive, split_arguments, zip_holds
 from unifile.folder_rules.model import Problem, folder_problem, rule_fingerprint, set_problems, tag_problems
 from unifile.folder_rules.shared import written_out
 from unifile.folder_rules.tokens import Expander, MissingValue, Uncertain, fill_counter, has_counter
@@ -42,6 +43,8 @@ class Step:
     text: str = ""
     args: list[str] = field(default_factory=list)
     replace: bool = False
+    old_size: int = -1  # what the file it replaces looked like
+    old_mtime: int = 0
 
 
 @dataclass
@@ -278,6 +281,10 @@ class _FileWalk:
         self.plan.rule_keys.append(key)
 
     def _add(self, op: str, **values: Any) -> None:
+        if values.get("replace"):
+            with suppress(OSError):
+                old = os.lstat(values["dst"])
+                values |= {"old_size": old.st_size, "old_mtime": old.st_mtime_ns}
         self.plan.steps.append(Step(op, self.facts.path, rule=self.rule_name, rule_key=self.rule_key, **values))
 
     def _settle(self) -> None:
@@ -354,8 +361,15 @@ class _FileWalk:
             raise _Blocked("It's a ZIP already.")
         if self.plan.size > _DEFAULT_MAX_TOTAL_SIZE:
             raise _Blocked(f"It's over {_DEFAULT_MAX_TOTAL_SIZE // 1024**3} GB, the most UniFile puts in an archive.")
-        name = os.path.splitext(self.facts.filename)[0] + ".zip"
-        path, _replace = self.planner.place(folder, name, "number", "")
+        self.planner.check_drive(folder)
+        stem = os.path.splitext(self.facts.filename)[0]
+        for number in range(1_000_000):  # the names it would have had the last time
+            path = os.path.join(folder, f"{stem} ({number}).zip" if number else f"{stem}.zip")
+            if not os.path.lexists(path):
+                break
+            if zip_holds(path, self.facts.source, self.facts.filename):
+                return
+        path, _replace = self.planner.place(folder, stem + ".zip", "number", "")
         self._add("compress", dst=path)
 
     def _copy(self, folder: str, clash: str) -> None:
@@ -384,7 +398,7 @@ def plan_folder(ruleset: dict[str, Any], tags: list[dict[str, str]], *, activity
     shared lists and folders, and the plan's rule set has them written out.
     """
     active = {**ruleset, "rules": [rule for rule in ruleset["rules"] if rule["enabled"]]}
-    problems = set_problems(active, tags, shared) + tag_problems(tags)
+    problems = set_problems(active, tags, shared) + tag_problems(tags, shared)
     ruleset = written_out(ruleset, shared)
     result = FolderPlan(ruleset, problems=problems)
     if folder_problem(ruleset["folder"]):
