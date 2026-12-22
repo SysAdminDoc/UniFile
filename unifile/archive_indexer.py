@@ -27,6 +27,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import tarfile
 import tempfile
 import threading
 import time
@@ -43,6 +44,7 @@ _SUPPORTED_EXTENSIONS = {".zip", ".7z", ".rar", ".tar",
                           ".tar.gz", ".tgz", ".tar.bz2", ".tbz2",
                           ".tar.xz", ".txz"}
 _DEFAULT_MAX_FILES = 10_000
+_MAX_DEPTH = 64
 _DEFAULT_MAX_TOTAL_SIZE = 2 * 1024 * 1024 * 1024
 _WINDOWS = os.name == "nt"
 # Windows drops a dot or a space at the end of a name, keeps some names for devices, and takes
@@ -51,8 +53,24 @@ _NOT_ON_WINDOWS = re.compile(
     r'[<>:"|?*\x00-\x1f]|[. ]$|^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)', re.IGNORECASE)
 
 
+_TAR_NOTES = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME,
+              tarfile.GNUTYPE_LONGLINK)
+_TAR_NOTE_LIMIT = 1024 * 1024
+
+
 class ArchiveExtractionError(RuntimeError):
     """Raised when an archive cannot be extracted safely."""
+
+
+class _TarInfo(tarfile.TarInfo):
+    """Refuses a long name or note of many megabytes, because tarfile reads each one into memory whole."""
+
+    @classmethod
+    def frombuf(cls, buf, encoding, errors):
+        info = super().frombuf(buf, encoding, errors)
+        if info.type in _TAR_NOTES and info.size > _TAR_NOTE_LIMIT:
+            raise ArchiveExtractionError("The archive has a name or a note that's far too long")
+        return info
 
 
 def archive_temp_root() -> str:
@@ -83,6 +101,8 @@ def _safe_member_name(root: str, member_name: str) -> str | None:
         raise ArchiveExtractionError(f"Windows can't use a name from the archive: {member_name}")
     if not parts:
         return None
+    if len(parts) > _MAX_DEPTH:
+        raise ArchiveExtractionError(f"The archive has folders nested more than {_MAX_DEPTH} deep")
     destination_root = Path(root).resolve()
     destination = (destination_root / Path(*parts)).resolve()
     try:
@@ -106,16 +126,40 @@ def _validate_limits(file_count: int, total_size: int, *, max_files: int,
         )
 
 
-def _reject_doubles(destinations: list[str | None]) -> None:
-    """Refuse an archive in which one file would take the place of another."""
-    seen: set[str] = set()
-    for destination in filter(None, destinations):
+class _Contents:
+    """Checks the members of an archive one by one, so a bad archive is refused before anything is written."""
+
+    def __init__(self, root: str, max_files: int, max_total_size: int):
+        self._root = root
+        self._top = os.path.normcase(Path(root).resolve())
+        self._max_files, self._max_total_size = max_files, max_total_size
+        self._files: set[str] = set()
+        self._folders: set[str] = {self._top}
+        self._size = 0
+
+    def add(self, name: str, size: int = 0, *, is_folder: bool = False, is_link: bool = False) -> str | None:
+        """Return where a member goes, or None when it's the top folder itself."""
+        if is_link:
+            raise ArchiveExtractionError(f"Links and device entries are not allowed in archives: {name}")
+        destination = _safe_member_name(self._root, name)
+        if destination is None:
+            return None
         key = os.path.normcase(destination)
-        if key in seen:
+        if is_folder:
+            folder = key
+        elif key in self._files:
             raise ArchiveExtractionError(
-                f"Two files in the archive have the same name: {os.path.basename(destination)}"
-            )
-        seen.add(key)
+                f"Two files in the archive have the same name: {os.path.basename(destination)}")
+        else:
+            self._files.add(key)
+            self._size += max(0, int(size or 0))
+            folder = os.path.dirname(key)
+        while folder not in self._folders:  # a folder can also be there only as part of a name
+            self._folders.add(folder)
+            folder = os.path.dirname(folder)
+        _validate_limits(max(len(self._files), len(self._folders) - 1), self._size,
+                         max_files=self._max_files, max_total_size=self._max_total_size)
+        return destination
 
 
 def _zip_date(info) -> float:
@@ -176,20 +220,9 @@ def _extract_zip(path: str, root: str, *, max_files: int,
     import zipfile
 
     with zipfile.ZipFile(path, "r") as archive:
-        infos = archive.infolist()
-        file_infos = [info for info in infos if not info.is_dir()]
-        total_size = sum(max(0, int(info.file_size)) for info in file_infos)
-        _validate_limits(len(file_infos), total_size,
-                         max_files=max_files, max_total_size=max_total_size)
-        destinations = []
-        for info in infos:
-            if _zip_member_is_link(info):
-                raise ArchiveExtractionError(
-                    f"Symbolic links are not allowed in archives: {info.filename}"
-                )
-            destination = _safe_member_name(root, info.filename)
-            destinations.append((info, destination))
-        _reject_doubles([destination for info, destination in destinations if not info.is_dir()])
+        contents = _Contents(root, max_files, max_total_size)
+        destinations = [(info, contents.add(info.filename, info.file_size, is_folder=info.is_dir(),
+                                            is_link=_zip_member_is_link(info))) for info in archive.infolist()]
         for info, destination in destinations:
             if destination is None:
                 continue
@@ -201,23 +234,11 @@ def _extract_zip(path: str, root: str, *, max_files: int,
 
 def _extract_tar(path: str, root: str, *, max_files: int,
                  max_total_size: int) -> None:
-    import tarfile
-
-    with tarfile.open(path, "r:*") as archive:
-        members = archive.getmembers()
-        file_members = [member for member in members if member.isfile()]
-        total_size = sum(max(0, int(member.size)) for member in file_members)
-        _validate_limits(len(file_members), total_size,
-                         max_files=max_files, max_total_size=max_total_size)
-        destinations = []
-        for member in members:
-            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                raise ArchiveExtractionError(
-                    f"Links and device entries are not allowed: {member.name}"
-                )
-            destination = _safe_member_name(root, member.name)
-            destinations.append((member, destination))
-        _reject_doubles([destination for member, destination in destinations if member.isfile()])
+    with tarfile.open(path, "r:*", tarinfo=_TarInfo) as archive:
+        contents = _Contents(root, max_files, max_total_size)
+        # One at a time: listing them all would unpack a small archive that holds terabytes of nothing.
+        destinations = [(member, contents.add(member.name, member.size, is_folder=member.isdir(),
+                                              is_link=not (member.isdir() or member.isfile()))) for member in archive]
         for member, destination in destinations:
             if destination is None:
                 continue
@@ -234,6 +255,7 @@ def _validate_optional_archive_members(path: str, root: str, *, max_files: int,
                                        max_total_size: int) -> None:
     """Validate 7z/RAR listings before delegating extraction to their reader."""
     lower = path.lower()
+    contents = _Contents(root, max_files, max_total_size)
     if lower.endswith(".7z"):
         try:
             import py7zr
@@ -242,15 +264,9 @@ def _validate_optional_archive_members(path: str, root: str, *, max_files: int,
                 "7z extraction requires the optional py7zr dependency"
             ) from exc
         with py7zr.SevenZipFile(path, mode="r") as archive:
-            infos = archive.list()
-            files = [info for info in infos if not getattr(info, "is_directory", False)]
-            total_size = sum(max(0, int(getattr(info, "uncompressed", 0) or 0))
-                             for info in files)
-            _validate_limits(len(files), total_size,
-                             max_files=max_files, max_total_size=max_total_size)
-            for info in infos:
-                _safe_member_name(root, getattr(info, "filename", ""))
-            _reject_doubles([_safe_member_name(root, getattr(info, "filename", "")) for info in files])
+            for info in archive.files:
+                contents.add(info.filename, info.uncompressed, is_folder=info.is_directory,
+                             is_link=info.is_symlink or info.is_junction or info.is_socket)
         return
     try:
         import rarfile
@@ -259,15 +275,9 @@ def _validate_optional_archive_members(path: str, root: str, *, max_files: int,
             "RAR extraction requires the optional rarfile dependency"
         ) from exc
     with rarfile.RarFile(path, "r") as archive:
-        infos = archive.infolist()
-        files = [info for info in infos if not info.is_dir()]
-        total_size = sum(max(0, int(getattr(info, "file_size", 0) or 0))
-                         for info in files)
-        _validate_limits(len(files), total_size,
-                         max_files=max_files, max_total_size=max_total_size)
-        for info in infos:
-            _safe_member_name(root, getattr(info, "filename", ""))
-        _reject_doubles([_safe_member_name(root, getattr(info, "filename", "")) for info in files])
+        for info in archive.infolist():
+            contents.add(info.filename, info.file_size, is_folder=info.is_dir(),
+                         is_link=not (info.is_dir() or info.is_file()))
 
 
 def _extract_optional_archive(path: str, root: str, *, max_files: int,
@@ -590,8 +600,8 @@ def _read_zip(path: str) -> list[ArchiveEntry]:
 def _read_7z(path: str) -> list[ArchiveEntry]:
     try:
         import py7zr
-    except ImportError:
-        return []
+    except ImportError as exc:
+        raise ArchiveExtractionError("Reading 7z files needs the py7zr package") from exc
     entries = []
     with py7zr.SevenZipFile(path, mode="r") as zf:
         for info in zf.list():
@@ -608,39 +618,34 @@ def _read_7z(path: str) -> list[ArchiveEntry]:
 def _read_rar(path: str) -> list[ArchiveEntry]:
     try:
         import rarfile
-    except ImportError:
-        return []
+    except ImportError as exc:
+        raise ArchiveExtractionError("Reading RAR files needs the rarfile package") from exc
     entries = []
-    try:
-        with rarfile.RarFile(path, "r") as rf:
-            for info in rf.infolist():
-                entries.append(ArchiveEntry(
-                    archive_path=path,
-                    inner_path=info.filename,
-                    name=os.path.basename(info.filename),
-                    size=info.file_size,
-                    is_dir=info.is_dir(),
-                ))
-    except Exception:
-        pass
+    with rarfile.RarFile(path, "r") as rf:
+        for info in rf.infolist():
+            entries.append(ArchiveEntry(
+                archive_path=path,
+                inner_path=info.filename,
+                name=os.path.basename(info.filename),
+                size=info.file_size,
+                is_dir=info.is_dir(),
+            ))
+        if not entries and rf.needs_password():
+            raise ArchiveExtractionError("The names of its files are locked with a password")
     return entries
 
 
 def _read_tar(path: str) -> list[ArchiveEntry]:
-    import tarfile
     entries = []
-    try:
-        with tarfile.open(path, "r:*") as tf:
-            for member in tf.getmembers():
-                entries.append(ArchiveEntry(
-                    archive_path=path,
-                    inner_path=member.name,
-                    name=os.path.basename(member.name),
-                    size=member.size,
-                    is_dir=member.isdir(),
-                ))
-    except Exception:
-        pass
+    with tarfile.open(path, "r:*", tarinfo=_TarInfo) as tf:
+        for member in tf:
+            entries.append(ArchiveEntry(
+                archive_path=path,
+                inner_path=member.name,
+                name=os.path.basename(member.name),
+                size=member.size,
+                is_dir=member.isdir(),
+            ))
     return entries
 
 
@@ -667,13 +672,17 @@ def _is_archive(path: str) -> bool:
 # ── Cache helpers ─────────────────────────────────────────────────────────────
 
 def _is_cached(conn: sqlite3.Connection, path: str) -> bool:
-    """Return True if the archive is already indexed and still fresh. One that couldn't be read is tried again."""
+    """Return True if the archive is already indexed and still fresh.
+
+    One that couldn't be read is tried again. Older versions didn't note that, so neither does an empty list count.
+    """
     try:
         st = os.stat(path)
     except OSError:
         return False
     row = conn.execute(
-        "SELECT mtime, size FROM archive_meta WHERE path = ? AND error IS NULL", (path,)
+        "SELECT mtime, size FROM archive_meta WHERE path = ? AND error IS NULL "
+        "AND EXISTS (SELECT 1 FROM archive_entries WHERE archive_id = path)", (path,)
     ).fetchone()
     if not row:
         return False

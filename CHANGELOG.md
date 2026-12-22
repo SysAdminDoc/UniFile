@@ -102,6 +102,7 @@ All notable changes to UniFile will be documented in this file.
 - An empty folder that got a file after the scan isn't removed by Cleanup.
 - The archive index downloaded archives that were only in the cloud. It leaves them alone now and indexes them once they're on your PC.
 - An archive that couldn't be read once was never tried again until it changed. Now it's read again on the next scan.
+- A damaged RAR, 7z or tar file was indexed as if it were empty or complete. The archive index shows an error for it now and tries again next time.
 
 ## [v9.3.34] - Roadmap Drain
 
