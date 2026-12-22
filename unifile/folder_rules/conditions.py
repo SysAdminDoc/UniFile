@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from unifile.folder_rules.facts import KINDS
+from unifile.folder_rules.tokens import Uncertain
 
 if TYPE_CHECKING:
     from unifile.folder_rules.facts import FileFacts
@@ -25,6 +26,8 @@ FIELDS: dict[str, tuple[str, str]] = {
     "modified": ("Date modified", "date"),
     "accessed": ("Date last opened", "date"),
     "taken": ("Date photo taken", "date"),
+    "doc_date": ("Document date", "date"),
+    "amount": ("Document total", "number"),
     "content": ("Text inside the file", "text"),
     "url": ("Downloaded from", "text"),
     "parent": ("Name of its folder", "text"),
@@ -115,6 +118,11 @@ def _list(text: str, extension: bool) -> frozenset[str]:
     return frozenset(item.lstrip("*").lstrip(".") if extension else item for item in items if item)
 
 
+def list_items(text: str) -> frozenset[str]:
+    """Return what an "is one of" list holds, however it's written."""
+    return _list(text, False)
+
+
 def _parser(kind: str, op: str) -> Callable[[str], Any] | None:
     if kind == "size":
         return parse_size
@@ -163,11 +171,13 @@ def field_value(facts: FileFacts, field: str) -> Any:
     """Return the value a condition looks at. None means the file doesn't have one."""
     simple = {"name": "stem", "filename": "filename", "extension": "ext", "size": "size", "path": "path",
               "created": "created", "modified": "modified", "accessed": "accessed", "taken": "taken",
-              "content": "text", "url": "source_url", "kind": "kinds"}
+              "doc_date": "doc_date", "content": "text", "url": "source_url", "kind": "kinds"}
     if field in simple:
         return getattr(facts, simple[field])
     if field == "parent":
         return os.path.basename(facts.folder)
+    if field == "amount":
+        return None if facts.amount is None else float(facts.amount)
     text = facts.detail("camera_model" if field == "camera" else field)
     if FIELDS[field][1] == "number":
         try:
@@ -244,15 +254,40 @@ def describe(row: dict[str, str]) -> str:
 
 
 def rule_matches(rule: dict[str, Any], facts: FileFacts, now: datetime) -> bool:
-    """Check a rule's conditions, then its exceptions."""
-    # Generators keep this lazy, so reading content stops as soon as the answer is known.
-    results = (matches(row, facts, now) for row in rule["conditions"])
+    """Check a rule's conditions, then its exceptions.
+
+    A condition about an uncertain value raises Uncertain, but only when the other
+    conditions don't settle the answer without it.
+    """
+    doubts: list[Uncertain] = []
+
+    def check(rows: list[dict[str, str]]) -> Iterator[bool]:
+        # Lazy, so reading content stops as soon as the answer is known.
+        for row in rows:
+            try:
+                yield matches(row, facts, now)
+            except Uncertain as exc:
+                doubts.append(exc)
+
     mode = rule["match"]
+    results = check(rule["conditions"])
     hit = any(results) if mode == "any" else not any(results) if mode == "none" else all(results)
-    return hit and not any(matches(row, facts, now) for row in rule["except"])
+    if hit == (mode == "any"):  # one clear answer was enough
+        doubts.clear()
+    if not hit and not doubts or any(check(rule["except"])):
+        return False
+    if doubts:
+        raise doubts[0]
+    return True
 
 
-def explain(rule: dict[str, Any], facts: FileFacts, now: datetime) -> list[tuple[str, bool]]:
-    """List every condition with its answer, for the rule tester."""
-    rows = [(describe(row), matches(row, facts, now)) for row in rule["conditions"]]
-    return rows + [(f"Except when: {describe(row)}", matches(row, facts, now)) for row in rule["except"]]
+def explain(rule: dict[str, Any], facts: FileFacts, now: datetime) -> list[tuple[str, bool | None]]:
+    """List every condition with its answer, for the rule tester. None means it isn't certain."""
+    answers: list[tuple[str, bool | None]] = []
+    for start, rows in (("", rule["conditions"]), ("Except when: ", rule["except"])):
+        for row in rows:
+            try:
+                answers.append((start + describe(row), matches(row, facts, now)))
+            except Uncertain as exc:
+                answers.append((f"{start}{describe(row)}. {exc}", None))
+    return answers

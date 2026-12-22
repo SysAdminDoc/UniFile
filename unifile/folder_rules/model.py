@@ -43,6 +43,8 @@ ACTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
     "category": ("Move to its category folder", ()),
     "rename": ("Rename", ("name",)),
     "recycle": ("Send to Recycle Bin", ()),
+    "compress": ("Compress to a ZIP in", ("folder",)),
+    "extract": ("Extract the archive to", ("folder",)),
     "shortcut": ("Create a shortcut in", ("folder",)),
     "open": ("Open", ()),
     "print": ("Print", ()),
@@ -55,13 +57,13 @@ CLASH_ACTIONS = {"move", "copy", "category", "rename"}
 _SET_DEFAULTS: dict[str, Any] = {
     "name": "", "folder": "", "enabled": True, "watch": False, "new_only": False,
     "subfolders": False, "interval": 15, "settle": 5, "unmatched": "leave",
-    "skip": [], "notify": True, "rules": [],
+    "skip": [], "notify": True, "limit": 25, "rules": [],
 }
 _RULE_DEFAULTS: dict[str, Any] = {
     "name": "", "enabled": True, "match": "all", "conditions": [], "except": [],
     "actions": [], "continue": False,
 }
-_TAG_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
+TAG_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
 
 @dataclass(frozen=True)
@@ -122,12 +124,16 @@ def normalize_set(raw: Any) -> dict[str, Any]:
 def normalize_document(raw: Any) -> dict[str, Any]:
     data = raw if isinstance(raw, dict) else {}
     sets = data.get("sets") if isinstance(data.get("sets"), list) else []
-    tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+
+    def named(key: str) -> list[dict[str, str]]:
+        rows = data.get(key) if isinstance(data.get(key), list) else []
+        return [row for row in (_clean_row(item, "name") for item in rows) if row]
+
     return {
         "version": FORMAT_VERSION,
         "paused": bool(data.get("paused", False)),
         "sets": [normalize_set(item) for item in sets if isinstance(item, dict)],
-        "tags": [row for row in (_clean_row(item, "name") for item in tags) if row],
+        "tags": named("tags"), "lists": named("lists"), "folders": named("folders"),
     }
 
 
@@ -160,6 +166,13 @@ def rule_fingerprint(rule: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
+def rules_key(ruleset: dict[str, Any], document: dict[str, Any]) -> str:
+    """Identify everything that decides what a folder's rules do, so a plan can tell when it's out of date."""
+    from unifile.folder_rules.shared import written_out
+    raw = json.dumps([written_out(ruleset, document), document.get("tags")], sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
 def folder_problem(folder: str) -> str:
     """Return why *folder* can't be organized, or an empty string."""
     if not folder.strip():
@@ -177,12 +190,12 @@ def folder_problem(folder: str) -> str:
 
 
 def validate_tag(tag: dict[str, str], others: list[str]) -> str:
-    from unifile.folder_rules.tokens import TOKENS, template_problem
+    from unifile.folder_rules.tokens import RECEIPT_TOKENS, TOKENS, template_problem
 
     name = tag.get("name", "")
-    if not _TAG_NAME.fullmatch(name):
+    if not TAG_NAME.fullmatch(name):
         return f'Tag "{name}": use lowercase letters, numbers and underscores.'
-    if name in TOKENS or re.fullmatch(r"part\d", name):
+    if name in TOKENS and name not in RECEIPT_TOKENS or re.fullmatch(r"part\d", name):
         return f'Tag "{name}" is already a built-in tag.'
     if others.count(name) > 1:
         return f'Tag "{name}" is defined twice.'
@@ -211,12 +224,20 @@ def tag_problems(tags: list[dict[str, str]]) -> list[Problem]:
     return [Problem(message) for message in (validate_tag(tag, names) for tag in tags) if message]
 
 
-def rule_problems(rule: dict[str, Any], tags: list[dict[str, str]]) -> list[Problem]:
-    """List everything wrong with one rule. A rule with problems never runs."""
+def rule_problems(rule: dict[str, Any], tags: list[dict[str, str]],
+                  shared: dict[str, Any] | None = None) -> list[Problem]:
+    """List everything wrong with one rule. A rule with problems never runs.
+
+    *shared* is the document with the shared lists and folders.
+    """
     from unifile.folder_rules.conditions import condition_problem
+    from unifile.folder_rules.shared import reference_problems, written_out
     from unifile.folder_rules.tokens import template_problem
 
-    found: list[str] = []
+    found = reference_problems(rule, shared or {})
+    if found:
+        return [Problem(message, rule["id"]) for message in found]
+    rule = written_out({"rules": [rule]}, shared)["rules"][0]
     if not rule["conditions"]:
         found.append('Add a condition. Use "Any file" to match everything.')
     for row in rule["conditions"] + rule["except"]:
@@ -244,13 +265,14 @@ def rule_problems(rule: dict[str, Any], tags: list[dict[str, str]]) -> list[Prob
     return [Problem(message, rule["id"]) for message in found if message]
 
 
-def set_problems(ruleset: dict[str, Any], tags: list[dict[str, str]]) -> list[Problem]:
+def set_problems(ruleset: dict[str, Any], tags: list[dict[str, str]],
+                 shared: dict[str, Any] | None = None) -> list[Problem]:
     problems = []
     folder = folder_problem(ruleset["folder"])
     if folder:
         problems.append(Problem(folder))
     for rule in ruleset["rules"]:
-        problems.extend(rule_problems(rule, tags))
+        problems.extend(rule_problems(rule, tags, shared))
     return problems
 
 
@@ -309,14 +331,17 @@ class RuleStore:
         return False
 
 
-def export_sets(path: str, sets: list[dict[str, Any]], tags: list[dict[str, str]]) -> bool:
+def export_sets(path: str, sets: list[dict[str, Any]], tags: list[dict[str, str]],
+                shared: dict[str, Any] | None = None) -> bool:
+    shared = shared or {}
     return save_json_safe(path, {
         "kind": EXPORT_KIND, "version": FORMAT_VERSION,
         "sets": [normalize_set(item) for item in sets], "tags": copy.deepcopy(tags),
+        "lists": copy.deepcopy(shared.get("lists", [])), "folders": copy.deepcopy(shared.get("folders", [])),
     })
 
 
-def import_sets(path: str) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[str]]:
+def read_export(path: str) -> tuple[dict[str, Any], list[str]]:
     """Read an exported file. Nothing imported may start by itself.
 
     Watching is switched off, and rules that run a program are switched off too,
@@ -338,4 +363,9 @@ def import_sets(path: str) -> tuple[list[dict[str, Any]], list[dict[str, str]], 
                 rule["enabled"] = False
                 notes.append(f'"{rule["name"]}" runs a program, so it was imported switched off.')
         sets.append(clone)
-    return sets, document["tags"], notes
+    return {**document, "sets": sets}, notes
+
+
+def import_sets(path: str) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[str]]:
+    document, notes = read_export(path)
+    return document["sets"], document["tags"], notes

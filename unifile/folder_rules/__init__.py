@@ -7,8 +7,9 @@ from unifile.folder_rules.model import RuleStore, export_sets, import_sets, new_
 from unifile.folder_rules.planner import FilePlan, FolderPlan, plan_folder, scan_files
 from unifile.folder_rules.runner import RunResult, UndoResult
 from unifile.folder_rules.service import FolderRules, FolderWatcher
+from unifile.folder_rules.shared import add_import
 
 __all__ = [
     "Activity", "FilePlan", "FolderPlan", "FolderRules", "FolderWatcher", "RuleStore", "RunResult", "UndoResult",
-    "export_sets", "import_sets", "new_rule", "new_set", "plan_folder", "scan_files",
+    "add_import", "export_sets", "import_sets", "new_rule", "new_set", "plan_folder", "scan_files",
 ]

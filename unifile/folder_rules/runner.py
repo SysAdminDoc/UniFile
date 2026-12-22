@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from unifile.config import is_protected
 from unifile.folder_rules import fileops
 from unifile.folder_rules.activity import Activity, path_key
-from unifile.folder_rules.planner import FilePlan, FolderPlan, Step, scan_files
+from unifile.folder_rules.planner import MAX_PATH, FilePlan, FolderPlan, Step, scan_files
 
 MAX_HOPS = 6
 AUTO = "watching"
@@ -23,11 +25,13 @@ class RunResult:
     failed: list[tuple[str, str]] = field(default_factory=list)
     busy: list[str] = field(default_factory=list)
     changed: list[str] = field(default_factory=list)
+    waiting: list[tuple[str, str]] = field(default_factory=list)  # (file, drive that went away)
     notices: list[str] = field(default_factory=list)
+    held: int = 0  # files of a run that waits for an answer instead of starting
 
     def summary(self) -> str:
         """Describe the run in one line."""
-        if not (self.done or self.failed or self.busy or self.changed):
+        if not (self.done or self.failed or self.busy or self.changed or self.waiting):
             return f"{self.name}: nothing to do."
         parts = [f"{self.done} {'file' if self.done == 1 else 'files'} organized"]
         if self.failed:
@@ -36,6 +40,7 @@ class RunResult:
             parts.append(f"{len(self.busy)} in use")
         if self.changed:
             parts.append(f"{len(self.changed)} changed since the preview")
+        parts += [f"{files} waiting for {drive} to come back" for drive, files in Counter(d for _path, d in self.waiting).items()]
         return f"{self.name}: {', '.join(parts)}."
 
 
@@ -68,6 +73,8 @@ def _perform(step: Step) -> str:
         fileops.copy_file(step.src, step.dst)
     elif step.op == "recycle":
         fileops.recycle(step.src)
+    elif step.op == "compress":
+        fileops.compress(step.src, step.dst)
     elif step.op == "shortcut":
         fileops.shortcut(step.src, step.dst)
     elif step.op == "open":
@@ -77,6 +84,67 @@ def _perform(step: Step) -> str:
     elif step.op == "run":
         fileops.run_program(step.text, step.args)
     return step.text
+
+
+def _already_there(new: str, old: str) -> bool:
+    try:
+        return os.path.isfile(old) and not fileops.is_placeholder_file(old) and fileops.same_content(new, old)
+    except OSError:
+        return False
+
+
+def _extract(step: Step, activity: Activity, result: RunResult, origin: str) -> str:
+    """Put the content of an archive into a folder, all of it or nothing. Returns a note for the log."""
+    names = {"origin": origin, "rule": step.rule, "rule_key": step.rule_key}
+    made: list[tuple[int, str]] = []
+    placed: list[tuple[int, str, str, os.stat_result]] = []
+    there = 0
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    with fileops.unpacked(step.src) as staged:
+        try:
+            for parent, _folders, files in os.walk(staged, onerror=fail):
+                folder = os.path.normpath(os.path.join(step.dst, os.path.relpath(parent, staged)))
+                if os.path.isdir(folder) and is_protected(folder):
+                    raise fileops.StepError(f"Files would go into a protected location: {folder}")
+                for new in fileops.make_folders(folder):
+                    made.append((activity.add_step(result.run_id, op="mkdir", src=new, status="done", **names), new))
+                for name in sorted(files):
+                    new, wanted = os.path.join(parent, name), os.path.join(folder, name)
+                    if _already_there(new, wanted):
+                        there += 1
+                        continue
+                    path = fileops.free_name(wanted)
+                    if os.name == "nt" and len(path) > MAX_PATH:
+                        raise fileops.StepError("The new path would be longer than Windows allows.")
+                    info = os.stat(new)
+                    placed.append((activity.add_step(result.run_id, op="unpack", src=step.src, dst=path,
+                                                     size=info.st_size, mtime=info.st_mtime_ns, **names),
+                                   new, path, info))
+                    fileops.move_file(new, path)
+                    activity.finish_step(placed[-1][0], "done")
+        except (OSError, fileops.StepError) as exc:
+            for step_id, new, path, _info in reversed(placed):
+                try:
+                    if not os.path.lexists(new):
+                        fileops.move_file(path, new)
+                    activity.drop_step(step_id)
+                except fileops.StepError:
+                    pass  # it stays in the log, so undo can still take it away
+            for step_id, folder in reversed(made):
+                _remove_if_empty(folder)
+                if not os.path.isdir(folder):
+                    activity.drop_step(step_id)
+            if isinstance(exc, OSError):
+                fileops._raise_readable(exc, step.src)
+            raise
+    for _step_id, _new, path, info in placed:
+        activity.add_hop(step.src, path)
+        activity.mark_handled(result.set_id, path, [step.rule_key], info.st_size, info.st_mtime_ns)
+    note = f"{len(placed)} {'file' if len(placed) == 1 else 'files'} extracted."
+    return f"{note} {there} {'was' if there == 1 else 'were'} there already." if there else note
 
 
 def run_plan(plan: FolderPlan, activity: Activity, *, trigger: str = "you", only: set[str] | None = None,
@@ -120,20 +188,27 @@ def _run_file(item: FilePlan, activity: Activity, result: RunResult, trigger: st
         names = {"rule": step.rule, "rule_key": step.rule_key}
         step_id = None
         try:
-            if step.dst:
+            if step.dst and step.op != "extract":
                 for folder in fileops.make_folders(os.path.dirname(step.dst)):
                     activity.add_step(run_id, op="mkdir", src=folder, status="done", **names, **context)
             if step.replace and os.path.lexists(step.dst):
-                step_id = activity.add_step(run_id, op="recycle", src=step.dst, **names, **context)
+                old = os.lstat(step.dst)  # undo looks for this file in the Recycle Bin, not for the new one
+                step_id = activity.add_step(run_id, op="recycle", src=step.dst, origin=item.path, size=old.st_size,
+                                            mtime=old.st_mtime_ns, **names)
                 fileops.recycle(step.dst)
                 activity.finish_step(step_id, "done", "Replaced by a newer file with the same name.")
             # Logged before it happens, so a crash never leaves a move without a trace.
             step_id = activity.add_step(run_id, op=step.op, src=step.src, dst=step.dst, **names, **context)
-            note = _perform(step)
+            note = _extract(step, activity, result, item.path) if step.op == "extract" else _perform(step)
         except fileops.StepError as exc:
-            if isinstance(exc, fileops.FileBusy):
+            # A file that moved already isn't in the folder any more, so it can't wait there.
+            away = fileops.missing_drive(step.dst) if step.dst and final == item.path else ""
+            if away or isinstance(exc, fileops.FileBusy):
                 activity.drop_step(step_id)
-                result.busy.append(item.path)
+                if away:
+                    result.waiting.append((item.path, away))
+                else:
+                    result.busy.append(item.path)
             else:
                 if step_id is None:
                     step_id = activity.add_step(run_id, op=step.op, src=step.src, dst=step.dst, **names, **context)
@@ -150,10 +225,13 @@ def _run_file(item: FilePlan, activity: Activity, result: RunResult, trigger: st
         elif step.op == "copy":
             activity.add_hop(step.src, step.dst)
             activity.mark_handled(result.set_id, step.dst, [step.rule_key], item.size, item.mtime)
-        elif step.op == "shortcut":
+        elif step.op in ("shortcut", "compress"):
             try:
                 info = os.lstat(step.dst)
                 activity.mark_handled(result.set_id, step.dst, [step.rule_key], info.st_size, info.st_mtime_ns)
+                if step.op == "compress":
+                    activity.made(step_id, info.st_size, info.st_mtime_ns)
+                    activity.add_hop(step.src, step.dst)
             except OSError:
                 pass
         elif step.op == "recycle":
@@ -171,19 +249,42 @@ def undo_run(activity: Activity, run_id: int, origins: set[str] | None = None) -
     run = activity.run_info(run_id)
     if run is None:
         return result
-    for step in activity.steps(run_id=run_id, limit=1_000_000):
+    steps = activity.steps(run_id=run_id, limit=1_000_000)
+    keys: dict[str, set[str]] = {}
+    for step in steps:
+        keys.setdefault(step["origin"], set()).add(step["rule_key"])
+
+    def leave_alone(step: dict) -> None:
+        # Without this the watcher would sort the file again straight away.
+        activity.mark_handled(run["set_id"], step["src"], keys[step["origin"]] if step["src"] == step["origin"]
+                              else [step["rule_key"]], step["size"], step["mtime"])
+
+    lost: set[str] = set()  # files that couldn't be brought back
+    taken = kept = 0  # what an archive put here comes before its own "extract" step
+    for step in steps:
         if step["status"] not in ("done", "started") or (origins is not None and step["origin"] not in origins):
             continue
-        name = os.path.basename(step["src"])
+        name = os.path.basename(step["dst"] if step["op"] == "unpack" else step["src"])
+        if step["origin"] in lost and step["op"] in ("copy", "compress", "extract", "unpack"):
+            if step["op"] != "unpack":
+                result.problems.append(f"{name}: it couldn't be brought back, so what was made from it was kept.")
+            continue
         try:
             if step["op"] == "move":
                 _undo_move(step["src"], step["dst"])
-                # Without this the watcher would sort the file again straight away.
-                keys = {row["rule_key"] for row in activity.steps(run_id=run_id, limit=1_000_000)
-                        if row["origin"] == step["origin"]} if step["src"] == step["origin"] else set()
-                activity.mark_handled(run["set_id"], step["src"], keys, step["size"], step["mtime"])
-            elif step["op"] == "copy":
+                leave_alone(step)
+            elif step["op"] in ("copy", "compress"):
                 _undo_copy(step)
+            elif step["op"] == "unpack":
+                _undo_copy(step)
+                activity.finish_step(step["id"], "undone")
+                taken += 1
+                continue
+            elif step["op"] == "extract":
+                all_kept = kept and not taken
+                taken = kept = 0
+                if all_kept:
+                    continue
             elif step["op"] == "shortcut":
                 fileops.recycle(step["dst"])
             elif step["op"] == "mkdir":
@@ -193,11 +294,15 @@ def undo_run(activity: Activity, run_id: int, origins: set[str] | None = None) -
             elif step["op"] == "recycle":
                 if os.path.lexists(step["src"]):
                     raise fileops.StepError("another file is in its old place now.")
-                fileops.restore_recycled(step["src"])
+                fileops.restore_recycled(step["src"], size=step["size"], mtime_ns=step["mtime"])
+                leave_alone(step)
             else:
                 continue
         except fileops.StepError as exc:
+            if step["op"] == "recycle" and (step["status"] == "done" or not os.path.lexists(step["src"])):
+                lost.add(step["origin"])
             if step["status"] == "done":  # a "started" step may never have happened
+                kept += step["op"] == "unpack"
                 result.problems.append(f"{name}: {exc}")
             continue
         activity.finish_step(step["id"], "undone")

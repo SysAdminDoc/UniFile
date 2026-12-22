@@ -12,7 +12,7 @@ from PyQt6.QtCore import QObject, QPoint, QPointF, Qt
 from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtWidgets import QApplication, QPushButton
 
-from tests.folder_rules_kit import ANY, move, rename, rule
+from tests.folder_rules_kit import ANY, UsbDrive, move, rename, rule
 from unifile import cli_folder_rules, folder_rules_mixin, shell_integration, widgets
 from unifile.dialogs import folder_rules as window_module
 from unifile.dialogs.folder_rule_editor import ConditionRow, RuleEditor, choose
@@ -124,6 +124,7 @@ def test_editor_gives_back_exactly_what_it_was_given(qtbot):
             {"type": "category", "where": "library", "clash": "number"},
             {"type": "rename", "name": "{name}", "clash": "number"}, {"type": "shortcut", "folder": "C", "clash": "skip"},
             {"type": "run", "program": "C:\\x.exe", "args": "{path}"}, {"type": "notify", "message": "hi"},
+            {"type": "compress", "folder": "D"}, {"type": "extract", "folder": "{name}"},
             {"type": "open"}, {"type": "print"}, {"type": "recycle"}, {"type": "ignore"}]}))
     for item in rules:
         editor.load(item, [])
@@ -143,7 +144,7 @@ def test_editor_fits_beside_the_rule_list(qtbot):
     qtbot.addWidget(editor)
     editor.load(model.normalize_rule(rule(
         [("size", "between", "1 MB", "2 MB")], move("A"), {"type": "category", "where": "library", "clash": "number"},
-        {"type": "run", "program": "C:\\x.exe", "args": "{path}"})), [])
+        {"type": "run", "program": "C:\\x.exe", "args": "{path}"}, {"type": "compress", "folder": "A"})), [])
     editor.show()
     assert editor.minimumSizeHint().width() <= 620  # wider than this and the value field is cut off
 
@@ -173,6 +174,19 @@ def test_actions_can_be_added_moved_and_removed(qtbot):
     data = editor.data()
     assert [item["type"] for item in data["actions"]] == ["rename", "move", "notify"]
     assert data["conditions"] == []
+
+
+def test_compress_and_extract_say_the_original_stays(qtbot):
+    editor = RuleEditor()
+    qtbot.addWidget(editor)
+    editor.load(model.normalize_rule(rule(PDF, move("A"))), [])
+    [action] = editor.rows["actions"]
+    assert action.lbl_original.isHidden()
+    for kind, hint in (("compress", "Zipped"), ("extract", "{name}")):
+        choose(action.type, kind)
+        assert not action.lbl_original.isHidden() and action.clash.isHidden() and not action.folder.isHidden()
+        assert action.folder.line.placeholderText().startswith(hint)
+        assert editor.data()["actions"] == [{"type": kind, "folder": "A"}]
 
 
 # The window -------------------------------------------------------------------
@@ -235,6 +249,17 @@ def test_window_walks_from_a_new_folder_to_undo(window, qtbot, box):
     qtbot.waitUntil(lambda: dialog.lbl_status.text() == "1 change undone.", timeout=5000)
 
 
+def test_rule_tester_marks_a_file_it_cannot_judge(window, qtbot, box):
+    box.file("a.txt", "Date 03/04/2026")
+    box.file("b.txt", "March 4, 2026")
+    box.rules(rule([("doc_date", "after", "2020-01-01")], move("Dated")))
+    dialog = window()
+    qtbot.waitUntil(lambda: dialog.lbl_test.text() == "Matches 1 of 2 files in the folder", timeout=5000)
+    sure, unsure = (dialog.lst_test.item(row) for row in range(2))
+    assert sure.text().startswith("✓ b.txt") and unsure.text().startswith("? a.txt") and "could be" in unsure.text()
+    assert unsure.toolTip().startswith("Can't tell: Document date is after 2020-01-01. The date")
+
+
 def test_window_only_moves_ticked_files(window, qtbot, box):
     box.file("a.pdf")
     box.file("b.pdf")
@@ -246,6 +271,62 @@ def test_window_only_moves_ticked_files(window, qtbot, box):
     dialog.apply_preview()
     qtbot.waitUntil(lambda: "undo" in dialog.lbl_status.text(), timeout=5000)
     assert box.tree() == ["Out/b.pdf", "a.pdf"]
+
+
+def test_activity_says_what_waits_for_a_drive(window, qtbot, box, tmp_path, monkeypatch):
+    usb = UsbDrive(tmp_path / "stick", monkeypatch)
+    for name in ("a.pdf", "b.pdf"):
+        box.file(name)
+    box.rules(rule(PDF, move(usb.path("Bills"))), watch=True, settle=0)
+    watcher = service.FolderWatcher(box.service)
+    watcher.tick()
+    dialog = window()
+    dialog.tabs.setCurrentIndex(2)
+    qtbot.waitUntil(lambda: not dialog.lbl_waiting.isHidden(), timeout=5000)
+    assert dialog.lbl_waiting.text().startswith(f"Waiting for {usb.name} (2 files from Inbox).")
+    dialog.tabs.setCurrentIndex(1)
+    qtbot.waitUntil(lambda: dialog.tbl_preview.rowCount() == 2, timeout=5000)
+    assert dialog.lbl_preview.text() == f"0 of 2 files would change. 2 wait until {usb.name} is connected."
+    assert dialog.tbl_preview.item(0, 4).text() == "Waiting" and not dialog.btn_apply.isEnabled()
+
+
+@pytest.mark.parametrize(("button", "tree"), [("btn_run_held", ["Bills/a.pdf", "Bills/b.pdf", "Bills/c.pdf"]),
+                                              ("btn_skip_held", ["a.pdf", "b.pdf", "c.pdf"])])
+def test_a_held_run_is_answered_in_activity(window, qtbot, box, button, tree):
+    for name in ("a.pdf", "b.pdf", "c.pdf"):
+        box.file(name)
+    box.rules(rule(PDF, move("Bills")), watch=True, settle=0, limit=2)
+    watcher = service.FolderWatcher(box.service)
+    watcher.tick()
+    dialog = window()
+    dialog.tabs.setCurrentIndex(2)
+    qtbot.waitUntil(lambda: not dialog.box_held.isHidden(), timeout=5000)
+    assert "3 files would change" in dialog.lbl_held.text()
+    assert [dialog.tbl_held.item(0, column).text() for column in range(3)] == [
+        "a.pdf", f"move to {os.path.join('Bills', 'a.pdf')}", "Rule"]
+    assert box.tree() == ["a.pdf", "b.pdf", "c.pdf"]
+    getattr(dialog, button).click()
+    qtbot.waitUntil(lambda: dialog.box_held.isHidden(), timeout=5000)
+    assert box.tree() == tree
+    assert ("undo" if button == "btn_run_held" else "left alone") in dialog.lbl_status.text()
+
+
+def test_a_held_run_that_changed_is_shown_again_instead_of_run(window, qtbot, box):
+    for name in ("a.pdf", "b.pdf", "c.pdf"):
+        box.file(name)
+    ruleset = box.rules(rule(PDF, move("Bills")), watch=True, settle=0, limit=2)
+    service.FolderWatcher(box.service).tick()
+    dialog = window()
+    dialog.tabs.setCurrentIndex(2)
+    qtbot.waitUntil(lambda: dialog.tbl_held.rowCount() == 3, timeout=5000)
+    (box.inbox / "c.pdf").unlink()
+    time.sleep(0.05)
+    box.service.plan_held_again(ruleset, box.service.document(), [
+        (str(box.inbox / name), os.lstat(box.inbox / name)) for name in ("a.pdf", "b.pdf")])
+    dialog.btn_run_held.click()
+    qtbot.waitUntil(lambda: dialog.tbl_held.rowCount() == 2, timeout=5000)
+    assert "here's the new list" in dialog.lbl_status.text()
+    assert box.tree() == ["a.pdf", "b.pdf"]
 
 
 def test_unsaved_edits_survive_closing_and_can_be_discarded(window, box):
@@ -276,11 +357,13 @@ def test_saving_keeps_folders_added_from_outside(window, box, tmp_path):
     dialog = window()
     document = box.service.document()
     document["sets"].append(model.new_set(str(tmp_path / "other")))
+    document["lists"].append({"name": "images", "items": "jpg"})
     box.service.store.save(document)
     dialog.editor.name.setText("Changed")
     assert dialog.save()
-    saved = box.service.document()["sets"]
-    assert [item["rules"][0]["name"] if item["rules"] else "" for item in saved] == ["Changed", ""]
+    saved = box.service.document()
+    assert [item["rules"][0]["name"] if item["rules"] else "" for item in saved["sets"]] == ["Changed", ""]
+    assert saved["lists"] == [{"name": "images", "items": "jpg"}]
 
 
 def test_pausing_does_not_save_other_edits(window, box):
@@ -302,6 +385,9 @@ def test_folder_settings_rules_and_tags_edit_the_draft(window, box):
     dialog.remove_rule()
     dialog.lst_rules.item(0).setCheckState(Qt.CheckState.Unchecked)
     dialog.chk_subfolders.setChecked(True)
+    assert dialog.spn_limit.value() == 25
+    dialog.spn_limit.setValue(0)
+    assert dialog.spn_limit.text() == "Never ask"
     dialog.txt_skip.setPlainText("*.log\n\n Private/ ")
     dialog.add_tag()
     dialog.tbl_tags.item(0, 0).setText("show")
@@ -311,8 +397,87 @@ def test_folder_settings_rules_and_tags_edit_the_draft(window, box):
     document = box.service.document()
     saved = document["sets"][0]
     assert [(item["name"], item["enabled"]) for item in saved["rules"]] == [("Two", False), ("One", True)]
-    assert saved["subfolders"] and saved["skip"] == ["*.log", "Private/"]
+    assert saved["subfolders"] and saved["skip"] == ["*.log", "Private/"] and saved["limit"] == 0
     assert document["tags"][0]["name"] == "show"
+
+
+def test_shared_lists_and_folders_are_edited_in_one_place(window, box, tmp_path):
+    box.rules(rule([("extension", "one_of", "jpg")], move("A")), rule(PDF, move("B")))
+    dialog = window()
+    dialog.add_shared("lists")
+    lists, folders = dialog.tbl_shared["lists"], dialog.tbl_shared["folders"]
+    assert "at least one item" in dialog.lbl_shared.text()
+    lists.item(0, 1).setText("jpg, png")
+    dialog.add_shared_folder(str(tmp_path / "My Archive"))
+    assert folders.item(0, 0).text() == "my_archive" and dialog.lbl_shared.text() == ""
+
+    condition, action = dialog.editor.rows["conditions"][0], dialog.editor.rows["actions"][0]
+    assert not condition.btn_lists.isHidden()
+    condition.list_menu().actions()[0].trigger()
+    assert condition.value.text() == "jpg, {list:list1}"
+    first = action.folder.tag_menu().actions()[0]
+    assert first.text().startswith("{my_archive}")
+    first.trigger()
+    assert action.folder.line.text() == "{my_archive}" + os.sep + "A"
+    assert not any("my_archive" in item.text() for item in action.name.tag_menu().actions())
+    assert lists.item(0, 2).text() == folders.item(0, 2).text() == "1 rule"
+
+    lists.item(0, 0).setText("Bad name")
+    assert lists.item(0, 0).text() == "list1" and "lowercase" in dialog.lbl_status.text()
+    lists.item(0, 0).setText("images")
+    folders.item(0, 0).setText("archive")
+    assert dialog.editor.rows["conditions"][0].value.text() == "jpg, {list:images}"
+    assert dialog.save()
+    saved = box.service.document()
+    assert saved["lists"] == [{"name": "images", "items": "jpg, png"}]
+    assert saved["folders"] == [{"name": "archive", "path": str(tmp_path / "My Archive")}]
+    assert saved["sets"][0]["rules"][0]["actions"][0]["folder"] == "{archive}" + os.sep + "A"
+
+    lists.selectRow(0)
+    lists.setCurrentCell(0, 0)
+    dialog.remove_shared("lists")
+    folders.setCurrentCell(0, 0)
+    dialog.remove_shared("folders")
+    kept = dialog.draft["sets"][0]["rules"][0]
+    assert kept["conditions"][0]["value"] == "jpg, jpg, png"
+    assert kept["actions"][0]["folder"] == str(tmp_path / "My Archive" / "A")
+    assert dialog.draft["lists"] == dialog.draft["folders"] == []
+
+
+def test_replacing_a_folder_shows_the_rules_first_and_can_be_undone(window, box, tmp_path):
+    old, new = str(tmp_path / "old"), str(tmp_path / "new")
+    box.rules(rule(PDF, move(old), name="Bills"), rule(PDF, move(os.path.join(old, "Scans")), name="Scans"),
+              rule(PDF, move("Here"), name="Here"))
+    dialog = window()
+    assert not dialog.btn_replace.isEnabled()
+    dialog.txt_from.setText(old)
+    assert dialog.lbl_uses.text() == "2 places with this folder:" and not dialog.btn_replace.isEnabled()
+    dialog.txt_to.setText("new")
+    assert "full path" in dialog.lbl_uses.text() and not dialog.btn_replace.isEnabled()
+    dialog.txt_to.setText(new)
+    assert [text.split("\n")[0] for text in names(dialog.lst_uses)] == ["Inbox, Bills", "Inbox, Scans"]
+    assert not dialog.dirty
+    dialog.btn_replace.click()
+
+    def folders():
+        return [item["actions"][0]["folder"] for item in dialog.draft["sets"][0]["rules"]]
+    assert folders() == [new, os.path.join(new, "Scans"), "Here"] and dialog.save()
+    assert dialog.editor.rows["actions"][0].folder.line.text() == new
+    dialog.btn_unreplace.click()
+    assert folders() == [old, os.path.join(old, "Scans"), "Here"]
+    assert not dialog.btn_unreplace.isEnabled() and dialog.btn_save.isEnabled()
+
+
+def test_window_export_and_import_carry_shared_entries(window, box, tmp_path):
+    ruleset = box.rules(rule([("extension", "one_of", "{list:images}")], move("Out")))
+    box.service.store.save({"sets": [ruleset], "lists": [{"name": "images", "items": "jpg"}]})
+    dialog, target = window(), str(tmp_path / "rules.json")
+    dialog.export_file(target)
+    dialog.draft["lists"][0]["items"] = "gif"
+    dialog.import_file(target)
+    assert [entry["name"] for entry in dialog.draft["lists"]] == ["images", "images_2"]
+    assert dialog.draft["sets"][1]["rules"][0]["conditions"][0]["value"] == "{list:images_2}"
+    assert '"images_2"' in dialog.lbl_status.text()
 
 
 def test_layout_can_be_saved_and_put_back(window, qtbot, box):
@@ -404,6 +569,17 @@ def test_watched_folder_sorts_itself_and_says_so(app_window, qtbot, box):
     qtbot.waitUntil(lambda: box.tree() == ["Bills/bill.pdf"], timeout=8000)
     qtbot.waitUntil(lambda: bool(app_window._tray.messages), timeout=8000)
     assert any("Folder Rules: Inbox" in line for line in app_window.lines)
+
+
+@pytest.mark.slow
+def test_a_held_run_is_announced_in_the_tray(app_window, qtbot, box):
+    for name in ("a.pdf", "b.pdf"):
+        box.file(name)
+    box.rules(rule(PDF, move("Bills")), watch=True, settle=0, limit=1)
+    app_window.start_folder_rules()
+    qtbot.waitUntil(lambda: bool(app_window._tray.messages), timeout=8000)
+    assert app_window._tray.messages[0].startswith("Inbox: The rules want to change 2 files at once.")
+    assert box.tree() == ["a.pdf", "b.pdf"]
 
 
 @pytest.mark.slow

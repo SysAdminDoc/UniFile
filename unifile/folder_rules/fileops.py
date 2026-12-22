@@ -1,4 +1,4 @@
-"""UniFile -- folder rules: the operations that start a program or make a shortcut.
+"""UniFile -- folder rules: the operations that start a program, make a shortcut or use an archive.
 
 Moving, copying and recycling come from ``unifile.fileops``, which never overwrites a file.
 """
@@ -9,29 +9,52 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 
+from unifile import archive_indexer
+from unifile.cloud_storage import is_placeholder_file
 from unifile.fileops import (  # the runner and planner reach these through this module
     TEMP_SUFFIX,
     FileBusy,
     NameTaken,
     StepError,
+    _Leaving,
+    _raise_readable,
     _recycle_problem,
     copy_file,
+    free_name,
     make_folders,
     move_file,
     recycle,
     restore_recycled,
+    same_content,
+    stamp,
 )
 from unifile.folder_rules.facts import RUNNABLE, split_name
 
 RUN_TIMEOUT = 300
 _WINDOWS = os.name == "nt"
 _BATCH_UNSAFE = re.compile(r'[%"&|<>^!()\r\n]')
+_MOUNTED = re.compile(r"/Volumes/[^/]+|(?:/run)?/media/[^/]+/[^/]+")
 
 __all__ = [
-    "TEMP_SUFFIX", "FileBusy", "NameTaken", "StepError", "_recycle_problem", "copy_file", "make_folders",
-    "move_file", "open_file", "print_file", "recycle", "restore_recycled", "run_program", "shortcut", "split_arguments",
+    "TEMP_SUFFIX", "FileBusy", "NameTaken", "StepError", "_raise_readable", "_recycle_problem", "compress",
+    "copy_file", "drive_of", "free_name", "make_folders", "missing_drive", "move_file", "open_file", "print_file",
+    "recycle", "restore_recycled", "run_program", "same_content", "shortcut", "split_arguments", "unpacked",
 ]
+
+
+def drive_of(path: str) -> str:
+    """Return the drive, network share or place in /media or /Volumes that *path* is on, if it has one."""
+    mounted = _MOUNTED.match(path)
+    return os.path.splitdrive(path)[0] or (mounted.group() if mounted else "")
+
+
+def missing_drive(path: str) -> str:
+    """Return the drive of *path* when it isn't connected, or an empty string."""
+    drive = drive_of(path)
+    return drive if drive and not os.path.exists(drive + os.sep) else ""
 
 
 def shortcut(target: str, link: str) -> None:
@@ -40,6 +63,42 @@ def shortcut(target: str, link: str) -> None:
         raise NameTaken("A shortcut with that name is already there.")
     if not QFile.link(target, link):
         raise StepError("The shortcut couldn't be created.")
+
+
+@contextmanager
+def _made_from(source: str, make: Callable[..., AbstractContextManager[str]]) -> Iterator[str]:
+    """Make something from a file out of sight, and turn what goes wrong into words."""
+    if is_placeholder_file(source):
+        raise StepError("It's only in the cloud, and opening it would download it.")
+    root = archive_indexer.archive_temp_root()
+    if _WINDOWS:
+        root = "\\\\?\\" + os.path.abspath(root)  # an archive can hold longer paths than Windows normally takes
+    with ExitStack() as cleanup:
+        try:
+            with _Leaving(source):  # Windows lets nobody write to it while it's being read
+                before = stamp(source)
+                made = cleanup.enter_context(make(source, temp_root=root))
+                changed = stamp(source) != before
+        except archive_indexer.ArchiveExtractionError as exc:
+            raise StepError(f"{exc}.") from exc
+        except Exception as exc:  # every archive format has errors of its own
+            if isinstance(exc, OSError) and exc.errno:
+                _raise_readable(exc, source)
+            raise StepError(f"The archive couldn't be read. It may be damaged or need a password ({exc}).") from exc
+        if changed:
+            raise StepError("The file changed while it was being read, so it was left alone.")
+        yield made
+
+
+def compress(src: str, dst: str) -> None:
+    """Put a file into a new ZIP at *dst*, which must be free and in a folder that exists."""
+    with _made_from(src, archive_indexer.compressed_file) as made:
+        move_file(made, dst)
+
+
+def unpacked(archive: str) -> AbstractContextManager[str]:
+    """Extract an archive and yield the private folder with its content, which is removed afterwards."""
+    return _made_from(archive, archive_indexer.extracted_archive)
 
 
 def _launch(path: str, verb: str) -> None:

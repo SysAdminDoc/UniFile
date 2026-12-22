@@ -20,6 +20,7 @@ The index database lives at:
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -32,7 +33,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import _APP_DATA_DIR
+from unifile.fileops import unlocked
 from unifile.sqlite_policy import connect_sqlite
 
 _DB_PATH = os.path.join(_APP_DATA_DIR, "archive_index.sqlite")
@@ -41,6 +44,11 @@ _SUPPORTED_EXTENSIONS = {".zip", ".7z", ".rar", ".tar",
                           ".tar.xz", ".txz"}
 _DEFAULT_MAX_FILES = 10_000
 _DEFAULT_MAX_TOTAL_SIZE = 2 * 1024 * 1024 * 1024
+_WINDOWS = os.name == "nt"
+# Windows drops a dot or a space at the end of a name, keeps some names for devices, and takes
+# "a.txt:b" for a hidden part of a.txt.
+_NOT_ON_WINDOWS = re.compile(
+    r'[<>:"|?*\x00-\x1f]|[. ]$|^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)', re.IGNORECASE)
 
 
 class ArchiveExtractionError(RuntimeError):
@@ -71,6 +79,8 @@ def _safe_member_name(root: str, member_name: str) -> str | None:
     parts = [part for part in name.split("/") if part not in ("", ".")]
     if any(part == ".." for part in parts):
         raise ArchiveExtractionError(f"Unsafe parent traversal in archive path: {member_name}")
+    if _WINDOWS and any(map(_NOT_ON_WINDOWS.search, parts)):
+        raise ArchiveExtractionError(f"Windows can't use a name from the archive: {member_name}")
     if not parts:
         return None
     destination_root = Path(root).resolve()
@@ -96,6 +106,66 @@ def _validate_limits(file_count: int, total_size: int, *, max_files: int,
         )
 
 
+def _reject_doubles(destinations: list[str | None]) -> None:
+    """Refuse an archive in which one file would take the place of another."""
+    seen: set[str] = set()
+    for destination in filter(None, destinations):
+        key = os.path.normcase(destination)
+        if key in seen:
+            raise ArchiveExtractionError(
+                f"Two files in the archive have the same name: {os.path.basename(destination)}"
+            )
+        seen.add(key)
+
+
+def _zip_date(info) -> float:
+    try:
+        return time.mktime((*info.date_time, 0, 0, -1))
+    except (ValueError, OverflowError):
+        return time.time()
+
+
+def _write_member(source, destination: str, modified: float) -> None:
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    with source, open(destination, "xb") as target:
+        shutil.copyfileobj(source, target)
+    with contextlib.suppress(OSError, OverflowError, ValueError):  # some archives hold impossible dates
+        os.utime(destination, (modified, modified))
+
+
+def _mark_path(path: str) -> str:
+    """Return where Windows notes that a file was downloaded. The prefix lifts the limit on a path's length."""
+    path = os.path.abspath(path)
+    if not path.startswith("\\\\?\\"):
+        path = "\\\\?\\UNC" + path[1:] if path.startswith("\\\\") else "\\\\?\\" + path
+    return path + ":Zone.Identifier"
+
+
+def _carry_mark(source: str, root: str) -> None:
+    """Give every file under *root* the Mark of the Web *source* has, so Windows still warns about them."""
+    if not _WINDOWS:
+        return
+    try:
+        with open(_mark_path(source), "rb") as handle:
+            mark = handle.read()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.EINVAL):  # it has none, or its drive can't keep one
+            return
+        raise
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    for folder, _folders, names in os.walk(root, onerror=fail):
+        for name in names:
+            path = os.path.join(folder, name)
+            info = os.stat(path)
+            with unlocked(path):
+                with open(_mark_path(path), "wb") as handle:
+                    handle.write(mark)
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))  # the mark counts as a change
+
+
 def _zip_member_is_link(info) -> bool:
     mode = (getattr(info, "external_attr", 0) >> 16) & 0xFFFF
     return stat.S_ISLNK(mode)
@@ -119,15 +189,14 @@ def _extract_zip(path: str, root: str, *, max_files: int,
                 )
             destination = _safe_member_name(root, info.filename)
             destinations.append((info, destination))
+        _reject_doubles([destination for info, destination in destinations if not info.is_dir()])
         for info, destination in destinations:
             if destination is None:
                 continue
             if info.is_dir():
                 os.makedirs(destination, exist_ok=True)
                 continue
-            os.makedirs(os.path.dirname(destination), exist_ok=True)
-            with archive.open(info, "r") as source, open(destination, "wb") as target:
-                shutil.copyfileobj(source, target)
+            _write_member(archive.open(info, "r"), destination, _zip_date(info))
 
 
 def _extract_tar(path: str, root: str, *, max_files: int,
@@ -148,6 +217,7 @@ def _extract_tar(path: str, root: str, *, max_files: int,
                 )
             destination = _safe_member_name(root, member.name)
             destinations.append((member, destination))
+        _reject_doubles([destination for member, destination in destinations if member.isfile()])
         for member, destination in destinations:
             if destination is None:
                 continue
@@ -157,9 +227,7 @@ def _extract_tar(path: str, root: str, *, max_files: int,
             source = archive.extractfile(member)
             if source is None:
                 raise ArchiveExtractionError(f"Could not read archive member: {member.name}")
-            os.makedirs(os.path.dirname(destination), exist_ok=True)
-            with source, open(destination, "wb") as target:
-                shutil.copyfileobj(source, target)
+            _write_member(source, destination, member.mtime)
 
 
 def _validate_optional_archive_members(path: str, root: str, *, max_files: int,
@@ -182,6 +250,7 @@ def _validate_optional_archive_members(path: str, root: str, *, max_files: int,
                              max_files=max_files, max_total_size=max_total_size)
             for info in infos:
                 _safe_member_name(root, getattr(info, "filename", ""))
+            _reject_doubles([_safe_member_name(root, getattr(info, "filename", "")) for info in files])
         return
     try:
         import rarfile
@@ -198,6 +267,7 @@ def _validate_optional_archive_members(path: str, root: str, *, max_files: int,
                          max_files=max_files, max_total_size=max_total_size)
         for info in infos:
             _safe_member_name(root, getattr(info, "filename", ""))
+        _reject_doubles([_safe_member_name(root, getattr(info, "filename", "")) for info in files])
 
 
 def _extract_optional_archive(path: str, root: str, *, max_files: int,
@@ -231,6 +301,17 @@ def _extract_archive_to(path: str, root: str, *, max_files: int,
 
 
 @contextlib.contextmanager
+def _private_folder(temp_root: str | None):
+    base = os.path.abspath(temp_root or archive_temp_root())
+    os.makedirs(base, exist_ok=True)
+    root = tempfile.mkdtemp(prefix="archive-", dir=base)
+    try:
+        yield root
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@contextlib.contextmanager
 def extracted_archive(path: str, *, temp_root: str | None = None,
                       max_files: int = _DEFAULT_MAX_FILES,
                       max_total_size: int = _DEFAULT_MAX_TOTAL_SIZE):
@@ -238,22 +319,40 @@ def extracted_archive(path: str, *, temp_root: str | None = None,
 
     Archive member names are validated before any bytes are written.  Symlinks,
     device entries, parent traversal, absolute paths, and oversized archives
-    are rejected.  The yielded directory is removed on both success and error.
+    are rejected.  Every file gets the archive's Mark of the Web.  The yielded
+    directory is removed on both success and error.
     """
     archive_path = os.path.abspath(path)
     if not os.path.isfile(archive_path):
         raise ArchiveExtractionError(f"Archive not found: {path}")
     if max_files < 1 or max_total_size < 1:
         raise ValueError("Extraction safety limits must be positive")
-    base = os.path.abspath(temp_root or archive_temp_root())
-    os.makedirs(base, exist_ok=True)
-    root = tempfile.mkdtemp(prefix="archive-", dir=base)
-    try:
+    with _private_folder(temp_root) as root:
         _extract_archive_to(
             archive_path, root, max_files=max_files, max_total_size=max_total_size)
+        _carry_mark(archive_path, root)
         yield root
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def compressed_file(path: str, *, temp_root: str | None = None,
+                    max_total_size: int = _DEFAULT_MAX_TOTAL_SIZE):
+    """Put one file into a ZIP in a private temporary directory and always clean it.
+
+    The limits are the ones for extracting, so what goes in can come out again.
+    Yields the path of the ZIP, which has the file's Mark of the Web.
+    """
+    import zipfile
+
+    name = os.path.basename(path)
+    with _private_folder(temp_root) as root:
+        _validate_limits(1, os.path.getsize(path), max_files=1, max_total_size=max_total_size)
+        _safe_member_name(root, name)
+        target = os.path.join(root, "new.zip")
+        with zipfile.ZipFile(target, "x", zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
+            archive.write(path, name)
+        _carry_mark(path, root)
+        yield target
 
 
 def classify_extracted_archive(path: str, classifier, *,
@@ -568,13 +667,13 @@ def _is_archive(path: str) -> bool:
 # ── Cache helpers ─────────────────────────────────────────────────────────────
 
 def _is_cached(conn: sqlite3.Connection, path: str) -> bool:
-    """Return True if the archive is already indexed and still fresh."""
+    """Return True if the archive is already indexed and still fresh. One that couldn't be read is tried again."""
     try:
         st = os.stat(path)
     except OSError:
         return False
     row = conn.execute(
-        "SELECT mtime, size FROM archive_meta WHERE path = ?", (path,)
+        "SELECT mtime, size FROM archive_meta WHERE path = ? AND error IS NULL", (path,)
     ).fetchone()
     if not row:
         return False
@@ -616,6 +715,8 @@ def scan_file(path: str, *, force: bool = False) -> ArchiveScanResult:
     Returns an :class:`ArchiveScanResult`.
     """
     path = os.path.abspath(path)
+    if is_placeholder_file(path):  # opening it would download it
+        return ArchiveScanResult(archive_path=path, entries=[], error="It's only in the cloud.")
     conn = _db()
 
     with _db_operation_lock:

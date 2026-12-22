@@ -161,6 +161,9 @@ class FolderRulesMixin:
                 self._tray.showMessage("UniFile", "\n".join(texts[:4]), QSystemTrayIcon.MessageIcon.Information, 4000)
         elif payload[1]:
             ruleset = self._folder_rules.find(payload[0])
-            self._log(f"Folder Rules: {ruleset['name'] + ': ' if ruleset else ''}{payload[1]}")
+            text = f"{ruleset['name'] + ': ' if ruleset else ''}{payload[1]}"
+            self._log(f"Folder Rules: {text}")
+            if kind == "held" and self._tray and self._tray.isVisible():
+                self._tray.showMessage("UniFile", text, QSystemTrayIcon.MessageIcon.Information, 8000)
         if self._folder_rules_dialog is not None:
             self._folder_rules_dialog.on_watch_event(kind, payload)

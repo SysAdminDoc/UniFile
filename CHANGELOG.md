@@ -18,6 +18,11 @@ All notable changes to UniFile will be documented in this file.
 - Projects and installed apps stay in one piece. A folder with a Git repository, a `package.json`, a Visual Studio, Python, Unity, Unreal, Godot or Blender project, or an uninstaller in it is never sorted file by file. Allow any of them one by one in Tools > Protected Paths > Projects and Apps.
 - Every scan says what it left alone and why: links, protected folders, unfinished downloads, Office lock files, projects and apps. `unifile scan` prints it and has it in its `--json` output.
 - Files that are only in the cloud (OneDrive, Dropbox, iCloud Drive and others) are sorted by name and date, and scans say how many there were. They stay online only. Moving one out of its sync folder is refused, with the reason. `unifile watch` tries such a file again once it's downloaded.
+- Folder Rules waits for a drive that isn't connected. The files stay where they are, Activity says which drive they're waiting for, and they're sorted once it's back.
+- A watched folder asks first when a run would change more than 25 files. The plan waits under Activity until you choose Run or Skip. You can change the number or turn it off.
+- Lists and folders with a name that any folder rule can use. Change one and every rule follows. You can also replace a folder in all rules at once, see which rules it affects first, and undo it.
+- Folder rules can use the date, total and vendor on a receipt or an invoice. If a date or total could be read two ways, the file stays put and you're told why.
+- Folder rules can compress a file to a ZIP or extract an archive. Neither replaces a file, both can be undone, and the original stays unless the rule recycles it. Files from a downloaded archive keep Windows' warning.
 - `--tray` starts UniFile in the system tray, and Folder Rules has a switch to start it there when you sign in to Windows.
 
 ### Changed
@@ -76,6 +81,8 @@ All notable changes to UniFile will be documented in this file.
 - PC Files no longer offers to move a folder that has a protected folder or an installed app in it.
 - Protected folders are also left alone when you get to them through a junction or another name for the same place.
 - An empty folder that got a file after the scan isn't removed by Cleanup.
+- The archive index downloaded archives that were only in the cloud. It leaves them alone now and indexes them once they're on your PC.
+- An archive that couldn't be read once was never tried again until it changed. Now it's read again on the next scan.
 
 ## [v9.3.34] - Roadmap Drain
 

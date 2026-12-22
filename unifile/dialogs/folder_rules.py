@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import os
 import time
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -15,6 +16,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -25,6 +27,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -38,7 +41,7 @@ from unifile.cli_folder_rules import count, describe_step
 from unifile.config import get_active_stylesheet, get_active_theme, load_json_safe, save_json_safe
 from unifile.dialogs.common import build_dialog_header
 from unifile.dialogs.folder_rule_editor import RuleEditor, choose, combo, small_button
-from unifile.folder_rules import FolderRules, export_sets, import_sets, new_rule, new_set
+from unifile.folder_rules import FolderRules, add_import, export_sets, new_rule, new_set
 from unifile.folder_rules.conditions import explain
 from unifile.folder_rules.facts import FileFacts
 from unifile.folder_rules.model import (
@@ -53,14 +56,27 @@ from unifile.folder_rules.model import (
     with_new_ids,
 )
 from unifile.folder_rules.packs import PACKS, pack_rules
+from unifile.folder_rules.shared import (
+    VALUE,
+    FolderUse,
+    entry_problem,
+    folder_uses,
+    free_name,
+    name_problem,
+    put,
+    rename,
+    uses,
+    written_out,
+)
 from unifile.folder_rules.tokens import Expander
 
 TEST_LIMIT = 300
 _PATH = Qt.ItemDataRole.UserRole
 _STATUS = {"ready": "Ready", "handled": "Already handled", "nothing": "No change", "ignored": "Left alone",
-           "blocked": "Needs a look", "busy": "In use"}
-_ACTION_NAMES = {"move": "Move", "copy": "Copy", "recycle": "Recycle", "shortcut": "Shortcut", "open": "Open",
-                 "print": "Print", "run": "Run", "notify": "Notify"}
+           "blocked": "Needs a look", "waiting": "Waiting", "busy": "In use"}
+_ANSWERS = {True: "Yes", False: "No", None: "Can't tell"}
+_ACTION_NAMES = {"move": "Move", "copy": "Copy", "recycle": "Recycle", "compress": "Compress",
+                 "extract": "Extract", "shortcut": "Shortcut", "open": "Open", "print": "Print", "run": "Run", "notify": "Notify"}
 _TAG_FIELDS = ("name", "source", "find", "replace")
 
 
@@ -119,6 +135,8 @@ class FolderRulesDialog(QDialog):
         self._latest: dict[str, int] = {}
         self._loading = False
         self._plan: Any = None
+        self._held: Any = None
+        self._replaced: list[FolderUse] = []
         self._draft_file = f"{service.store.path}.draft"
         self.setWindowTitle("Folder Rules")
         self.setMinimumSize(980, 640)
@@ -160,7 +178,7 @@ class FolderRulesDialog(QDialog):
         self.tabs = QTabWidget()
         for title, page in (("Rules", self._build_rules()), ("Preview", self._build_preview()),
                             ("Activity", self._build_activity()), ("Folder", self._build_settings()),
-                            ("Your tags", self._build_tags())):
+                            ("Your tags", self._build_tags()), ("Shared", self._build_shared())):
             self.tabs.addTab(page, title)
         self.tabs.currentChanged.connect(self._tab_changed)
         body.addWidget(self.tabs)
@@ -190,6 +208,9 @@ class FolderRulesDialog(QDialog):
         self.lst_sets = QListWidget()
         self.lst_sets.setAccessibleName("Folders with rules")
         self.lst_sets.setMinimumWidth(210)
+        self.lst_sets.setWordWrap(True)
+        self.lst_sets.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.lst_sets.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.lst_sets.currentRowChanged.connect(self._set_selected)
         self.lst_sets.itemChanged.connect(self._set_toggled)
         column.addWidget(self.lst_sets, 1)
@@ -291,13 +312,39 @@ class FolderRulesDialog(QDialog):
     def _build_activity(self) -> QWidget:
         page = QWidget()
         column = QVBoxLayout(page)
+        self.lbl_waiting = QLabel("")
+        self.lbl_waiting.setWordWrap(True)
+        self.lbl_waiting.setStyleSheet(f"color: {self._theme['fg_bright']};")
+        self.lbl_waiting.hide()
+        column.addWidget(self.lbl_waiting)
+        self.box_held = QFrame()
+        self.box_held.setProperty("class", "card")
+        self.box_held.hide()
+        inside = QVBoxLayout(self.box_held)
+        self.lbl_held = QLabel("")
+        self.lbl_held.setWordWrap(True)
+        self.lbl_held.setStyleSheet(f"color: {self._theme['fg_bright']}; font-weight: 700;")
+        inside.addWidget(self.lbl_held)
+        self.tbl_held = _table(["File", "What happens", "Rule"], (0, 1))
+        self.tbl_held.setAccessibleName("Changes that wait for your answer")
+        inside.addWidget(self.tbl_held, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.btn_skip_held = _button("Skip", lambda: self.answer_held(False))
+        self.btn_skip_held.setToolTip("Leave these files where they are")
+        self.btn_run_held = _button("Run", lambda: self.answer_held(True), "success")
+        self.btn_run_held.setToolTip("Do what the list shows")
+        row.addWidget(self.btn_skip_held)
+        row.addWidget(self.btn_run_held)
+        inside.addLayout(row)
+        column.addWidget(self.box_held, 1)
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText("Search files, rules and results")
         self.txt_search.setAccessibleName("Search the activity log")
         self.txt_search.setClearButtonEnabled(True)
         self.txt_search.textChanged.connect(lambda _text: self._search_timer.start())
         column.addWidget(self.txt_search)
-        self.tbl_activity = _table(["Time", "Action", "From", "To", "Rule", "Result"], (2, 3))
+        self.tbl_activity = _table(["Time", "Action", "From", "To", "Rule", "Result"], (2, 3, 5))
         self.tbl_activity.setAccessibleName("Activity log")
         column.addWidget(self.tbl_activity, 1)
         row = QHBoxLayout()
@@ -332,6 +379,15 @@ class FolderRulesDialog(QDialog):
         self.cmb_interval = combo(INTERVALS, "Also check")
         self.cmb_interval.setToolTip("Rules about age, such as \"older than 30 days\", need a regular check.")
         form.addRow("Also check", self.cmb_interval)
+        self.spn_limit = QSpinBox()
+        self.spn_limit.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.spn_limit.setRange(0, 1_000_000)
+        self.spn_limit.setSuffix(" files")
+        self.spn_limit.setSpecialValueText("Never ask")
+        self.spn_limit.setAccessibleName("Ask before changing more than this many files")
+        self.spn_limit.setToolTip("A bigger automatic run waits under Activity until you choose Run or Skip. "
+                                  "0 switches this off.")
+        form.addRow("Ask first if over", self.spn_limit)
         self.cmb_unmatched = combo(UNMATCHED_MODES, "Files that no rule matches")
         form.addRow("Files no rule matches", self.cmb_unmatched)
         self.txt_skip = QPlainTextEdit()
@@ -345,7 +401,8 @@ class FolderRulesDialog(QDialog):
         column.addLayout(form)
         for signal in (self.txt_name.textChanged, self.txt_folder.textChanged, self.chk_watch.toggled,
                        self.chk_new.toggled, self.chk_subfolders.toggled, self.chk_notify.toggled,
-                       self.cmb_interval.currentIndexChanged, self.cmb_unmatched.currentIndexChanged,
+                       self.cmb_interval.currentIndexChanged, self.spn_limit.valueChanged,
+                       self.cmb_unmatched.currentIndexChanged,
                        self.txt_skip.textChanged):
             signal.connect(self._settings_edited)
 
@@ -393,6 +450,74 @@ class FolderRulesDialog(QDialog):
         self.lbl_tags.setWordWrap(True)
         self.lbl_tags.setStyleSheet(f"color: {self._theme['danger_fg']};")
         column.addWidget(self.lbl_tags)
+        return page
+
+    def _build_shared(self) -> QWidget:
+        page = QWidget()
+        column = QVBoxLayout(page)
+        text = QLabel("Name a list or a folder once, use it in any rule, and change it here for all of them. "
+                      "Lists go in \"is one of\", folders in any path.")
+        text.setWordWrap(True)
+        text.setStyleSheet(f"color: {self._theme['muted']};")
+        column.addWidget(text)
+        self.tbl_shared: dict[str, QTableWidget] = {}
+        tables = QHBoxLayout()
+        for key, headings, buttons in (
+            ("lists", ["List", "Items", "Used by"],
+             (("Add list", "Add a shared list", lambda: self.add_shared("lists")),)),
+            ("folders", ["Folder", "Path", "Used by"],
+             (("Add folder...", "Add a shared folder", self.add_shared_folder),)),
+        ):
+            side = QVBoxLayout()
+            table = _table(headings, (1,))
+            table.setEditTriggers(QAbstractItemView.EditTrigger.AllEditTriggers)
+            table.setAccessibleName(f"Shared {key}")
+            table.itemChanged.connect(lambda item, key=key: self._shared_edited(key, item))
+            self.tbl_shared[key] = table
+            side.addWidget(table, 1)
+            row = QHBoxLayout()
+            for label, tip, slot in buttons:
+                row.addWidget(small_button(label, tip, lambda _checked=False, call=slot: call()))
+            row.addWidget(small_button("Remove", f"Remove the selected {key[:-1]}. Rules that use it get its contents.",
+                                       lambda _checked=False, key=key: self.remove_shared(key)))
+            row.addStretch(1)
+            side.addLayout(row)
+            tables.addLayout(side, 1)
+        column.addLayout(tables, 1)
+        self.lbl_shared = QLabel("")
+        self.lbl_shared.setWordWrap(True)
+        self.lbl_shared.setStyleSheet(f"color: {self._theme['danger_fg']};")
+        column.addWidget(self.lbl_shared)
+
+        title = QLabel("Replace a folder in all rules")
+        title.setStyleSheet(f"color: {self._theme['fg_bright']}; font-weight: 700;")
+        column.addWidget(title)
+        row = QHBoxLayout()
+        self.txt_from, self.txt_to = QLineEdit(), QLineEdit()
+        for line, name, hint in ((self.txt_from, "Folder to replace", r"D:\Archive"),
+                                 (self.txt_to, "New folder", r"E:\Archive")):
+            row.addWidget(QLabel("Replace" if line is self.txt_from else "with"))
+            line.setAccessibleName(name)
+            line.setPlaceholderText(hint)
+            line.textChanged.connect(self._show_uses)
+            row.addWidget(line, 1)
+            row.addWidget(small_button("Browse...", f"Choose the {name[0].lower()}{name[1:]}",
+                                       lambda _checked=False, line=line: self._browse_into(line)))
+        column.addLayout(row)
+        self.lbl_uses = QLabel("")
+        self.lbl_uses.setWordWrap(True)
+        column.addWidget(self.lbl_uses)
+        self.lst_uses = QListWidget()
+        self.lst_uses.setAccessibleName("What replacing the folder would change")
+        self.lst_uses.setAlternatingRowColors(True)
+        column.addWidget(self.lst_uses, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.btn_unreplace = small_button("Undo replace", "Put the old folder back in these rules", self.undo_replace)
+        self.btn_replace = _button("Replace", self.replace_folder, "primary")
+        row.addWidget(self.btn_unreplace)
+        row.addWidget(self.btn_replace)
+        column.addLayout(row)
         return page
 
     # Shared helpers -----------------------------------------------------------
@@ -460,6 +585,7 @@ class FolderRulesDialog(QDialog):
         if ruleset is None:
             self.say("Add a folder to get started. Nothing moves until you say so.")
         self._show_statuses()
+        self._show_uses()
         if self.tabs.currentIndex() == 1:
             self.refresh_preview()
         self._test_timer.start()
@@ -472,7 +598,7 @@ class FolderRulesDialog(QDialog):
             if item is None:
                 continue
             active = {**ruleset, "rules": [rule for rule in ruleset["rules"] if rule["enabled"]]}
-            problems = set_problems(active, self.draft["tags"])
+            problems = set_problems(active, self.draft["tags"], self.draft)
             state = "Needs a look" if problems else statuses.get(ruleset["id"], "") or (
                 "Watching once saved" if ruleset["watch"] else "Runs when you ask")
             if not ruleset["enabled"]:
@@ -500,6 +626,7 @@ class FolderRulesDialog(QDialog):
         self._fill(self.lst_sets, len(self.draft["sets"]), row)
         self._show_statuses()
         self._show_tags()
+        self._show_shared()
         self._set_selected()
 
     def _set_selected(self, _row: int = 0) -> None:
@@ -514,6 +641,7 @@ class FolderRulesDialog(QDialog):
             self.chk_subfolders.setChecked(ruleset["subfolders"])
             self.chk_notify.setChecked(ruleset["notify"])
             choose(self.cmb_interval, ruleset["interval"])
+            self.spn_limit.setValue(ruleset["limit"])
             choose(self.cmb_unmatched, ruleset["unmatched"])
             self.txt_skip.setPlainText("\n".join(ruleset["skip"]))
         self._loading = False
@@ -555,21 +683,18 @@ class FolderRulesDialog(QDialog):
         if not path:
             return
         try:
-            sets, tags, notes = import_sets(path)
+            added, notes = add_import(self.draft, path)
         except ValueError as exc:
             self.say(str(exc))
             return
-        known = {tag["name"] for tag in self.draft["tags"]}
-        self.draft["sets"] += sets
-        self.draft["tags"] += [tag for tag in tags if tag["name"] not in known]
         self._fill_folders(len(self.draft["sets"]) - 1)
-        self.say(" ".join([f"{count(len(sets), 'folder')} imported with watching switched off.", *notes]))
+        self.say(" ".join([f"{count(added, 'folder')} imported with watching switched off.", *notes]))
 
     def export_file(self, path: str = "") -> None:
         path = path or QFileDialog.getSaveFileName(self, "Export folder rules", "folder-rules.json",
                                                    "Folder rules (*.json)")[0]
         if path:
-            done = export_sets(path, self.draft["sets"], self.draft["tags"])
+            done = export_sets(path, self.draft["sets"], self.draft["tags"], self.draft)
             self.say(f"Saved to {path}" if done else "The file couldn't be written.")
 
     def _browse_folder(self) -> None:
@@ -586,7 +711,8 @@ class FolderRulesDialog(QDialog):
             name=self.txt_name.text(), folder=os.path.normpath(folder) if folder else "",
             watch=self.chk_watch.isChecked(), new_only=self.chk_new.isChecked(),
             subfolders=self.chk_subfolders.isChecked(), notify=self.chk_notify.isChecked(),
-            interval=self.cmb_interval.currentData(), unmatched=self.cmb_unmatched.currentData(),
+            interval=self.cmb_interval.currentData(), limit=self.spn_limit.value(),
+            unmatched=self.cmb_unmatched.currentData(),
             skip=[line.strip() for line in self.txt_skip.toPlainText().splitlines() if line.strip()])
         self._changed()
         problem = folder_problem(ruleset["folder"])
@@ -603,7 +729,7 @@ class FolderRulesDialog(QDialog):
         self._loading = True
         for row, rule in enumerate(self.current["rules"] if self.current else []):
             item = self.lst_rules.item(row)
-            bad = rule["enabled"] and rule_problems(rule, self.draft["tags"])
+            bad = rule["enabled"] and rule_problems(rule, self.draft["tags"], self.draft)
             item.setText(f"{row + 1}. {rule['name'] or 'Unnamed rule'}" + ("  (needs a look)" if bad else ""))
             item.setToolTip("\n".join(problem.message for problem in bad) if bad else "")
             item.setCheckState(Qt.CheckState.Checked if rule["enabled"] else Qt.CheckState.Unchecked)
@@ -613,8 +739,8 @@ class FolderRulesDialog(QDialog):
         rule = self.current_rule
         self.editor.setVisible(rule is not None)
         if rule:
-            self.editor.load(rule, [tag["name"] for tag in self.draft["tags"]])
-            self.editor.show_problems([p.message for p in rule_problems(rule, self.draft["tags"])])
+            self.editor.load(rule, *([entry["name"] for entry in self.draft[key]] for key in ("tags", "lists", "folders")))
+            self.editor.show_problems([p.message for p in rule_problems(rule, self.draft["tags"], self.draft)])
         self._test_timer.start()
 
     def _rule_toggled(self, item: QListWidgetItem) -> None:
@@ -628,8 +754,9 @@ class FolderRulesDialog(QDialog):
         if rule is None:
             return
         rule.update(self.editor.data())
-        self.editor.show_problems([p.message for p in rule_problems(rule, self.draft["tags"])])
+        self.editor.show_problems([p.message for p in rule_problems(rule, self.draft["tags"], self.draft)])
         self._show_rules()
+        self._show_used_by()
         self._changed()
 
     def _insert_rules(self, rules: list[dict[str, Any]], row: int) -> None:
@@ -675,7 +802,7 @@ class FolderRulesDialog(QDialog):
         if rule is None:
             self.lbl_test.setText("Add a rule to see which files it matches." if ruleset else "")
             return
-        if rule_problems(rule, self.draft["tags"]) or tag_problems(self.draft["tags"]):
+        if rule_problems(rule, self.draft["tags"], self.draft) or tag_problems(self.draft["tags"]):
             self.lbl_test.setText("Finish the rule to see which files it matches.")
             return
         if folder_problem(ruleset["folder"]):
@@ -685,34 +812,37 @@ class FolderRulesDialog(QDialog):
         document = copy.deepcopy(self.draft)
         self.lbl_test.setText("Checking the folder...")
 
-        def work(cancelled: Callable[[], bool]) -> tuple[int, list[tuple[str, bool, str]]]:
+        def work(cancelled: Callable[[], bool]) -> tuple[int, int, list[tuple[str, str, str]]]:
             plan = self.service.preview(alone, document, redo=True, cancel=cancelled)
-            hits = [item for item in plan.files if item.rules or item.status in ("blocked", "busy")]
-            misses = [item for item in plan.files if not (item.rules or item.status in ("blocked", "busy"))]
+            marked: dict[str, list[Any]] = {"✓": [], "?": [], "": []}
+            for item in plan.files:
+                hit = item.rules or item.status in ("blocked", "waiting", "busy")
+                unsure = item.status == "blocked" and not item.rule_keys  # stopped before the rule could match
+                marked["?" if unsure else "✓" if hit else ""].append(item)
             rows = []
-            for item in (hits + misses)[:TEST_LIMIT]:
+            for mark, item in [(mark, item) for mark, items in marked.items() for item in items][:TEST_LIMIT]:
                 if cancelled():
                     break
                 name = os.path.relpath(item.path, ruleset["folder"])
                 result = "; ".join(describe_step(step, ruleset["folder"]) for step in item.steps) or item.message
                 try:
-                    answers = explain(alone["rules"][0], FileFacts(item.path, ruleset["folder"]), datetime.now())
+                    answers = explain(plan.ruleset["rules"][0], FileFacts(item.path, ruleset["folder"]), datetime.now())
                 except OSError:
                     answers = []
-                rows.append((f"{name}\n    {result}" if item in hits else name, item in hits,
-                             "\n".join(f"{'Yes' if answer else 'No'}: {text}" for text, answer in answers)))
-            return len(hits), len(plan.files), rows
+                rows.append((f"{name}\n    {result}" if mark else name, mark,
+                             "\n".join(f"{_ANSWERS[answer]}: {text}" for text, answer in answers)))
+            return len(marked["✓"]), len(plan.files), rows
 
         self._start("test", work, self._show_test)
 
-    def _show_test(self, result: tuple[int, int, list[tuple[str, bool, str]]]) -> None:
+    def _show_test(self, result: tuple[int, int, list[tuple[str, str, str]]]) -> None:
         hits, total, rows = result
         self.lbl_test.setText(f"Matches {hits} of {total} files in the folder" if total else "The folder has no files.")
         self.lst_test.clear()
-        for text, hit, tip in rows:
-            item = QListWidgetItem(("✓ " if hit else "    ") + text)
+        for text, mark, tip in rows:
+            item = QListWidgetItem((f"{mark} " if mark else "    ") + text)
             item.setToolTip(tip)
-            if not hit:
+            if not mark:
                 item.setForeground(self.palette().placeholderText())
             self.lst_test.addItem(item)
 
@@ -747,7 +877,7 @@ class FolderRulesDialog(QDialog):
             return
         self.tbl_preview.setRowCount(0)
         shown = [item for item in plan.files
-                 if self.chk_all.isChecked() or item.status in ("ready", "blocked", "busy")]
+                 if self.chk_all.isChecked() or item.status in ("ready", "blocked", "waiting", "busy")]
         self.tbl_preview.setRowCount(len(shown))
         root = plan.ruleset["folder"]
         for row, item in enumerate(shown):
@@ -772,9 +902,12 @@ class FolderRulesDialog(QDialog):
         if plan.problems:
             self.lbl_preview.setText("This folder won't run yet. " + plan.problems[0].message)
         else:
-            waiting = sum(item.status in ("blocked", "busy") for item in plan.files)
-            self.lbl_preview.setText(f"{ready} of {len(plan.files)} files would change."
-                                     + (f" {waiting} can't be handled as the rule asks." if waiting else ""))
+            stuck = sum(item.status in ("blocked", "busy") for item in plan.files)
+            waiting = Counter(item.drive for item in plan.files if item.status == "waiting")
+            self.lbl_preview.setText(" ".join(
+                [f"{ready} of {len(plan.files)} files would change."]
+                + ([f"{stuck} can't be handled as the rule asks."] if stuck else [])
+                + [f"{files} {'waits' if files == 1 else 'wait'} until {drive} is connected." for drive, files in waiting.items()]))
 
     def _check_all(self, on: bool) -> None:
         for row in range(self.tbl_preview.rowCount()):
@@ -811,6 +944,73 @@ class FolderRulesDialog(QDialog):
     def refresh_activity(self) -> None:
         search = self.txt_search.text()
         self._start("activity", lambda _cancelled: self.service.activity.steps(search=search), self._show_activity)
+        self.refresh_waits()
+
+    def refresh_waits(self) -> None:
+        """Look up what the watched folders wait for: a drive, or an answer."""
+        self._start("waits", lambda _cancelled: (self.service.activity.waiting(), self.service.held_runs()),
+                    self._show_waits)
+
+    def _show_waits(self, found: tuple[list[tuple[str, str, int]], list[Any]]) -> None:
+        waiting, held = found
+        names = {item["id"]: item["name"] for item in self._base["sets"] if item["enabled"] and item["watch"]}
+        drives: dict[str, list[tuple[int, str]]] = {}
+        for set_id, drive, files in waiting:
+            if set_id in names:
+                drives.setdefault(drive, []).append((files, names[set_id]))
+        lines = []
+        for drive, places in drives.items():
+            total = sum(files for files, _name in places)
+            lines.append(f"Waiting for {drive} ({count(total, 'file')} from {', '.join(name for _files, name in places)}). "
+                         f"{'It gets' if total == 1 else 'They get'} sorted once it's connected again.")
+        self.lbl_waiting.setText("\n".join(lines))
+        self.lbl_waiting.setVisible(bool(lines))
+        current = self.current["id"] if self.current else ""
+        held = sorted((run for run in held if run.set_id in names), key=lambda run: run.set_id != current)
+        self.box_held.setVisible(bool(held))
+        shown, self._held = self._held, held[0] if held else None
+        for button in (self.btn_run_held, self.btn_skip_held):
+            button.setEnabled(bool(held))
+        if not held:
+            return
+        plan = self._held.plan
+        others = ", ".join(names[run.set_id] for run in held[1:])
+        self.lbl_held.setText(
+            f"{names[self._held.set_id]}: {count(len(plan.files), 'file')} would change. Nothing happens until you "
+            "choose Run or Skip." + (f" After this: {others}." if others else ""))
+        if shown and (shown.set_id, shown.at) == (self._held.set_id, self._held.at):
+            return
+        root = plan.ruleset["folder"]
+        self.tbl_held.setRowCount(len(plan.files))
+        for row, item in enumerate(plan.files):
+            for column, (value, tip) in enumerate((
+                    (os.path.relpath(item.path, root), item.path),
+                    ("\n".join(describe_step(step, root) for step in item.steps),
+                     "\n".join(describe_step(step) for step in item.steps)), (", ".join(item.rules),) * 2)):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(tip)
+                self.tbl_held.setItem(row, column, cell)
+        self.tbl_held.resizeRowsToContents()
+
+    def answer_held(self, run: bool) -> None:
+        """Carry out or skip exactly the run that's on the screen."""
+        held = self._held
+        if held is None:
+            return
+        for button in (self.btn_run_held, self.btn_skip_held):
+            button.setEnabled(False)
+        self.say("Organizing..." if run else "")
+
+        def done(result: Any) -> None:
+            if result is None:
+                self.say("The files changed in the meantime, so here's the new list.")
+            elif run:
+                self._applied(result)
+            else:
+                self.say(f"{count(len(held.plan.files), 'file')} left alone. To sort them later, open Preview and tick "
+                         "\"Include files already handled\".")
+            self.refresh_activity()
+        self._start("answer", lambda _cancelled: self.service.answer_held(held, run), done)
 
     def _show_activity(self, rows: list[dict[str, Any]]) -> None:
         self.tbl_activity.setRowCount(len(rows))
@@ -947,6 +1147,124 @@ class FolderRulesDialog(QDialog):
             self._show_rules()
             self._changed()
 
+    # Shared lists and folders --------------------------------------------------
+    def _show_shared(self) -> None:
+        self._loading = True
+        for key, table in self.tbl_shared.items():
+            table.setRowCount(len(self.draft[key]))
+            for row, entry in enumerate(self.draft[key]):
+                table.setItem(row, 0, QTableWidgetItem(entry["name"]))
+                table.setItem(row, 1, QTableWidgetItem(entry.get(VALUE[key], "")))
+                used = QTableWidgetItem()
+                used.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                table.setItem(row, 2, used)
+        self._loading = False
+        self._show_used_by()
+
+    def _show_used_by(self) -> None:
+        self._loading = True
+        problems = []
+        rules = [rule for ruleset in self.draft["sets"] for rule in ruleset["rules"]]
+        for key, table in self.tbl_shared.items():
+            for row, entry in enumerate(self.draft[key]):
+                used = sum(uses(rule, key, entry["name"]) for rule in rules)
+                table.item(row, 2).setText(count(used, "rule") if used else "No rules yet")
+                problems.append(entry_problem(key, entry, self.draft))
+        self.lbl_shared.setText("\n".join(filter(None, problems)))
+        self.lbl_shared.setVisible(any(problems))
+        self._loading = False
+
+    def _shared_changed(self) -> None:
+        self._show_shared()
+        self._rule_selected()  # the editor may show a name that just changed
+        self._show_rules()
+        self._changed()
+
+    def _shared_edited(self, key: str, item: QTableWidgetItem) -> None:
+        if self._loading or item.column() > 1:
+            return
+        entry, text = self.draft[key][item.row()], item.text().strip()
+        if item.column() == 0:
+            others = {**self.draft, key: [other for other in self.draft[key] if other is not entry]}
+            problem = name_problem(key, text, others)
+            if problem:
+                self.say(problem)
+            else:
+                rename(self.draft["sets"], key, entry["name"], text)
+                entry["name"] = text
+        else:
+            entry[VALUE[key]] = os.path.normpath(text) if key == "folders" and text else text
+        self._shared_changed()
+
+    def add_shared(self, key: str, name: str = "", value: str = "") -> None:
+        name = free_name(name or f"{key[:-1]}1", lambda option: name_problem(key, option, self.draft))
+        self.draft[key].append({"name": name, VALUE[key]: value})
+        self._shared_changed()
+        table = self.tbl_shared[key]
+        table.setCurrentCell(table.rowCount() - 1, 0 if value else 1)
+        table.editItem(table.currentItem())
+
+    def add_shared_folder(self, folder: str = "") -> None:
+        folder = folder or QFileDialog.getExistingDirectory(self, "Choose a folder to share")
+        if folder:
+            folder = os.path.normpath(folder)
+            self.add_shared("folders", os.path.basename(folder), folder)
+
+    def remove_shared(self, key: str) -> None:
+        row = self.tbl_shared[key].currentRow()
+        if not 0 <= row < len(self.draft[key]):
+            self.say("Select a line first.")
+            return
+        entry = self.draft[key].pop(row)
+        only = {"tags": self.draft["tags"], key: [entry]}
+        self.draft["sets"] = [written_out(ruleset, only) for ruleset in self.draft["sets"]]
+        self._shared_changed()
+        self.say(f"{entry['name']} removed. Rules that used it keep working with what was in it.")
+
+    def _browse_into(self, line: QLineEdit) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Choose a folder", line.text())
+        if folder:
+            line.setText(os.path.normpath(folder))
+
+    def _show_uses(self) -> None:
+        """List what replacing the folder would change, before anything does."""
+        old, new = self.txt_from.text().strip(), self.txt_to.text().strip()
+        found = folder_uses(self.draft, old, new) if old else []
+        problem = ""
+        if new:
+            name = new[1:new.index("}")] if new.startswith("{") and "}" in new else ""
+            known = next((entry["path"] for entry in self.draft["folders"] if entry["name"] == name), "")
+            problem = entry_problem("folders", {"name": "new_folder", "path": known + new[len(name) + 2:] if known else new},
+                                    {}).partition(": ")[2]
+        self.lst_uses.clear()
+        for use in found:
+            self.lst_uses.addItem(f"{use.label}\n    {use.before}" + (f"\n    {use.after}" if new else ""))
+        self.lbl_uses.setText(
+            "" if not old else f"No rule uses {old}." if not found else problem if problem else
+            f"{count(len(found), 'place')} would change:" if new else f"{count(len(found), 'place')} with this folder:")
+        self.btn_replace.setEnabled(bool(found and new and not problem))
+        self.btn_unreplace.setEnabled(bool(self._replaced))
+
+    def replace_folder(self) -> None:
+        found = folder_uses(self.draft, self.txt_from.text(), self.txt_to.text())
+        done = put(self.draft, found)
+        self._replaced = found
+        self._refill()
+        self.say(f"{count(done, 'place')} changed. Save to use the new folder, or press Undo replace.")
+
+    def undo_replace(self) -> None:
+        done = put(self.draft, self._replaced, back=True)
+        self._replaced = []
+        self._refill()
+        self.say(f"{count(done, 'place')} changed back." if done else "Those rules were edited since, so nothing changed.")
+
+    def _refill(self) -> None:
+        """Show the draft again after a change that can reach every folder."""
+        rule_row = self.lst_rules.currentRow()
+        self._fill_folders(max(0, self.lst_sets.currentRow()))
+        if rule_row >= 0:
+            self.lst_rules.setCurrentRow(rule_row)
+
     # Saving -------------------------------------------------------------------
     def _stored(self) -> dict[str, Any] | None:
         """Return the rules on disk, or None after saying that they can't be read."""
@@ -963,6 +1281,9 @@ class FolderRulesDialog(QDialog):
         ours = {item["id"] for item in self._base["sets"]} | {item["id"] for item in self.draft["sets"]}
         added = [item for item in stored["sets"] if item["id"] not in ours]
         self.draft["sets"] += added  # something else, such as the command line, added these meanwhile
+        for key in ("tags", "lists", "folders"):
+            known = {entry["name"] for entry in self._base[key] + self.draft[key]}
+            self.draft[key] += [entry for entry in stored[key] if entry["name"] not in known]
         if not self.service.store.save(self.draft):
             self.say("The rules couldn't be saved. Check that the disk isn't full or read-only.")
             return False
@@ -974,7 +1295,7 @@ class FolderRulesDialog(QDialog):
         if rule_row >= 0:
             self.lst_rules.setCurrentRow(rule_row)
         broken = [item["name"] for item in self.draft["sets"] if item["enabled"] and set_problems(
-            {**item, "rules": [rule for rule in item["rules"] if rule["enabled"]]}, self.draft["tags"])]
+            {**item, "rules": [rule for rule in item["rules"] if rule["enabled"]]}, self.draft["tags"], self.draft)]
         self.say(f"Saved, but {broken[0]} won't run until its problems are fixed." if broken else "Saved.")
         self.saved.emit()
         return True
@@ -1015,9 +1336,9 @@ class FolderRulesDialog(QDialog):
 
     def on_watch_event(self, kind: str, _payload: Any) -> None:
         self._show_statuses()
+        if self.tabs.currentIndex() == 2:
+            (self.refresh_activity if kind == "run" else self.refresh_waits)()
         if kind == "run":
-            if self.tabs.currentIndex() == 2:
-                self.refresh_activity()
             self._test_timer.start()
 
     def showEvent(self, event) -> None:

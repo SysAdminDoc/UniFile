@@ -2,25 +2,30 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from unifile.archive_indexer import _DEFAULT_MAX_TOTAL_SIZE, _is_archive
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import is_protected
 from unifile.folder_rules.activity import Activity, born, path_key
 from unifile.folder_rules.conditions import rule_matches
 from unifile.folder_rules.facts import FileFacts
-from unifile.folder_rules.fileops import split_arguments
+from unifile.folder_rules.fileops import drive_of, missing_drive, split_arguments
 from unifile.folder_rules.model import Problem, folder_problem, rule_fingerprint, set_problems, tag_problems
-from unifile.folder_rules.tokens import Expander, MissingValue, fill_counter, has_counter
+from unifile.folder_rules.shared import written_out
+from unifile.folder_rules.tokens import Expander, MissingValue, Uncertain, fill_counter, has_counter
 from unifile.ignore import IgnoreFilter
-from unifile.walker import Skipped, Walk
+from unifile.walker import Skipped, Walk, every_file
 
 MAX_PATH = 259
 _CONTENT_FIELDS = {"content", "taken", "artist", "album", "title", "genre", "camera", "author", "width", "height",
-                   "duration", "pages"}
+                   "duration", "pages", "doc_date", "amount", "vendor"}
+_CONTENT_TAG = re.compile(r"\{\s*(?:" + "|".join(sorted(_CONTENT_FIELDS)) + r")\b", re.IGNORECASE)
 
 FileEntry = tuple[str, os.stat_result]
 
@@ -40,7 +45,7 @@ class Step:
 
 @dataclass
 class FilePlan:
-    """The outcome for one file: ready, handled, nothing, ignored, blocked or busy."""
+    """The outcome for one file: ready, handled, nothing, ignored, blocked, waiting or busy."""
     path: str
     size: int
     mtime: int
@@ -49,6 +54,7 @@ class FilePlan:
     steps: list[Step] = field(default_factory=list)
     rules: list[str] = field(default_factory=list)
     rule_keys: list[str] = field(default_factory=list)
+    drive: str = ""  # the one a waiting file needs
 
 
 @dataclass
@@ -66,6 +72,14 @@ class _Blocked(Exception):
     """This file can't be handled as the rule asks, and nothing may happen to it."""
 
 
+class _DriveAway(_Blocked):
+    """The destination is on a drive that isn't connected. The file waits for it."""
+
+    def __init__(self, drive: str):
+        super().__init__(f"Waiting for {drive}")
+        self.drive = drive
+
+
 def scan_files(ruleset: dict[str, Any], *, other_roots: Iterable[str] = (),
                cancel: Callable[[], bool] | None = None, skipped: Skipped | None = None) -> list[FileEntry]:
     """List the files a rule set may touch. What was left alone, and why, goes into *skipped*."""
@@ -78,6 +92,28 @@ def scan_files(ruleset: dict[str, Any], *, other_roots: Iterable[str] = (),
                 cancel=cancel, skipped=skipped,
                 leave=lambda path, _name, is_folder: "own_rules" if is_folder and path_key(path) in own_rules else None)
     return [(found.path, found.info) for found in walk]
+
+
+def files_there(ruleset: dict[str, Any]) -> list[FileEntry]:
+    """List every file the rules could ever come to see, also the ones they leave alone for now.
+
+    A folder stops being a project when its package.json goes, and a skipped name can be taken off
+    the list. The files that turn up then were there all along.
+    """
+    root = os.path.normpath(ruleset["folder"])
+    if ruleset["subfolders"]:
+        paths = list(every_file(root))
+    else:
+        with os.scandir(root) as listing:
+            paths = [os.path.join(root, entry.name) for entry in listing if not entry.is_dir()]
+    found = []
+    for path in paths:
+        try:
+            found.append((path, os.lstat(path)))
+        except OSError:
+            continue  # gone again already
+    os.stat(root)  # fails when the drive went away meanwhile, and half a list would be worse than none
+    return found
 
 
 class Planner:
@@ -96,9 +132,13 @@ class Planner:
         self._ext_map = _build_ext_map(self.categories)
         self.expander = Expander(tags, self.category, self.now)
         self.rules = [(rule, rule_fingerprint(rule)) for rule in ruleset["rules"] if rule["enabled"]]
-        self._reads_content = any(row["field"] in _CONTENT_FIELDS
-                                  for rule, _key in self.rules for row in rule["conditions"] + rule["except"])
+        self._reads_content = any(
+            any(row["field"] in _CONTENT_FIELDS for row in rule["conditions"] + rule["except"])
+            or any(action["type"] in ("compress", "extract") or any(map(_CONTENT_TAG.search, action.values()))
+                   for action in rule["actions"])
+            for rule, _key in self.rules) or any(_CONTENT_TAG.search(tag.get("source", "")) for tag in tags)
         self._reserved: set[str] = set()
+        self._away: dict[str, bool] = {}
 
     def category(self, facts: FileFacts) -> str:
         return self._ext_map.get(facts.ext, "Other")
@@ -111,6 +151,9 @@ class Planner:
     def plan_file(self, path: str, info: os.stat_result) -> FilePlan:
         plan = FilePlan(path, info.st_size, info.st_mtime_ns)
         if self._reads_content:
+            if is_placeholder_file(path):  # it was still here when the folder was listed
+                plan.status, plan.message = "blocked", "It's only in the cloud, and opening it would download it."
+                return plan
             try:
                 with open(path, "rb") as handle:
                     handle.read(1)
@@ -123,6 +166,8 @@ class Planner:
             _FileWalk(self, plan, FileFacts(path, self.root, info)).walk()
         except (_Blocked, MissingValue) as exc:
             plan.status, plan.message, plan.steps = "blocked", str(exc), []
+            if isinstance(exc, _DriveAway):
+                plan.status, plan.drive = "waiting", exc.drive
             self._reserved = reserved_before
         return plan
 
@@ -130,17 +175,22 @@ class Planner:
     def _free(self, path: str) -> bool:
         return path_key(path) not in self._reserved and not os.path.lexists(path)
 
+    def check_drive(self, path: str) -> None:
+        drive = drive_of(path)
+        if drive not in self._away:  # asking for a network share that's off takes seconds
+            self._away[drive] = bool(missing_drive(path))
+        if self._away[drive]:
+            raise _DriveAway(drive)
+
     def _check_destination(self, path: str) -> None:
         if is_protected(path):
             raise _Blocked("The destination is a protected system location.")
-        drive = os.path.splitdrive(path)[0]
-        if drive and not os.path.exists(drive + os.sep):
-            raise _Blocked(f"{drive} isn't available right now.")
         if os.name == "nt" and len(path) > MAX_PATH:
             raise _Blocked("The new path would be longer than Windows allows.")
 
     def place(self, folder: str, name: str, clash: str, current: str) -> tuple[str, bool]:
         """Return the destination and whether the file there gets replaced."""
+        self.check_drive(folder)
         if has_counter(name):
             candidates = (os.path.join(folder, fill_counter(name, n)) for n in range(1, 1_000_000))
         else:
@@ -180,8 +230,12 @@ class _FileWalk:
         plan, ruleset = self.plan, self.planner.ruleset
         claimed = False
         for rule, key in self.planner.rules:
-            if not rule_matches(rule, self.facts, self.planner.now):
-                continue
+            try:
+                if not rule_matches(rule, self.facts, self.planner.now):
+                    continue
+            except Uncertain:
+                plan.rules.append(rule["name"])
+                raise
             claimed = True
             if (key, plan.size, plan.mtime) in self.done_before:
                 plan.rules.append(rule["name"])
@@ -266,6 +320,8 @@ class _FileWalk:
             self._copy(expand.folder(action["folder"], self.facts), clash)
         elif kind == "recycle":
             self._add("recycle")
+        elif kind in ("compress", "extract"):
+            self._archive(kind, expand.folder(action["folder"], self.facts))
         elif kind == "shortcut":
             folder = expand.folder(action["folder"], self.facts)
             suffix = ".lnk" if os.name == "nt" else ""
@@ -281,9 +337,27 @@ class _FileWalk:
         elif kind in ("open", "print"):
             self._add(kind)
 
+    def _archive(self, kind: str, folder: str) -> None:
+        # Stopping the whole file matters here: the next action may well recycle the original.
+        if kind == "extract":
+            if not _is_archive(self.facts.filename):
+                raise _Blocked("It isn't an archive UniFile can extract.")
+            self.planner.check_drive(folder)
+            self.planner._check_destination(folder)
+            self._add("extract", dst=folder)
+            return
+        if self.facts.ext.lower() == "zip":
+            raise _Blocked("It's a ZIP already.")
+        if self.plan.size > _DEFAULT_MAX_TOTAL_SIZE:
+            raise _Blocked(f"It's over {_DEFAULT_MAX_TOTAL_SIZE // 1024**3} GB, the most UniFile puts in an archive.")
+        name = os.path.splitext(self.facts.filename)[0] + ".zip"
+        path, _replace = self.planner.place(folder, name, "number", "")
+        self._add("compress", dst=path)
+
     def _copy(self, folder: str, clash: str) -> None:
         if path_key(folder) == path_key(self.facts.folder):
             return  # a copy next to the original would be copied again, forever
+        self.planner.check_drive(folder)
         wanted = os.path.join(folder, self.facts.filename)
         try:
             info = os.stat(wanted)
@@ -297,14 +371,18 @@ class _FileWalk:
 
 def plan_folder(ruleset: dict[str, Any], tags: list[dict[str, str]], *, activity: Activity | None = None,
                 redo: bool = False, files: list[FileEntry] | None = None, other_roots: Iterable[str] = (),
-                now: datetime | None = None, cancel: Callable[[], bool] | None = None) -> FolderPlan:
+                now: datetime | None = None, cancel: Callable[[], bool] | None = None,
+                shared: dict[str, Any] | None = None) -> FolderPlan:
     """Plan a whole folder. A folder with a broken rule gets problems and no steps.
 
     Skipping only the broken rule would let its files fall through to a later rule,
-    which could be the one that recycles things.
+    which could be the one that recycles things. *shared* is the document with the
+    shared lists and folders, and the plan's rule set has them written out.
     """
     active = {**ruleset, "rules": [rule for rule in ruleset["rules"] if rule["enabled"]]}
-    result = FolderPlan(ruleset, problems=set_problems(active, tags) + tag_problems(tags))
+    problems = set_problems(active, tags, shared) + tag_problems(tags)
+    ruleset = written_out(ruleset, shared)
+    result = FolderPlan(ruleset, problems=problems)
     if folder_problem(ruleset["folder"]):
         return result
     if files is None:

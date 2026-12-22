@@ -6,6 +6,7 @@ import os
 from typing import Any
 
 from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -25,6 +26,7 @@ from unifile.config import get_active_theme
 from unifile.folder_rules.conditions import FIELDS, NO_VALUE, OPERATORS
 from unifile.folder_rules.facts import KINDS
 from unifile.folder_rules.model import ACTIONS, CLASH_ACTIONS, CLASH_MODES, MATCH_MODES
+from unifile.folder_rules.shared import LIST_OPS
 from unifile.folder_rules.tokens import TOKENS
 
 _HINTS = {"size": "10 MB", "number": "1920", "date": "2026-12-31"}
@@ -94,6 +96,7 @@ class TemplateEdit(QWidget):
         self.btn_tags = small_button("Tags", "Insert a tag", self._show_tags)
         row.addWidget(self.btn_tags)
         self.custom_tags: list[str] = []
+        self.folders: list[str] = []
 
     def _browse(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Choose a folder", self.line.text())
@@ -112,9 +115,24 @@ class TemplateEdit(QWidget):
         entries.update({name: "Your own tag" for name in self.custom_tags})
         for name, text in entries.items():
             sample = {"counter": "{counter:3}", "date": "{date:yyyy-MM-dd}", "created": "{created:yyyy-MM}",
-                      "today": "{today:yyyy}"}.get(name, f"{{{name}}}")
+                      "today": "{today:yyyy}", "doc_date": "{doc_date:yyyy-MM}"}.get(name, f"{{{name}}}")
+            if name in self.custom_tags:
+                sample = f"{{{name}}}"
             menu.addAction(f"{sample}    {text}").triggered.connect(lambda _checked, value=sample: self.line.insert(value))
+        if self._style != "name" and self.folders:
+            first = menu.actions()[0]
+            for name in self.folders:
+                action = QAction(f"{{{name}}}    Shared folder", menu)
+                action.triggered.connect(lambda _checked, value=f"{{{name}}}": self._insert_folder(value))
+                menu.insertAction(first, action)
+            menu.insertSeparator(first)
         return menu
+
+    def _insert_folder(self, value: str) -> None:
+        if self._style == "folder":  # it's a full path, so it always goes first
+            self.line.setCursorPosition(0)
+            value += "" if not self.line.text() or self.line.text()[0] in "\\/" else os.sep
+        self.line.insert(value)
 
 
 class ConditionRow(QWidget):
@@ -123,8 +141,9 @@ class ConditionRow(QWidget):
     changed = pyqtSignal()
     removed = pyqtSignal(object)
 
-    def __init__(self, row: dict[str, str]):
+    def __init__(self, row: dict[str, str], lists: list[str] | None = None):
         super().__init__()
+        self._lists = lists or []
         self._extra = {key: value for key, value in row.items() if key not in ("field", "op", "value", "value2")}
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -144,6 +163,8 @@ class ConditionRow(QWidget):
         for widget, stretch in ((self.field, 2), (self.op, 2), (self.value, 3), (self.kind, 3), (self.lbl_and, 0),
                                 (self.value2, 2)):
             layout.addWidget(widget, stretch)
+        self.btn_lists = small_button("Lists", "Use a shared list", self._show_lists)
+        layout.addWidget(self.btn_lists)
         layout.addWidget(small_button("Remove", "Remove this condition", lambda: self.removed.emit(self)))
         self._arrange()
         self.field.currentIndexChanged.connect(self._field_changed)
@@ -151,6 +172,19 @@ class ConditionRow(QWidget):
         self.kind.currentIndexChanged.connect(self.changed)
         self.value.textChanged.connect(self.changed)
         self.value2.textChanged.connect(self.changed)
+
+    def _show_lists(self) -> None:
+        self.list_menu().exec(self.btn_lists.mapToGlobal(self.btn_lists.rect().bottomLeft()))
+
+    def list_menu(self) -> QMenu:
+        menu = QMenu(self)
+        for name in self._lists:
+            menu.addAction(name).triggered.connect(lambda _checked, value=f"{{list:{name}}}": self._add_list(value))
+        return menu
+
+    def _add_list(self, value: str) -> None:
+        before = self.value.text().rstrip(" ,;")
+        self.value.setText(f"{before}, {value}" if before else value)
 
     def _type(self) -> str:
         return FIELDS.get(self.field.currentData(), ("", "text"))[1]
@@ -181,9 +215,12 @@ class ConditionRow(QWidget):
         self.kind.setVisible(kind == "kind")
         self.lbl_and.setVisible(op == "between")
         self.value2.setVisible(op == "between")
+        self.btn_lists.setVisible(op in LIST_OPS and bool(self._lists))
         hint = "30 days" if op in ("older", "within") else _HINTS.get(kind, "")
         if self.field.currentData() == "extension":
             hint = "pdf, docx, txt"
+        elif self.field.currentData() == "amount":
+            hint = "100"
         elif op in ("one_of", "not_one_of"):
             hint = "first, second, third"
         elif op in ("like", "not_like"):
@@ -200,6 +237,9 @@ class ConditionRow(QWidget):
         return row
 
 
+_FOLDER_HINTS = {"compress": "Zipped, or a full path", "extract": "{name}, or a full path"}
+
+
 class ActionRow(QWidget):
     """One editable action."""
 
@@ -207,7 +247,7 @@ class ActionRow(QWidget):
     removed = pyqtSignal(object)
     moved = pyqtSignal(object)
 
-    def __init__(self, action: dict[str, str], custom_tags: list[str]):
+    def __init__(self, action: dict[str, str], custom_tags: list[str], folders: list[str]):
         super().__init__()
         self._original = dict(action)
         rows = QVBoxLayout(self)
@@ -232,7 +272,7 @@ class ActionRow(QWidget):
         for param, widget in self._fields().items():
             line = widget.line if isinstance(widget, TemplateEdit) else widget
             if isinstance(widget, TemplateEdit):
-                widget.custom_tags = custom_tags
+                widget.custom_tags, widget.folders = custom_tags, folders
             line.setText(action.get(param, ""))
             (widget.changed if isinstance(widget, TemplateEdit) else widget.textChanged).connect(self.changed)
             layout.addWidget(widget, 3)
@@ -240,6 +280,8 @@ class ActionRow(QWidget):
         details.addWidget(self.where, 3)
         details.addWidget(self.lbl_clash)
         details.addWidget(self.clash, 3)
+        self.lbl_original = QLabel("The original stays. To remove it, add Send to Recycle Bin after this.")
+        details.addWidget(self.lbl_original)
         details.addStretch(1)
         layout.addWidget(small_button("Up", "Do this action earlier", lambda: self.moved.emit(self)))
         layout.addWidget(small_button("Remove", "Remove this action", lambda: self.removed.emit(self)))
@@ -266,9 +308,12 @@ class ActionRow(QWidget):
     def _arrange(self) -> None:
         for param, widget in self._fields().items():
             widget.setVisible(param in self._shown())
-        self.where.setVisible(self.type.currentData() == "category")
+        kind = self.type.currentData()
+        self.folder.line.setPlaceholderText(_FOLDER_HINTS.get(kind, r"Invoices\{created:yyyy}, or a full path"))
+        self.where.setVisible(kind == "category")
+        self.lbl_original.setVisible(kind in _FOLDER_HINTS)
         for widget in (self.lbl_clash, self.clash):
-            widget.setVisible(self.type.currentData() in CLASH_ACTIONS)
+            widget.setVisible(kind in CLASH_ACTIONS)
 
     def data(self) -> dict[str, str]:
         kind = self.type.currentData()
@@ -295,6 +340,8 @@ class RuleEditor(QWidget):
         self._rule: dict[str, Any] = {}
         self._loading = False
         self._tags: list[str] = []
+        self._lists: list[str] = []
+        self._folders: list[str] = []
         self.rows: dict[str, list[Any]] = {"conditions": [], "except": [], "actions": []}
         self._boxes: dict[str, QVBoxLayout] = {}
         layout = QVBoxLayout(self)
@@ -350,7 +397,7 @@ class RuleEditor(QWidget):
         layout.addLayout(line)
 
     def _add(self, part: str, row: dict[str, str]) -> None:
-        widget = ActionRow(row, self._tags) if part == "actions" else ConditionRow(row)
+        widget = ActionRow(row, self._tags, self._folders) if part == "actions" else ConditionRow(row, self._lists)
         widget.changed.connect(self._edited)
         widget.removed.connect(lambda target: self._remove(part, target))
         if part == "actions":
@@ -379,10 +426,11 @@ class RuleEditor(QWidget):
         if not self._loading:
             self.changed.emit()
 
-    def load(self, rule: dict[str, Any], tags: list[str]) -> None:
+    def load(self, rule: dict[str, Any], tags: list[str], lists: list[str] | None = None,
+             folders: list[str] | None = None) -> None:
         self._loading = True
         self._rule = copy.deepcopy(rule)
-        self._tags = tags
+        self._tags, self._lists, self._folders = tags, lists or [], folders or []
         self.name.setText(rule["name"])
         choose(self.match, rule["match"])
         self.keep_going.setChecked(rule["continue"])

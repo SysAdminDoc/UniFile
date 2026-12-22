@@ -1,17 +1,38 @@
 """Folder rules: matching, templates, planning, running, undo and watching."""
 import json
 import os
+import tarfile
 import time
-from datetime import datetime, timedelta
+import zipfile
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from functools import partial
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
-from tests.folder_rules_kit import ANY, move, rename, rule
-from unifile.folder_rules import fileops, model, packs, planner, runner, service
+from tests.folder_rules_kit import (
+    ANY,
+    MARK,
+    RECYCLE,
+    ZIPS,
+    UsbDrive,
+    compress,
+    extract,
+    make_pdf,
+    mark_of,
+    move,
+    rename,
+    rule,
+)
+from tests.receipt_samples import SAMPLES
+from unifile import archive_indexer
+from unifile.folder_rules import fileops, model, packs, planner, runner, service, shared
 from unifile.folder_rules.activity import Activity
-from unifile.folder_rules.conditions import condition_problem, matches, parse_size
+from unifile.folder_rules.conditions import condition_problem, explain, matches, parse_size
 from unifile.folder_rules.facts import FileFacts
+from unifile.folder_rules.receipts import read_receipt
 from unifile.folder_rules.tokens import Expander, MissingValue, clean_segment, format_date, template_problem
 
 NOW = datetime(2026, 12, 22, 13, 5, 9)
@@ -564,6 +585,382 @@ def test_import_starts_nothing_by_itself(box, tmp_path):
         model.import_sets(str(target))
 
 
+def test_a_rule_file_from_before_loads_unchanged(box):
+    """Written by the version before shared lists, the limit and the newer actions."""
+    rule_row = {"id": "r1", "name": "Bills", "enabled": True, "match": "any",
+                "conditions": [{"field": "extension", "op": "one_of", "value": "pdf, {x}"}],
+                "except": [{"field": "name", "op": "contains", "value": "draft"}],
+                "actions": [{"type": "move", "folder": r"Bills\{created:yyyy}", "clash": "number"}], "continue": False}
+    ruleset = {"id": "s1", "name": "Inbox", "folder": str(box.inbox), "enabled": True, "watch": True, "new_only": False,
+               "subfolders": False, "interval": 15, "settle": 5, "unmatched": "leave", "skip": ["*.log"], "notify": True,
+               "rules": [rule_row]}
+    old = {"version": 1, "paused": False, "sets": [ruleset],
+           "tags": [{"name": "show", "source": "{name}", "find": "(x)", "replace": r"\1"}]}
+    Path(box.service.store.path).write_text(json.dumps(old), encoding="utf-8")
+    document = box.service.document()
+    assert document == {**old, "sets": [{**ruleset, "limit": 25}], "lists": [], "folders": []}
+    # What was handled is remembered by this value, so it may never change for an old rule.
+    assert model.rule_fingerprint(shared.written_out(document["sets"][0], document)["rules"][0]) == "5d3bf8b3e7ba82d9"
+    assert model.rule_problems(rule_row, document["tags"], document) == []
+
+
+# What's printed on a receipt ---------------------------------------------------
+
+def test_there_are_thirty_samples_in_american_and_european_formats():
+    assert len(SAMPLES) == 30
+    assert sum(name.startswith("us ") for name in SAMPLES) == 15
+
+
+@pytest.mark.parametrize("name", list(SAMPLES))
+def test_receipt_sample(name):
+    day, amount, vendor, text = SAMPLES[name]
+    found = read_receipt(dedent(text))
+    assert found.amount.value == Decimal(amount) and found.vendor.value == vendor
+    if day:
+        assert found.date.value == date.fromisoformat(day)
+    else:
+        assert found.date.value is None and "could be" in found.date.problem
+
+
+SHOP = "Oak Tools Inc\n1 Low St\n"
+
+
+@pytest.mark.parametrize(("text", "problem"), [
+    ("Wattle Cafe\nABN 00 000 000 000\nDate 03/04/2026\nTotal $12.00", "03/04/2026 could be April 3, 2026 or March 4, 2026"),
+    ("1 Main St, Austin, TX 78799\n03.04.2026\nTotal $5.00", "03.04.2026 could be"),
+    ("26/03/17\nTotal 5.00", "could be March 26, 2017 or March 17, 2026"),
+    (SHOP + "March 3, 2026\nMarch 9, 2026", "more than one date: March 3, 2026 and March 9, 2026"),
+    (SHOP + "Date: March 3, 2026\nDate: March 9, 2026\nDate: May 1, 2026", "March 3, 2026, March 9, 2026 and May 1, 2026"),
+    (SHOP + "Invoice No Date Due Date\n1001 03/04/2026 04/03/2026\nTotal $5.00", "isn't clear which is which"),
+])
+def test_uncertain_document_date(text, problem):
+    found = read_receipt(text).date
+    assert found.value is None and problem in found.problem
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Date 03/04/2026\nReturn by 25/04/2026", "2026-04-03"),
+    ("Due date\n03/14/2026\nInvoice date\n03/01/2026", "2026-03-01"),
+    ("$20.00 due March 31, 2026\nInvoice date March 1, 2026", "2026-03-01"),
+    ("March 1, 2026 - March 31, 2026\nInvoice date\nApril 1, 2026", "2026-04-01"),
+    ("Invoice no    Date    Due\n1001    03/14/2026    04/14/2026", "2026-03-14"),
+    ("Lieferdatum entspricht Rechnungsdatum: 12.03.2026", "2026-03-12"),
+    ("Order date 03/01/2026\nDate 03/14/2026", "2026-03-14"),
+    ("Payment due 03/14/2026", None), ("31/02/2026", None), ("Tel. 01.02.26.53.00", None), ("INV-2026-03-04-001", None),
+])
+def test_document_date_among_other_dates(text, expected):
+    found = read_receipt(text).date
+    assert found.problem == "" and found.value == (date.fromisoformat(expected) if expected else None)
+
+
+@pytest.mark.parametrize(("text", "problem"), [
+    ("Total $42.10\nTotal $50.10", "more than one total: 42.10 and 50.10"),
+    ("Total $42.10\nTip $8.00\nAmount paid $50.10", "more than one total"),
+    ("Total $119.00 / €110.00", "more than one amount"),
+    ("We spent $20 on paint and $35.50 on brushes.", "no amount that's marked as the total"),
+    ("$50.00\n$4.00\n$54.00\nSubtotal\nTax\nTotal", "no amount that's marked as the total"),
+    ("Deposit $200.00", "no amount that's marked as the total"),
+])
+def test_uncertain_amount(text, problem):
+    found = read_receipt(text).amount
+    assert found.value is None and problem in found.problem
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Total $100.00\nAmount paid $40.00\nBalance due $60.00", "100"),
+    ("Total $42.10\nTip ______\nTotal ______", "42.10"),
+    ("Total (incl. £19.00 VAT) £119.00", "119"),
+    ("Gesamt   100,00   19,00   119,00", "119"),
+    ("Total\n$10.00\n$5.00\nSubtotal\n$15.00\nTotal\n$16.20", "16.20"),
+    ("Total tax $3.00\nTotal savings $2.00\nTotal $9.00", "9"),
+    ("Total $20.00\nAmount due $0.00", "20"), ("Gesamt 1.250 €", "1250"), ("Total CHF 45.-", "45"), ("Total ($12.34)", "-12.34"),
+    ("Total 1 234,50 kr", "1234.50"), ("Total 5", None), ("Total 19%", None),
+])
+def test_amount_among_other_amounts(text, expected):
+    found = read_receipt(text).amount
+    assert found.problem == "" and found.value == (Decimal(expected) if expected else None)
+
+
+@pytest.mark.parametrize(("text", "vendor", "problem"), [
+    ("INVOICE\nBill To:\nQuarry Books LLC\n1 Hill Rd\n\nOak Tools Inc\nTotal $5.00", "Oak Tools Inc", ""),
+    ("INVOICE\nJane Roe\n12 Oak St\n\nOak Tools Inc\nTotal $5.00", None, "more than one business: Jane Roe and Oak Tools Inc"),
+    ("Oak Tools\nTotal $5.00\nOak Tools Inc, all rights reserved\nPowered by Till Systems Inc", "Oak Tools Inc", ""),
+    ("Total $5.00\nThank you for shopping at Pine & Co!", "Pine & Co", ""),
+    ("Dear Sam, thank you for your letter of March 3, 2026.\nYours, Ann", None, ""),
+])
+def test_vendor(text, vendor, problem):
+    found = read_receipt(text).vendor
+    assert found.value == vendor and problem in found.problem and bool(found.problem) == bool(problem)
+
+
+def test_a_total_after_the_part_that_was_read_is_uncertain(box):
+    found = read_receipt("Oak Tools Inc\nMarch 3, 2026\nTotal $5.00", cut_off=True)
+    assert found.date.value == date(2026, 3, 3) and "too long" in found.amount.problem
+    box.file("long.txt", "Total $5.00\n" + "x" * 9000)
+    (box.inbox / "pages.pdf").write_bytes(make_pdf("Total $5.00", "two", "three", "Total $6.00"))
+    (box.inbox / "short.pdf").write_bytes(make_pdf("Total $5.00", "two"))
+    plan, _result = box.run(rule(ANY, rename("{amount}")))
+    assert {Path(item.path).name: item.status for item in plan.files} == {
+        "long.txt": "blocked", "pages.pdf": "blocked", "short.pdf": "ready"}
+
+
+RECEIPT = "Harbor Lane Bakery\n218 Harbor Lane, Portsville, OH 43999\n03/04/2026\nTOTAL $14.31\n"
+
+
+def test_receipt_values_in_names_folders_and_conditions(box):
+    box.file("scan1.txt", RECEIPT)
+    box.file("scan2.txt", RECEIPT.replace("14.31", "1,250.00"))
+    box.run(rule([("doc_date", "between", "2026-03-04", "2026-03-31"), ("amount", "gt", "1000")],
+                 rename("{doc_date} {vendor} {amount}"), move("Large")),
+            rule([("doc_date", "on", "2026-03-04")], rename("{vendor} {amount}"), move(r"{vendor:upper}\{doc_date:yyyy-MM}")))
+    assert box.tree() == ["HARBOR LANE BAKERY/2026-03/Harbor Lane Bakery 14.31.txt",
+                          "Large/2026-03-04 Harbor Lane Bakery 1250.00.txt"]
+
+
+def test_an_uncertain_value_leaves_the_file_in_place_and_says_why(box):
+    box.file("scan.txt", "Wattle Cafe\nDate 03/04/2026\nTotal 12.00")
+    for item in (rule(ANY, rename("x"), move(r"R\{doc_date:yyyy|Undated}")), rule([("doc_date", "after", "2020-01-01")], move("R")),
+                 rule([("name", "is", "other")], move("R"), **{"except": [{"field": "doc_date", "op": "empty"}]}, match="none")):
+        plan, result = box.run(item)
+        assert plan.files[0].status == "blocked" and "could be April 3, 2026 or March 4, 2026" in plan.files[0].message
+        assert plan.files[0].rules == ["Rule"] and not plan.files[0].steps and not result.done
+    assert box.tree() == ["scan.txt"]
+
+
+@pytest.mark.parametrize(("match", "other", "exception", "matched"), [
+    ("all", "is", None, False), ("any", "is_not", None, True), ("none", "is_not", None, False), ("all", "is_not", "scan", False),
+])
+def test_an_uncertain_value_does_not_matter_when_the_rest_settles_it(box, match, other, exception, matched):
+    box.file("scan.txt", "Date 03/04/2026\nTotal 12.00")
+    excepted = [{"field": "name", "op": "is", "value": exception}] if exception else []
+    first = rule([("doc_date", "after", "2020-01-01"), ("name", other, "other")], move("First"), match=match, **{"except": excepted})
+    box.run(first, rule(ANY, move("Second")))
+    assert box.tree() == ["First/scan.txt" if matched else "Second/scan.txt"]
+
+
+def test_a_file_without_a_date_on_it_is_missing_one_not_uncertain(box):
+    box.file("notes.txt", "Buy oats")
+    box.file("clip.mp4")
+    plan, _result = box.run(rule([("doc_date", "after", "2020-01-01")], move("Dated")), rule(ANY, move(r"{doc_date:yyyy}\{vendor}")))
+    assert [item.status for item in plan.files] == ["blocked", "blocked"] and "no value for {doc_date}" in plan.files[0].message
+    box.run(rule([("amount", "gt", "0")], move("Paid")), rule([("doc_date", "empty")], move("{doc_date:yyyy|Undated}")))
+    assert box.tree() == ["Undated/clip.mp4", "Undated/notes.txt"]
+
+
+def test_receipts_pack_uses_the_date_on_the_document(box):
+    (box.inbox / "scan.pdf").write_bytes(make_pdf("Harbor Lane Bakery\nReceipt (copy)\nMarch 4, 2024\nTotal $14.31"))
+    (box.inbox / "unclear.pdf").write_bytes(make_pdf("Invoice\n03/04/2024\nTotal 14.31"))
+    box.run(*packs.pack_rules("Receipts by month"))
+    assert box.tree() == ["Receipts/2024/03 March/scan.pdf", "unclear.pdf"]
+
+
+def test_your_own_tag_beats_a_new_one_with_the_same_name(box):
+    tags = [{"name": name, "source": "{name}", "find": r"(\w+)$", "replace": r"\1"} for name in ("amount", "doc_date", "vendor")]
+    assert model.tag_problems(tags) == []
+    box.file("Bill Acme.txt", RECEIPT)
+    ruleset = box.rules(rule(ANY, move("{vendor} {amount:upper} {doc_date:2:lower}")), tags=tags)
+    assert model.rule_problems(ruleset["rules"][0], tags) == []
+    box.service.organize(ruleset)
+    assert box.tree() == ["Acme ACME ac/Bill Acme.txt"]
+
+
+def test_your_own_tag_can_read_a_receipt_but_not_guess(box):
+    tags = [{"name": "dollars", "source": "{amount}", "find": r"^(\d+)", "replace": r"\1"}]
+    box.file("a.txt", RECEIPT)
+    box.file("b.txt", "Total $5.00\nTotal $6.00")
+    ruleset = box.rules(rule(ANY, move("{dollars|None}")), tags=tags)
+    box.service.organize(ruleset)
+    assert box.tree() == ["14/a.txt", "b.txt"]
+
+
+def test_the_rule_tester_says_what_it_cannot_tell(tmp_path):
+    path = tmp_path / "scan.txt"
+    path.write_text("Date 03/04/2026", encoding="utf-8")
+    item = model.normalize_rule(rule([("doc_date", "after", "2020-01-01"), ("name", "is", "scan")], move("R"),
+                                     **{"except": [{"field": "amount", "op": "gt", "value": "5"}]}))
+    answers = explain(item, FileFacts(str(path), str(tmp_path)), NOW)
+    assert [answer for _text, answer in answers] == [None, True, False]
+    assert "could be" in answers[0][0]
+
+
+# Shared lists and folders -----------------------------------------------------
+
+SHARED = {"lists": [{"name": "images", "items": "jpg, png"}], "tags": []}
+
+
+def shared_box(box, *rules, folders=None, **options):
+    ruleset = box.rules(*rules, **options)
+    document = {**SHARED, "sets": [ruleset], "folders": [{"name": name, "path": str(path)}
+                                                         for name, path in (folders or {}).items()]}
+    box.service.store.save(document)
+    return box.service.document()
+
+
+def test_one_edit_reaches_every_rule_that_uses_a_shared_list_or_folder(box, tmp_path):
+    for name in ("a.jpg", "b.gif", "c.txt", "d.bmp"):
+        box.file(name)
+    document = shared_box(
+        box, rule([("extension", "one_of", "{list:images}, gif")], move("{archive}\\{ext}".replace("\\", os.sep))),
+        rule([("extension", "not_one_of", "{list:Images}")], move("{ Archive }")), folders={"archive": tmp_path / "one"})
+    plan, _result = box.service.organize(document["sets"][0], document)
+    assert box.tree(tmp_path / "one") == ["c.txt", "d.bmp", "gif/b.gif", "jpg/a.jpg"]
+    assert plan.ruleset["rules"][0]["conditions"][0]["value"] == "jpg, png, gif"
+    box.service.undo()
+
+    document["lists"][0]["items"] += ", bmp"
+    document["folders"][0]["path"] = str(tmp_path / "two")
+    box.service.organize(document["sets"][0], document)  # files that were handled before are new to an edited rule
+    assert box.tree(tmp_path / "two") == ["bmp/d.bmp", "c.txt", "gif/b.gif", "jpg/a.jpg"]
+
+
+def test_shared_folders_in_programs_and_arguments():
+    ruleset = model.normalize_set({"rules": [rule(ANY, {
+        "type": "run", "program": r"{tools}\x.exe", "args": r'{path} --out {tools}\new "{tools}\old files" {name}'},
+        {"type": "notify", "message": "Now in {tools}"})]})
+    document = {"folders": [{"name": "tools", "path": r"C:\My Tools" if os.name == "nt" else "/My Tools"}]}
+    folder = document["folders"][0]["path"]
+    run, notify = shared.written_out(ruleset, document)["rules"][0]["actions"]
+    assert run["program"] == rf"{folder}\x.exe" and notify["message"] == f"Now in {folder}"
+    assert fileops.split_arguments(run["args"]) == [
+        "{path}", "--out", rf"{folder}\new", rf"{folder}\old files", "{name}"]
+
+
+FULL = os.path.abspath(os.sep)
+
+
+@pytest.mark.parametrize(("row", "message"), [
+    (rule([("name", "one_of", "{list:nope}")], move("A")), 'no shared list called "nope"'),
+    (rule([("name", "one_of", "{list:empty}")], move("A")), "at least one item"),
+    (rule(ANY, move("Sorted{archive}")), "has to come first"),
+    (rule(ANY, rename("{archive}")), "doesn't work in a file name"),
+    (rule(ANY, move("{near}")), "full path"),
+    (rule(ANY, move("{twice}")), "taken already"),
+    (rule(ANY, move("{tagged}")), None),
+    (rule(ANY, move("{unknown}")), "isn't a tag UniFile knows"),
+    (rule(ANY, move("{archive}")), None),
+    (rule([("name", "is", "{list:nope}")], move("{archive}")), None),
+])
+def test_wrong_use_of_shared_names_is_explained(row, message):
+    document = {"lists": [{"name": "empty", "items": " , "}], "tags": [{"name": "tagged", "find": "x"}],
+                "folders": [{"name": name, "path": path} for name, path in (
+                    ("archive", FULL + "Archive"), ("near", "Archive"), ("twice", FULL), ("twice", FULL), ("tagged", FULL),
+                    ("name", FULL))]}
+    problems = [item.message for item in model.rule_problems(model.normalize_rule(row), document["tags"], document)]
+    assert len(problems) == (message is not None), problems
+    assert message is None or message in problems[0]
+
+
+def test_a_rule_with_a_broken_shared_name_stops_the_folder(box):
+    box.file("a.jpg")
+    document = shared_box(box, rule([("extension", "one_of", "{list:gone}")], move("A")), rule(ANY, {"type": "recycle"}))
+    plan, _result = box.service.organize(document["sets"][0], document)
+    assert plan.problems and box.tree() == ["a.jpg"]
+
+
+def test_renaming_a_shared_name_follows_into_the_rules():
+    sets = [model.normalize_set({"rules": [rule([("name", "one_of", "{list:a}, {list:ab}"), ("name", "is", "{list:a}")],
+                                                move("{a}/{ab}/{a:upper}"))]})]
+    shared.rename(sets, "lists", "a", "new")
+    shared.rename(sets, "folders", "a", "b")
+    assert [row["value"] for row in sets[0]["rules"][0]["conditions"]] == ["{list:new}, {list:ab}", "{list:a}"]
+    assert sets[0]["rules"][0]["actions"][0]["folder"] == "{b}/{ab}/{b:upper}"
+
+
+def test_editing_an_unrelated_shared_list_keeps_a_held_run(box, watch):
+    ruleset = held_box(box)
+    watch()
+    at = box.service.held_runs()[0].at
+    box.service.store.save({"sets": [ruleset], **SHARED})
+    watch(6)
+    assert box.service.held_runs()[0].at == at
+
+
+OLD = r"D:\Old" if os.name == "nt" else "/mnt/Old"
+NEW = r"E:\New Place" if os.name == "nt" else "/mnt/New Place"
+
+
+@pytest.mark.parametrize(("param", "before", "after"), [
+    ("folder", r"{old}", "{new}"), ("folder", r"{old}\{{created:yyyy}}", r"{new}\{{created:yyyy}}"),
+    ("folder", "{old}/In", "{new}/In"), ("folder", r"{old}er\In", None), ("folder", r"{old} files", None),
+    ("folder", r"Sub\{old}", None), ("program", r"{old}\x.exe", r"{new}\x.exe"),
+    ("args", r'--out={old}\a "{old}\b c" {old}', r'--out={new}\a "{new}\b c" {new}'),
+    ("args", '"{old} files" {old}', '"{old} files" {new}'), ("args", "x{old}", None),
+])
+def test_replacing_a_folder_only_touches_that_folder(param, before, after):
+    fill = {"old": OLD, "new": NEW}
+    document = {"sets": [{"id": "s", "name": "S", "folder": FULL + "elsewhere", "rules": [
+        {"id": "r", "name": "R", "conditions": [], "except": [], "actions": [{param: before.format(**fill)}]}]}]}
+    assert [use.after for use in shared.folder_uses(document, OLD + os.sep, NEW)] == (
+        [after.format(**fill)] if after else [])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Other systems tell capitals apart")
+def test_replacing_a_folder_ignores_capitals_and_slashes():
+    document = {"sets": [], "folders": [{"name": "a", "path": "d:/OLD/x"}, {"name": "b", "path": "D:\\"}]}
+    assert [use.after for use in shared.folder_uses(document, OLD, "E:\\")] == ["E:/x"]
+    assert [use.after for use in shared.folder_uses(document, "D:", "E:\\")] == ["E:/OLD/x", "E:\\"]
+
+
+def test_replacing_a_folder_in_all_rules_can_be_taken_back():
+    document = model.normalize_document({
+        "folders": [{"name": "archive", "path": OLD + os.sep + "Archive"}],
+        "sets": [{"id": "s1", "name": "Inbox", "folder": OLD, "rules": [
+            {"id": "r1", **rule([("path", "starts", OLD + os.sep), ("path", "one_of", f"x, {OLD}"), ("name", "is", OLD)],
+                                move(OLD), {"type": "copy", "folder": NEW, "clash": "number"}, name="One")}]},
+            {"id": "s2", "name": "Scans", "folder": FULL + "Scans", "rules": [{"id": "r2", **rule(ANY, move("{archive}"))}]}]})
+    before = json.loads(json.dumps(document))
+    uses = shared.folder_uses(document, OLD, NEW)
+    assert [use.label for use in uses] == [
+        "Shared folder archive", "Inbox, the folder itself", "Inbox, One", "Inbox, One", "Inbox, One"]
+    assert document == before  # looking changes nothing
+    assert shared.put(document, uses) == 5
+    actions = document["sets"][0]["rules"][0]["actions"]
+    assert document["sets"][0]["folder"] == NEW and [action["folder"] for action in actions] == [NEW, NEW]
+    assert document["folders"][0]["path"] == NEW + os.sep + "Archive"
+    actions[0]["folder"] = "Edited since"
+    assert shared.put(document, uses, back=True) == 4
+    assert [action["folder"] for action in actions] == ["Edited since", NEW]  # the second was there all along
+    actions[0]["folder"] = OLD
+    assert document == before
+
+
+def test_a_folder_can_be_replaced_by_a_shared_one():
+    document = {"folders": [{"name": "archive", "path": OLD}], "sets": [model.normalize_set(
+        {"id": "s", "folder": OLD, "rules": [{"id": "r", **rule(ANY, move(OLD + os.sep + "In"))}]})]}
+    assert [use.after for use in shared.folder_uses(document, OLD, "{archive}")] == ["{archive}" + os.sep + "In"]
+
+
+def test_export_and_import_carry_shared_lists_and_folders(tmp_path):
+    target = str(tmp_path / "rules.json")
+    first = model.normalize_document({
+        "lists": [{"name": "images", "items": "jpg, png"}, {"name": "same", "items": "b; A"}],
+        "folders": [{"name": "archive", "path": OLD}, {"name": "show", "path": OLD}],
+        "sets": [{"name": "Inbox", "folder": FULL + "Inbox", "rules": [rule(
+            [("extension", "one_of", "{list:images}, {list:same}")], move("{archive}"), move("{show}"))]}]})
+    assert model.export_sets(target, first["sets"], [], first)
+
+    empty = model.normalize_document({})
+    assert shared.add_import(empty, target) == (1, [])
+    assert (empty["lists"], empty["folders"]) == (first["lists"], first["folders"])
+    assert empty["sets"][0]["rules"][0]["actions"] == first["sets"][0]["rules"][0]["actions"]
+
+    mine = model.normalize_document({
+        "lists": [{"name": "images", "items": "gif"}, {"name": "same", "items": "a,b"}],
+        "folders": [{"name": "archive", "path": NEW}], "tags": [{"name": "show", "find": "x"}],
+        "sets": [{"name": "Mine", "folder": FULL + "Mine", "rules": [rule(ANY, move("{archive}"))]}]})
+    added, notes = shared.add_import(mine, target)
+    assert added == 1 and len(notes) == 3 and '"images_2"' in notes[0]
+    assert [(entry["name"], entry["items"]) for entry in mine["lists"]] == [
+        ("images", "gif"), ("same", "a,b"), ("images_2", "jpg, png")]
+    assert [(entry["name"], entry["path"]) for entry in mine["folders"]] == [
+        ("archive", NEW), ("archive_2", OLD), ("show_2", OLD)]
+    assert mine["sets"][0]["rules"][0]["actions"][0]["folder"] == "{archive}"
+    imported = mine["sets"][1]["rules"][0]
+    assert imported["conditions"][0]["value"] == "{list:images_2}, {list:same}"
+    assert [action["folder"] for action in imported["actions"]] == ["{archive_2}", "{show_2}"]
+    assert all(model.rule_problems(item, mine["tags"], mine) == [] for ruleset in mine["sets"] for item in ruleset["rules"])
+
+
 @pytest.mark.parametrize("name", list(packs.PACKS))
 def test_starter_packs_are_valid(name):
     for item in packs.pack_rules(name):
@@ -584,6 +981,294 @@ def test_bad_custom_tag_is_explained(tag):
     assert model.validate_tag(tag, [tag["name"]])
 
 
+@pytest.mark.parametrize("texts", [("version 1", "version two"), ("version 1", "version 2")])
+def test_undo_brings_back_the_version_that_run_recycled(box, texts):
+    ruleset = box.rules(rule(ANY, {"type": "recycle"}))
+    runs = []
+    for text, days_old in zip(texts, (3, 1), strict=True):  # the same size twice leaves only the date
+        box.file("setup.exe", text, days_old=days_old)
+        runs.append(box.service.organize(ruleset)[1].run_id)
+    assert box.tree() == []
+    assert box.service.undo(runs[0]).restored == 1
+    assert (box.inbox / "setup.exe").read_text(encoding="utf-8") == texts[0]
+    (box.inbox / "setup.exe").unlink()
+    assert box.service.undo(runs[1]).restored == 1
+    assert (box.inbox / "setup.exe").read_text(encoding="utf-8") == texts[1]
+
+
+def test_undo_brings_back_the_version_that_was_replaced(box):
+    ruleset = box.rules(rule(ANY, move("Out", "replace")))
+    out = box.file("a.txt", "version 0", days_old=9, folder=box.inbox / "Out")
+    runs = []
+    for text, days_old in (("version 1", 6), ("version 2", 3)):
+        box.file("a.txt", text, days_old=days_old)
+        runs.append(box.service.organize(ruleset)[1].run_id)
+    assert out.read_text(encoding="utf-8") == "version 2" and len(os.listdir(box.trash)) == 2
+    out.unlink()  # out of the way, so only the older run is left to undo
+    result = box.service.undo(runs[0])
+    assert out.read_text(encoding="utf-8") == "version 0"
+    assert result.restored == 1 and "isn't where the rule put it" in result.problems[0]
+
+
+def test_undo_after_a_replace_puts_both_files_back(box):
+    out = box.file("a.txt", "old", days_old=9, folder=box.inbox / "Out")
+    box.file("a.txt", "newer")
+    box.run(rule(ANY, move("Out", "replace")))
+    assert out.read_text(encoding="utf-8") == "newer"
+    assert box.service.undo().problems == []
+    assert out.read_text(encoding="utf-8") == "old"
+    assert (box.inbox / "a.txt").read_text(encoding="utf-8") == "newer"
+
+
+# Compress and extract ---------------------------------------------------------
+
+on_windows = pytest.mark.skipif(os.name != "nt", reason="NTFS streams and Windows paths")
+
+
+def names_in(path):
+    with zipfile.ZipFile(path) as archive:
+        return {info.filename: archive.read(info).decode() for info in archive.infolist()}
+
+
+def test_compress_keeps_the_original_and_what_was_there(box):
+    box.file("report.txt", "new")
+    old = box.zip("report.zip", {"old.txt": "old"}, folder=box.root)
+    (box.inbox / "Zipped").mkdir()
+    os.rename(old, box.inbox / "Zipped/report.zip")
+    ruleset = box.rules(rule([("extension", "is", "txt")], compress()))
+    _plan, result = box.service.organize(ruleset)
+    assert (result.done, result.failed) == (1, [])
+    assert box.tree() == ["Zipped/report (1).zip", "Zipped/report.zip", "report.txt"]
+    assert names_in(box.inbox / "Zipped/report (1).zip") == {"report.txt": "new"}
+    assert names_in(box.inbox / "Zipped/report.zip") == {"old.txt": "old"}
+    assert box.service.organize(ruleset)[1].done == 0
+
+    assert box.service.undo().summary() == "1 change undone."
+    assert box.tree() == ["Zipped/report.zip", "report.txt"] and list((box.root / "temp").iterdir()) == []
+
+
+def test_undo_keeps_a_zip_that_was_changed(box):
+    box.file("a.txt")
+    box.run(rule(ANY, compress()))
+    with zipfile.ZipFile(box.inbox / "Zipped/a.zip", "a") as archive:
+        archive.writestr("mine.txt", "mine")
+    result = box.service.undo()
+    assert result.restored == 0 and "changed" in result.problems[0]
+    assert box.tree() == ["Zipped/a.zip", "a.txt"]
+
+
+def test_the_original_is_recycled_only_when_the_rule_says_so(box):
+    box.file("a.txt", "text")
+    box.zip("b.zip", {"b.txt": "text"})
+    before = box.tree()
+    _plan, result = box.run(rule(ZIPS, extract("Out"), RECYCLE), rule(ANY, compress("Out"), RECYCLE))
+    assert (result.done, result.failed) == (2, [])
+    assert box.tree() == ["Out/a.zip", "Out/b.txt"]
+    undone = box.service.undo()
+    assert (undone.restored, undone.problems) == (4, [])
+    assert box.tree() == before and not (box.inbox / "Out").exists()
+
+
+def test_undo_keeps_the_only_version_that_is_left(box):
+    box.file("a.txt")
+    box.file("c.txt")
+    box.zip("b.zip", {"b.txt": "text"})
+    box.run(rule(ZIPS, extract("Out"), RECYCLE), rule([("name", "is", "a")], compress("Out"), RECYCLE),
+            rule(ANY, {"type": "copy", "folder": "Out"}, RECYCLE))
+    for path in box.trash.iterdir():
+        path.unlink()
+    result = box.service.undo()
+    assert result.restored == 0 and len(result.problems) == 6
+    assert "what was made from it was kept" in " ".join(result.problems)
+    assert box.tree() == ["Out/a.zip", "Out/b.txt", "Out/c.txt"]
+
+
+def test_compress_refuses_what_it_cannot_do_and_leaves_the_file(box, monkeypatch):
+    box.zip("a.zip", {"a.txt": "a"})
+    box.file("big.txt", "12345")
+    monkeypatch.setattr(planner, "_DEFAULT_MAX_TOTAL_SIZE", 4)
+    plan, result = box.run(rule(ANY, compress(), RECYCLE))
+    assert result.done == 0 and box.tree() == ["a.zip", "big.txt"]
+    assert [item.message for item in plan.files][0] == "It's a ZIP already."
+    assert "most UniFile puts in an archive" in plan.files[1].message
+
+
+def test_extract_makes_folders_and_never_replaces_a_file(box):
+    box.zip("pack.zip", {"read me.txt": "new", "docs/a.txt": "a", "docs/same.txt": "same", "empty/": ""})
+    box.file("pack/read me.txt", "mine")
+    box.file("pack/docs/same.txt", "same")
+    ruleset = box.rules(rule(ZIPS, extract()))
+    _plan, result = box.service.organize(ruleset)
+    assert (result.done, result.actions, result.failed) == (1, 1, [])
+    assert box.tree() == ["pack.zip", "pack/docs/a.txt", "pack/docs/same.txt", "pack/read me (2).txt",
+                          "pack/read me.txt"]
+    assert (box.inbox / "pack/read me.txt").read_text() == "mine"
+    assert (box.inbox / "pack/read me (2).txt").read_text() == "new" and (box.inbox / "pack/empty").is_dir()
+    [row] = box.service.activity.steps()
+    assert (row["op"], row["dst"]) == ("extract", str(box.inbox / "pack"))
+    assert row["message"] == "2 files extracted. 1 was there already."
+    assert box.service.organize(ruleset)[1].done == 0
+
+    assert box.service.undo().summary() == "1 change undone."
+    assert box.tree() == ["pack.zip", "pack/docs/same.txt", "pack/read me.txt"]
+    assert not (box.inbox / "pack/empty").exists() and list((box.root / "temp").iterdir()) == []
+
+
+def test_undo_keeps_an_extracted_file_that_was_edited(box):
+    box.zip("a.zip", {"one.txt": "1", "two.txt": "2"})
+    box.run(rule(ZIPS, extract("Out")))
+    (box.inbox / "Out/one.txt").write_text("my edits", encoding="utf-8")
+    result = box.service.undo()
+    assert result.restored == 1 and result.problems == ["one.txt: the copy was changed, so it was kept."]
+    assert box.tree() == ["Out/one.txt", "a.zip"]
+
+
+def test_undo_says_when_nothing_extracted_could_go(box, monkeypatch):
+    def no_bin(_path):
+        raise fileops.StepError("This drive has no Recycle Bin, so the file was left in place.")
+
+    box.zip("a.zip", {"one.txt": "1", "two.txt": "2"})
+    box.run(rule(ZIPS, extract("Out")))
+    recycle = fileops.recycle
+    monkeypatch.setattr(fileops, "recycle", no_bin)
+    result = box.service.undo()
+    assert result.restored == 0 and len(result.problems) == 2
+    monkeypatch.setattr(fileops, "recycle", recycle)
+    assert box.service.undo().restored == 1 and box.tree() == ["a.zip"]
+
+
+@pytest.mark.parametrize("fault", ["damaged", "password", "unsafe", "many", "large"])
+def test_an_archive_that_cannot_be_extracted_changes_nothing(box, monkeypatch, fault):
+    path = box.zip("a.zip", {"one.txt": "1" * 50, "../two.txt" if fault == "unsafe" else "two.txt": "2"})
+    data = path.read_bytes()
+    if fault == "damaged":
+        path.write_bytes(data[:40] + b"\xff\xff\xff" + data[43:])
+    elif fault == "password":  # bit 0 of the flags in both of the file's headers
+        path.write_bytes(data[:6] + b"\x01" + data[7:].replace(b"PK\x01\x02\x14\x00\x14\x00\x00",
+                                                            b"PK\x01\x02\x14\x00\x14\x00\x01"))
+    limits = {"many": {"max_files": 1}, "large": {"max_total_size": 50}}.get(fault, {})
+    monkeypatch.setattr(archive_indexer, "extracted_archive", partial(archive_indexer.extracted_archive, **limits))
+    _plan, result = box.run(rule(ZIPS, extract("Out"), RECYCLE))
+    [(_path, message)] = result.failed
+    assert {"damaged": "may be damaged", "password": "password required", "unsafe": "traversal", "many": "1-file",
+            "large": "50-byte"}[fault] in message
+    assert box.tree() == ["a.zip"] and not (box.inbox / "Out").exists() and not (box.root / "two.txt").exists()
+    assert list((box.root / "temp").iterdir()) == [] and list(box.trash.iterdir()) == []
+
+
+def test_an_extraction_that_breaks_off_is_taken_back(box, monkeypatch):
+    box.zip("a.zip", {"docs/one.txt": "1", "docs/three.txt": "3", "docs/two.txt": "2"})
+    real = fileops.move_file
+
+    def fill_up(src, dst):
+        if os.path.basename(dst) == "two.txt" and not os.path.exists(dst):
+            raise fileops.StepError("The drive is full.")
+        real(src, dst)
+
+    monkeypatch.setattr(fileops, "move_file", fill_up)
+    _plan, result = box.run(rule(ZIPS, extract("Out"), RECYCLE))
+    assert result.failed == [(str(box.inbox / "a.zip"), "The drive is full.")]
+    assert box.tree() == ["a.zip"] and not (box.inbox / "Out").exists()
+    assert [step["op"] for step in box.service.activity.steps(run_id=result.run_id)] == ["extract"]
+
+
+def test_what_is_not_an_archive_is_never_recycled_after_extract(box):
+    box.file("a.txt")
+    plan, _result = box.run(rule(ANY, extract("Out"), RECYCLE))
+    assert plan.files[0].message == "It isn't an archive UniFile can extract."
+    assert box.tree() == ["a.txt"]
+
+
+@pytest.mark.parametrize("module", [planner, fileops], ids=["before planning", "before running"])
+@pytest.mark.parametrize("action", [extract("Out"), compress("Out")], ids=["extract", "compress"])
+def test_a_file_that_went_online_only_is_not_opened(box, monkeypatch, module, action):
+    kept = box.zip("a.zip", {"a.txt": "a"}) if action["type"] == "extract" else box.file("a.txt")
+    monkeypatch.setattr(module, "is_placeholder_file", lambda path: path == str(kept))
+    for name in ("extracted_archive", "compressed_file"):
+        monkeypatch.setattr(archive_indexer, name, lambda *_a, **_k: pytest.fail("it was opened"))
+    plan, result = box.run(rule(ANY, action, RECYCLE))
+    said = plan.files[0].message if module is planner else result.failed[0][1]
+    assert said == "It's only in the cloud, and opening it would download it."
+    assert box.tree() == [kept.name]
+
+
+def test_extract_does_not_compare_with_an_online_only_file(box, monkeypatch):
+    box.zip("a.zip", {"a.txt": "a"})
+    there = box.file("Out/a.txt", "a")
+    monkeypatch.setattr(fileops, "is_placeholder_file", lambda path: path == str(there))
+    monkeypatch.setattr(fileops, "same_content", lambda *_a: pytest.fail("it was opened"))
+    box.run(rule(ZIPS, extract("Out")))
+    assert box.tree() == ["Out/a (2).txt", "Out/a.txt", "a.zip"]
+
+
+def test_extract_stays_out_of_protected_folders(box):
+    box.zip("a.zip", {"protected/a.txt": "a", "b.txt": "b"})
+    box.file("Out/protected/mine.txt")
+    _plan, result = box.run(rule(ZIPS, extract("Out")))
+    assert "protected location" in result.failed[0][1]
+    assert box.tree() == ["Out/protected/mine.txt", "a.zip"]
+
+
+@on_windows
+def test_downloads_stay_marked_through_extract_and_compress(box):
+    deep = "/".join(["a long folder name for this test"] * 3) + "/setup.exe"
+    box.zip("a.zip", {deep: "MZ", "read me.txt": "x"}, mark=MARK)
+    box.run(rule(ZIPS, extract("Out")), rule(ANY, compress("Again")), subfolders=True)
+    assert mark_of(box.inbox / "Out" / deep) == mark_of(box.inbox / "Out/read me.txt") == MARK
+    box.run(rule([("name", "is", "read me")], compress("Again")), subfolders=True)
+    assert mark_of(box.inbox / "Again/read me.zip") == MARK
+
+
+@on_windows
+def test_extract_refuses_a_path_windows_would_not_take(box):
+    # Longer than Windows allows once it's in its folder, but not while it's extracted out of sight.
+    box.zip("a.zip", {"/".join(["x" * 60] * 4) + "/a.txt": "a", "b.txt": "b"})
+    _plan, result = box.run(rule(ZIPS, extract("Out"), RECYCLE))
+    assert len(result.failed) == 1 and box.tree() == ["a.zip"] and not (box.inbox / "Out").exists()
+
+
+def test_extract_reads_tar_archives(box):
+    with tarfile.open(box.inbox / "a.tar.gz", "w:gz") as archive:
+        archive.add(box.file("inside.txt", "hello", folder=box.root), "docs/inside.txt")
+    box.run(rule(ANY, extract("Out")))
+    assert (box.inbox / "Out/docs/inside.txt").read_text() == "hello"
+
+
+def test_watched_archives_are_extracted_once_with_what_is_inside(box, watch):
+    inner = box.zip("inner.zip", {"deep.txt": "deep"}, folder=box.root)
+    with zipfile.ZipFile(box.inbox / "outer.zip", "w") as archive:
+        archive.write(inner, "inner.zip")
+    box.rules(rule(ZIPS, extract("Out")), watch=True, settle=0, subfolders=True)
+    for _ in range(4):
+        watch(1000)
+    assert box.tree() == ["Out/inner.zip", "outer.zip"]
+
+
+def test_extract_and_compress_wait_for_their_drive(box, usb):
+    box.zip("a.zip", {"one.txt": "1"})
+    box.file("b.txt")
+    ruleset = box.rules(rule(ZIPS, extract(usb.path("Out"))), rule(ANY, compress(usb.path("Zipped"))))
+    plan, _result = box.service.organize(ruleset)
+    assert [item.status for item in plan.files] == ["waiting", "waiting"]
+    usb.plug()
+    _plan, result = box.service.organize(ruleset)
+    assert (result.done, result.failed) == (2, [])
+    assert box.tree(usb.store) == ["Out/one.txt", "Zipped/b.zip"] and box.tree() == ["a.zip", "b.txt"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows locks open files")
+def test_a_file_that_is_being_written_is_compressed_later(box):
+    path = box.file("a.txt")
+    ruleset = box.rules(rule(ANY, compress(), RECYCLE))
+    with open(path, "ab") as writer:
+        writer.write(b"half")
+        _plan, result = box.service.organize(ruleset)
+        assert result.busy == [str(path)] and box.tree() == ["a.txt"]
+        assert box.service.activity.steps() == []
+    assert box.service.organize(ruleset)[1].done == 1
+    assert names_in(box.inbox / "Zipped/a.zip") == {"a.txt": "xhalf"}
+
+
 # Watching -----------------------------------------------------------------
 
 @pytest.fixture
@@ -597,7 +1282,7 @@ def watch(box):
         clock[0] += seconds
         return watcher.tick()
 
-    tick.events = events
+    tick.events, tick.watcher = events, watcher
     return tick
 
 
@@ -679,6 +1364,17 @@ def test_watcher_does_not_repeat_a_failure_all_day(box, watch, monkeypatch):
     assert len(box.service.activity.steps()) == 1
 
 
+def test_a_file_taken_back_out_of_the_bin_is_left_alone(box, watch):
+    box.file("a.txt")
+    box.rules(rule(ANY, {"type": "recycle"}), watch=True, settle=0)
+    watch()
+    assert box.tree() == []
+    assert box.service.undo(1).restored == 1
+    watch(6)
+    watch(1000)
+    assert box.tree() == ["a.txt"]
+
+
 def test_two_folders_cannot_pass_a_file_around_forever(box, watch):
     other = box.root / "other"
     other.mkdir()
@@ -706,6 +1402,267 @@ def test_paused_and_missing_folders_do_nothing(box, watch):
     box.service.store.save({"sets": [ruleset], "tags": []})
     watch(10)
     assert ("status", ("set1", "The folder isn't available right now.")) in watch.events
+
+
+@pytest.mark.parametrize("why", ["project", "app", "skipped folder", "skipped file"])
+def test_only_new_knows_the_files_it_left_alone_at_first(box, watch, why):
+    folder = "" if why == "skipped file" else "work/"
+    reason = {"project": "work/package.json", "app": "work/unins000.exe"}.get(why)
+    if reason:
+        box.file(reason)
+        box.file("work/helper.dll")
+    box.file(folder + "tax 2019.pdf")
+    options = {"watch": True, "new_only": True, "subfolders": bool(folder), "settle": 0}
+    pdfs = rule([("extension", "is", "pdf")], RECYCLE)
+    box.rules(pdfs, skip=[] if reason else [folder or "tax*"], **options)
+    watch()
+    watch(10)
+    if reason:
+        os.remove(box.inbox / reason)
+    else:
+        box.rules(pdfs, skip=[], **options)
+    box.file(folder + "tax 2019.pdf", "edited since")
+    box.file(folder + "new.pdf")
+    watch(2000)
+    watch(2000)
+    assert [path for path in box.tree() if path.endswith(".pdf")] == [folder + "tax 2019.pdf"]
+
+
+# Drives that are away --------------------------------------------------------
+
+@pytest.fixture
+def usb(tmp_path, monkeypatch):
+    drive = UsbDrive(tmp_path / "stick", monkeypatch)
+    yield drive
+    drive.unplug()
+
+
+def test_only_new_starts_over_when_the_drive_leaves_during_the_first_look(box, watch, usb, monkeypatch):
+    real = planner.every_file
+
+    def pulled_out(root):
+        usb.unplug()
+        return real(root)
+
+    (usb.store / "Scans").mkdir()
+    old = box.file("old.pdf", folder=usb.store / "Scans")
+    usb.plug()
+    box.rules(rule(ANY, RECYCLE), folder=usb.path("Scans"), watch=True, new_only=True, subfolders=True, settle=0)
+    monkeypatch.setattr(planner, "every_file", pulled_out)
+    watch()
+    monkeypatch.setattr(planner, "every_file", real)
+    usb.plug()
+    for _ in range(3):
+        watch(2000)
+    assert old.exists()
+
+
+def test_files_stay_put_while_their_drive_is_away(box, usb):
+    box.file("a.txt")
+    box.file("b.txt")
+    plan, result = box.run(rule([("name", "is", "a")], move("Sorted"), {"type": "copy", "folder": usb.path("Backup")}),
+                           rule(ANY, move(usb.path("Files", "{ext}"))))
+    assert [(item.status, item.message, item.drive) for item in plan.files] == [
+        ("waiting", f"Waiting for {usb.name}", usb.name)] * 2
+    assert result.run_id is None and box.tree() == ["a.txt", "b.txt"]
+    usb.plug()
+    assert os.listdir(usb.path("")) == []  # nothing was made at the missing place
+    _plan, result = box.service.organize(box.service.document()["sets"][0])
+    assert result.done == 2 and box.tree() == ["Sorted/a.txt"]
+    assert box.tree(Path(usb.path(""))) == ["Backup/a.txt", "Files/txt/b.txt"]
+
+
+def test_watched_files_wait_for_their_drive_and_run_once(box, usb, watch):
+    box.file("a.pdf")
+    box.file("b.pdf")
+    box.file("c.txt")
+    box.rules(rule([("extension", "is", "pdf")], move(usb.path("PDF"))), rule(ANY, move("Text")), watch=True)
+    watch()
+    watch(6)
+    assert box.tree() == ["Text/c.txt", "a.pdf", "b.pdf"]
+    assert box.service.activity.waiting() == [("set1", usb.name, 2)]
+    assert watch.events[-1] == ("run", watch.events[-1][1]) and watch.events[-2] == (
+        "status", ("set1", f"Watching. 2 files wait until {usb.name} is connected."))
+    for _ in range(3):
+        watch(1000)
+    assert [row["op"] for row in box.service.activity.steps()] == ["move"]  # no failures piling up
+
+    usb.plug()
+    assert os.listdir(usb.path("")) == []
+    watch(6)
+    assert box.tree() == ["Text/c.txt"] and box.tree(Path(usb.path(""))) == ["PDF/a.pdf", "PDF/b.pdf"]
+    assert box.service.activity.waiting() == []
+    assert watch.watcher.status() == {"set1": "Watching"}
+    for _ in range(3):
+        watch(1000)
+    assert [payload.done for kind, payload in watch.events if kind == "run"] == [1, 2]
+
+
+def test_a_waiting_file_that_is_taken_away_no_longer_counts(box, usb, watch):
+    path = box.file("a.pdf")
+    box.rules(rule(ANY, move(usb.path("PDF"))), watch=True, settle=0)
+    watch()
+    assert box.service.activity.waiting() == [("set1", usb.name, 1)]
+    path.unlink()
+    watch(6)
+    assert box.service.activity.waiting() == []
+
+
+def test_a_drive_pulled_out_during_a_run_makes_the_file_wait(box, usb, watch, monkeypatch):
+    box.file("a.pdf")
+    box.rules(rule(ANY, move(usb.path("PDF"))), watch=True, settle=0)
+    usb.plug()
+    real = fileops.move_file
+
+    def pulled(_src, _dst):
+        usb.unplug()
+        raise fileops.StepError("the device isn't ready")
+
+    monkeypatch.setattr(fileops, "move_file", pulled)
+    watch()
+    monkeypatch.setattr(fileops, "move_file", real)
+    assert box.tree() == ["a.pdf"] and box.service.activity.waiting() == [("set1", usb.name, 1)]
+    assert [row["op"] for row in box.service.activity.steps(run_id=1)] in ([], ["mkdir"])
+    usb.plug()
+    watch(6)
+    assert box.tree(Path(usb.path(""))) == ["PDF/a.pdf"]
+
+
+@pytest.mark.parametrize(("path", "drive"), [
+    ("/media/sam/USB/Photos", "/media/sam/USB"), ("/run/media/sam/USB", "/run/media/sam/USB"),
+    ("/Volumes/Backup/a", "/Volumes/Backup"), ("/home/sam/media/x/y", "")])
+def test_places_where_other_systems_put_drives(path, drive):
+    assert fileops.drive_of(path) == drive
+    assert fileops.missing_drive(path) == drive
+
+
+# Runs that wait for an answer -------------------------------------------------
+
+def held_box(box, files=3, limit=2, **options):
+    for number in range(files):
+        box.file(f"{number:02}.txt")
+    return box.rules(rule(ANY, move("Out")), watch=True, settle=0, limit=limit, **options)
+
+
+def test_a_big_watched_run_waits_for_an_answer(box, watch):
+    held_box(box)
+    watch()
+    assert box.tree() == ["00.txt", "01.txt", "02.txt"] and box.service.activity.steps() == []
+    held = box.service.held_runs()[0]
+    assert (held.set_id, held.plan.ruleset["name"], len(held.plan.ready)) == ("set1", "Inbox", 3)
+    assert held.plan.files[0].steps[0].dst == str(box.inbox / "Out" / "00.txt")
+    assert [kind for kind, _payload in watch.events] == ["status", "held"]
+    assert watch.events[0][1][1] == "Watching. 3 files need your OK, see Activity."
+    watch(1000)
+    watch(1000)
+    assert len(watch.events) == 2  # asked once
+
+    result = box.service.answer_held(held, run=True)
+    assert result.done == 3 and box.tree() == ["Out/00.txt", "Out/01.txt", "Out/02.txt"]
+    assert box.service.held_runs() == []
+    watch(1000)
+    assert watch.watcher.status() == {"set1": "Watching"} and len(box.service.activity.steps()) == 3
+    box.service.undo()
+    watch(1000)
+    assert box.tree() == ["00.txt", "01.txt", "02.txt"]
+
+
+@pytest.mark.parametrize(("files", "limit", "waits"), [(25, None, False), (26, None, True), (30, 0, False)])
+def test_the_limit_is_25_and_can_be_switched_off(box, watch, files, limit, waits):
+    options = {} if limit is None else {"limit": limit}
+    for number in range(files):
+        box.file(f"{number:02}.txt")
+    box.rules(rule(ANY, move("Out")), watch=True, settle=0, **options)
+    watch()
+    assert bool(box.service.held_runs()) is waits
+    assert len(box.tree(box.inbox / "Out")) == (0 if waits else files)
+
+
+def test_runs_started_by_hand_never_wait(box):
+    ruleset = held_box(box)
+    _plan, result = box.service.organize(ruleset, trigger="command line")
+    assert result.done == 3
+
+
+def test_a_skipped_run_stays_skipped(box, watch):
+    held_box(box)
+    watch()
+    box.service.answer_held(box.service.held_runs()[0], run=False)
+    watch(6)
+    watch(1000)
+    assert box.tree() == ["00.txt", "01.txt", "02.txt"] and box.service.held_runs() == []
+    assert watch.watcher.status() == {"set1": "Watching"}
+    box.file("new.txt")
+    watch(6)
+    assert box.tree() == ["00.txt", "01.txt", "02.txt", "Out/new.txt"]
+
+
+def test_new_files_do_not_slip_past_a_held_run(box, watch):
+    held_box(box)
+    watch()
+    box.file("one.txt")
+    watch(6)
+    assert box.tree() == ["00.txt", "01.txt", "02.txt", "Out/one.txt"]  # a small run is still a small run
+    first = box.service.held_runs()[0]
+    for number in range(10, 13):
+        box.file(f"{number}.txt")
+    watch(6)
+    held = box.service.held_runs()
+    assert len(held) == 1 and len(held[0].plan.files) == 6
+    assert box.service.answer_held(first, run=True) is None  # an old answer doesn't fit the new list
+    assert len(box.tree(box.inbox / "Out")) == 1
+
+
+def test_a_held_run_follows_its_files(box, watch, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda now=time.time(): now)  # Windows only counts in steps of 16 ms
+    held_box(box, files=4)
+    watch()
+    (box.inbox / "00.txt").unlink()
+    box.file("01.txt", "longer than before")
+    watch(6)
+    held = box.service.held_runs()[0]
+    assert [os.path.basename(item.path) for item in held.plan.files] == ["01.txt", "02.txt", "03.txt"]
+    assert held.plan.files[0].size == len("longer than before")
+    assert watch.watcher.status()["set1"].startswith("Watching. 3 files need")
+    assert box.service.answer_held(held, run=True).done == 3
+
+
+def test_new_rules_get_a_new_question(box, watch):
+    ruleset = held_box(box)
+    watch()
+    ruleset["rules"][0]["actions"][0]["folder"] = "Elsewhere"
+    box.service.store.save({"sets": [ruleset], "tags": []})
+    watch(6)
+    held = box.service.held_runs()
+    assert len(held) == 1 and "Elsewhere" in held[0].plan.files[0].steps[0].dst
+    box.service.store.save({"sets": [{**ruleset, "limit": 0}], "tags": []})
+    watch(6)
+    assert box.service.held_runs() == [] and len(box.tree(box.inbox / "Elsewhere")) == 3
+
+
+def test_a_held_run_survives_a_restart_and_a_pause(box, watch):
+    ruleset = held_box(box)
+    watch()
+    at = box.service.held_runs()[0].at
+    heard = []
+    later = service.FolderWatcher(box.service, lambda kind, payload: heard.append(kind), clock=lambda: 5000.0)
+    later.tick()
+    assert heard == ["status"] and box.service.held_runs()[0].at == at
+    box.service.store.save({"paused": True, "sets": [ruleset], "tags": []})
+    watch(6)
+    assert box.service.held_runs()[0].at == at
+    box.service.store.save({"sets": [{**ruleset, "watch": False}], "tags": []})
+    watch(6)
+    assert box.service.held_runs() == [] and len(box.tree()) == 3
+
+
+def test_files_that_left_meanwhile_are_not_held(box):
+    ruleset = held_box(box)
+    files = planner.scan_files(ruleset)
+    for path, _info in files:
+        os.remove(path)
+    _plan, result = box.service.organize(ruleset, trigger=runner.AUTO, files=files)
+    assert result.held == 0 and box.service.held_runs() == []
 
 
 def test_watcher_thread_starts_and_stops(box, monkeypatch):

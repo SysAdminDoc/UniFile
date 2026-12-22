@@ -63,15 +63,18 @@ A rule reads like a sentence. When all, any or none of its conditions match, and
 
 | Part | What you can use |
 |------|------------------|
-| Conditions | Name, extension, kind, size, dates, text inside the file, the site it was downloaded from, its folder, and details such as artist, camera, author, pages or image size |
-| Actions | Move, copy, rename, sort into category folders, send to the Recycle Bin, create a shortcut, open, print, run a program, show a notification, or leave the file alone |
-| Tags | Build folders and names from the file, as in `Invoices\{created:yyyy}` or `{taken:yyyy-MM-dd} {name}`. You can also make your own tags from part of a file name |
+| Conditions | Name, extension, kind, size, dates, text inside the file, the date and total on a receipt or an invoice, the site it was downloaded from, its folder, and details such as artist, camera, author, pages or image size |
+| Actions | Move, copy, rename, sort into category folders, compress to a ZIP, extract an archive, send to the Recycle Bin, create a shortcut, open, print, run a program, show a notification, or leave the file alone |
+| Tags | Build folders and names from the file, as in `Invoices\{created:yyyy}` or `{taken:yyyy-MM-dd} {name}`. Receipts and invoices also have `{doc_date:yyyy-MM}`, `{amount}` and `{vendor}`. You can also make your own tags from part of a file name |
+| Shared | Lists and folders with a name that any rule can use, as in `{list:clients}` or `{archive}`. Change one and every rule that uses it follows |
 
 While you edit, the window lists the files in the folder that the rule would catch and what would happen to each. The Preview tab does the same for the whole folder and lets you untick files before you press Organize now.
 
-Tick **Watch this folder** and new files are sorted once they've finished arriving. UniFile can sit in the tray for that, and start there when you sign in to Windows. Rules about age ("older than 30 days") are checked on a schedule you pick.
+Tick **Watch this folder** and new files are sorted once they've finished arriving. UniFile can sit in the tray for that, and start there when you sign in to Windows. Rules about age ("older than 30 days") are checked on a schedule you pick. If a run would change more than 25 files at once, it waits under Activity until you choose Run or Skip. You can change that number or turn it off. Files headed for a drive that isn't connected stay put and go once it's back.
 
 - Nothing is overwritten. A name that's already taken gets a number, or the file stays put. If you choose to replace, the old file goes to the Recycle Bin.
+- If the date or the total on a document could be read two ways, the file stays put and the preview says why.
+- Extracting never touches the archive unless the rule recycles it, and extracted files keep Windows' warning that they were downloaded.
 - Every run is in the Activity tab, where you can undo all of it or only the files you select.
 - You can save a folder's layout before a big change and put every file back later.
 - If one of a folder's active rules has a mistake in it, the whole folder waits until you fix it.

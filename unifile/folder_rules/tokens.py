@@ -8,12 +8,13 @@ A token is ``{name}``, optionally with ``:options`` and ``|fallback``:
     {counter:3}               next free number, padded to three digits
 
 A token without a value and without a fallback stops the action, so a file never
-lands in a half-named folder.
+lands in a half-named folder. A value that could be wrong stops it even with a fallback.
 """
 from __future__ import annotations
 
 import os
 import re
+from collections.abc import Container
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -48,7 +49,12 @@ TOKENS: dict[str, tuple[str, str]] = {
     "height": ("text", "Image or video height in pixels"),
     "pages": ("text", "Number of pages"),
     "site": ("text", "Website the file was downloaded from"),
+    "doc_date": ("date", "Date on a receipt or an invoice"),
+    "amount": ("text", "Total on a receipt or an invoice"),
+    "vendor": ("text", "Shop or company on a receipt or an invoice"),
 }
+# People could already have tags of their own with these names, and theirs win.
+RECEIPT_TOKENS = {"doc_date", "amount", "vendor"}
 _CASES = {"upper": str.upper, "lower": str.lower, "title": str.title}
 
 _TOKEN = re.compile(r"\{([^{}]*)\}")
@@ -64,6 +70,10 @@ MAX_SEGMENT = 200
 
 class MissingValue(ValueError):
     """A token had no value for this file and no fallback."""
+
+
+class Uncertain(MissingValue):
+    """There is a value, but it could be the wrong one, so nothing may be done with it."""
 
 
 def format_date(value: datetime, pattern: str) -> str:
@@ -88,11 +98,15 @@ def clean_segment(value: str) -> str:
     return f"_{cleaned}" if _RESERVED.fullmatch(cleaned) else cleaned
 
 
-def _split_token(body: str) -> tuple[str, list[str], str | None]:
+def _style(name: str, tags: Container[str]) -> str:
+    return "text" if name in tags else TOKENS.get(name, ("text", ""))[0]
+
+
+def _split_token(body: str, tags: Container[str] = ()) -> tuple[str, list[str], str | None]:
     body, bar, fallback = body.partition("|")
     name, colon, options = body.partition(":")
     name = name.strip().lower()
-    if TOKENS.get(name, ("",))[0] == "date":
+    if _style(name, tags) == "date":
         return name, [options] if colon else [], fallback if bar else None
     return name, [part.strip().lower() for part in options.split(":")] if colon else [], fallback if bar else None
 
@@ -100,10 +114,10 @@ def _split_token(body: str) -> tuple[str, list[str], str | None]:
 def template_problem(template: str, *, kind: str, tags: list[str]) -> str:
     """Explain what is wrong with a template. *kind* is ``folder``, ``name`` or ``text``."""
     for match in _TOKEN.finditer(template):
-        name, options, _fallback = _split_token(match.group(1))
+        name, options, _fallback = _split_token(match.group(1), tags)
         if name not in TOKENS and name not in tags and not re.fullmatch(r"part[1-9]", name):
             return f"{{{match.group(1)}}} isn't a tag UniFile knows."
-        style = TOKENS.get(name, ("text", ""))[0]
+        style = _style(name, tags)
         if name == "path" and kind != "text":
             return "{path} only works in a notification or when running a program."
         if style == "date" and options:
@@ -172,6 +186,10 @@ class Expander:
             return self._category_of(facts)
         if name == "site":
             return facts.site
+        if name == "vendor":
+            return facts.vendor
+        if name == "amount":
+            return "" if facts.amount is None else f"{facts.amount:.2f}"
         value = facts.detail({"camera": "camera_model"}.get(name, name))
         if name == "year":
             return value[:4]
@@ -190,6 +208,8 @@ class Expander:
     def _custom(self, tag: dict[str, str], facts: FileFacts) -> str:
         try:
             source = self.expand(tag.get("source") or "{name}", facts, kind="text")
+        except Uncertain:
+            raise
         except MissingValue:
             return ""
         match = re.search(tag.get("find", ""), source, re.IGNORECASE)
@@ -198,8 +218,8 @@ class Expander:
     def expand(self, template: str, facts: FileFacts, *, kind: str) -> str:
         """Fill in *template*. Values can't add folders, except a date format with slashes."""
         def fill(match: re.Match) -> str:
-            name, options, fallback = _split_token(match.group(1))
-            style = TOKENS.get(name, ("text", ""))[0]
+            name, options, fallback = _split_token(match.group(1), self._tags)
+            style = _style(name, self._tags)
             if style == "counter":
                 return f"{COUNTER_MARK}{options[0] if options else 1}{COUNTER_MARK}"
             if style == "date":

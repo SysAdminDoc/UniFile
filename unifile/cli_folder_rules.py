@@ -70,6 +70,10 @@ def describe_step(step: Any, root: str = "") -> str:
         return f"{step.op} to {place}" + (" (replaces the file there)" if step.replace else "")
     if step.op == "recycle":
         return "send to the Recycle Bin"
+    if step.op == "compress":
+        return f"compress to {place}"
+    if step.op == "extract":
+        return f"extract to {place}"
     if step.op == "shortcut":
         return f"create the shortcut {place}"
     if step.op == "run":
@@ -115,7 +119,7 @@ def _preview(service: Any, args: Any) -> int:
         for item in plan.files:
             if item.steps:
                 print(f"  {item.path}\n" + "\n".join(f"    {describe_step(step)}" for step in item.steps))
-            elif item.status in ("blocked", "busy"):
+            elif item.status in ("blocked", "waiting", "busy"):
                 print(f"  {item.path}\n    skipped: {item.message}")
     return EXIT_USAGE if any(plan.problems for plan in plans) else EXIT_OK
 
@@ -124,7 +128,7 @@ def _run(service: Any, args: Any) -> int:
     code, report = EXIT_OK, []
     for ruleset in _chosen(service, args.folders):
         plan, result = service.organize(ruleset, trigger="command line", redo=args.again)
-        skipped = [item for item in plan.files if item.status in ("blocked", "busy")]
+        skipped = [item for item in plan.files if item.status in ("blocked", "waiting", "busy")]
         if plan.problems:
             code = EXIT_USAGE
         elif (result.failed or result.busy or result.changed) and code == EXIT_OK:
@@ -210,26 +214,24 @@ def _log(service: Any, args: Any) -> int:
 
 def _export(service: Any, args: Any) -> int:
     from unifile.folder_rules import export_sets
-    sets = _chosen(service, args.folders) if args.folders else service.document()["sets"]
-    if not export_sets(args.file, sets, service.document()["tags"]):
+    document = service.document()
+    sets = _chosen(service, args.folders) if args.folders else document["sets"]
+    if not export_sets(args.file, sets, document["tags"], document):
         return _error(f"{args.file} couldn't be written.")
     print(f"{count(len(sets), 'folder')} saved to {args.file}")
     return EXIT_OK
 
 
 def _import(service: Any, args: Any) -> int:
-    from unifile.folder_rules import import_sets
+    from unifile.folder_rules import add_import
+    document = service.document()
     try:
-        sets, tags, notes = import_sets(args.file)
+        added, notes = add_import(document, args.file)
     except ValueError as exc:
         return _error(str(exc))
-    document = service.document()
-    known = {tag["name"] for tag in document["tags"]}
-    document["sets"] += sets
-    document["tags"] += [tag for tag in tags if tag["name"] not in known]
     if not service.store.save(document):
         return _error("The rules couldn't be saved.")
-    print(f"{count(len(sets), 'folder')} added. Nothing is watched until you switch that on.")
+    print(f"{count(added, 'folder')} added. Nothing is watched until you switch that on.")
     for note in notes:
         print(f"  {note}")
     return EXIT_OK

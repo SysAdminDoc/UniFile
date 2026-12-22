@@ -6,9 +6,13 @@ import re
 import stat
 import zipfile
 from datetime import datetime
+from decimal import Decimal
 from functools import cached_property
 from typing import Any
 from urllib.parse import urlsplit
+
+from unifile.folder_rules.receipts import Receipt, read_receipt
+from unifile.folder_rules.tokens import Uncertain
 
 # kind -> (label, extensions). A file can have several kinds: a PDF is also a document.
 _PDF = {"pdf"}
@@ -49,6 +53,7 @@ RUNNABLE = KINDS["program"][1] | KINDS["script"][1] | KINDS["shortcut"][1] | {"a
 
 _PART_SPLIT = re.compile(r"[\s_\-.,()\[\]]+")
 _DOCX_TEXT_LIMIT = 4 * 1024 * 1024
+_PDF_PAGES = 3  # how many of them engine.extract_file_text reads
 
 
 def split_name(filename: str) -> tuple[str, str]:
@@ -162,6 +167,33 @@ class FileFacts:
         except ValueError:
             return ""
         return host[4:] if host.startswith("www.") else host
+
+    # Read off a receipt or an invoice. Raises Uncertain when it could be read two ways.
+    @property
+    def doc_date(self) -> datetime | None:
+        value = self._on_receipt("date")
+        return value and datetime(value.year, value.month, value.day)
+
+    @property
+    def amount(self) -> Decimal | None:
+        return self._on_receipt("amount")
+
+    @property
+    def vendor(self) -> str:
+        return self._on_receipt("vendor") or ""
+
+    def _on_receipt(self, key: str) -> Any:
+        found = getattr(getattr(self, "_origin", self)._receipt, key)
+        if found.problem:
+            raise Uncertain(found.problem)
+        return found.value
+
+    @cached_property
+    def _receipt(self) -> Receipt:
+        from unifile.engine import _CONTENT_READ_LIMIT
+        text = self._text
+        more_pages = self._source_ext == "pdf" and self._meta.get("pages", 0) > _PDF_PAGES
+        return read_receipt(text[:_CONTENT_READ_LIMIT], cut_off=more_pages or len(text) >= _CONTENT_READ_LIMIT)
 
     @cached_property
     def _source_ext(self) -> str:

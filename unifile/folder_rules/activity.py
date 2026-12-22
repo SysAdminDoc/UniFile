@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS baseline_files (
 CREATE TABLE IF NOT EXISTS layouts (
     id INTEGER PRIMARY KEY, at REAL NOT NULL, set_id TEXT NOT NULL, folder TEXT NOT NULL,
     last_step INTEGER NOT NULL, files TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS waiting (
+    set_id TEXT NOT NULL, drive TEXT NOT NULL, files INTEGER NOT NULL, PRIMARY KEY (set_id, drive));
+CREATE TABLE IF NOT EXISTS held (
+    set_id TEXT PRIMARY KEY, at REAL NOT NULL, rules TEXT NOT NULL, run TEXT NOT NULL);
 """
 STEP_COLUMNS = ("id", "run_id", "at", "origin", "rule", "rule_key", "op", "src", "dst", "status",
                 "message", "size", "mtime", "set_name", "trigger")
@@ -62,6 +66,7 @@ class Activity:
         self.path = path or ACTIVITY_FILE
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         self._lock = threading.RLock()
+        self._held_at = 0.0
         self._db = connect_sqlite(self.path, check_same_thread=False)
         with self._write() as db:
             for statement in _SCHEMA.split(";\n"):
@@ -100,6 +105,11 @@ class Activity:
         with self._write() as db:
             db.execute("UPDATE steps SET status = ?, message = ? WHERE id = ?", (status, message, step_id))
 
+    def made(self, step_id: int, size: int, mtime: int) -> None:
+        """Note what a step's own file looks like, so undo can tell whether it was changed since."""
+        with self._write() as db:
+            db.execute("UPDATE steps SET size = ?, mtime = ? WHERE id = ?", (size, mtime, step_id))
+
     def drop_step(self, step_id: int) -> None:
         with self._write() as db:
             db.execute("DELETE FROM steps WHERE id = ?", (step_id,))
@@ -111,7 +121,7 @@ class Activity:
 
     def steps(self, *, search: str = "", run_id: int | None = None, limit: int = 1000) -> list[dict[str, Any]]:
         """Return steps, newest first."""
-        where, values = ["steps.op != 'mkdir'"] if run_id is None else ["steps.run_id = ?"], []
+        where, values = ["steps.op NOT IN ('mkdir', 'unpack')"] if run_id is None else ["steps.run_id = ?"], []
         if run_id is not None:
             values.append(run_id)
         for word in search.split():
@@ -127,7 +137,7 @@ class Activity:
 
     def last_undoable_run(self) -> int | None:
         rows = self._read("SELECT MAX(run_id) FROM steps WHERE status IN ('done', 'started') "
-                          "AND op IN ('move', 'copy', 'shortcut')")
+                          "AND op IN ('move', 'copy', 'shortcut', 'compress', 'extract')")
         return rows[0][0]
 
     def run_info(self, run_id: int) -> dict[str, Any] | None:
@@ -176,6 +186,49 @@ class Activity:
         with self._write() as db:
             db.executemany("INSERT OR REPLACE INTO handled VALUES (?, ?, ?, ?, ?, ?)",
                            [(set_id, path_key(path), key, size, mtime, time.time()) for key in rule_keys])
+
+    # Files that wait for a drive or for an answer --------------------------
+    def set_waiting(self, set_id: str, drives: dict[str, int]) -> None:
+        """Remember how many files of a folder wait for each drive that's away."""
+        with self._write() as db:
+            db.execute("DELETE FROM waiting WHERE set_id = ?", (set_id,))
+            db.executemany("INSERT INTO waiting VALUES (?, ?, ?)",
+                           [(set_id, drive, files) for drive, files in drives.items()])
+
+    def waiting(self) -> list[tuple[str, str, int]]:
+        """Return (set id, drive, number of files) for every drive files wait for."""
+        return self._read("SELECT set_id, drive, files FROM waiting ORDER BY drive, set_id")
+
+    def hold(self, set_id: str, rules: str, run: dict[str, Any]) -> None:
+        """Keep a run that needs an answer. It replaces an older one for the same folder."""
+        with self._write() as db:
+            # The time tells two holds apart, and Windows can give the same one twice in a row.
+            self._held_at = max(time.time(), self._held_at + 0.001)
+            db.execute("INSERT OR REPLACE INTO held VALUES (?, ?, ?, ?)", (set_id, self._held_at, rules, json.dumps(run)))
+
+    def held_state(self, set_id: str) -> tuple[float, str] | None:
+        """Return when a folder's held run was planned and by which rules."""
+        rows = self._read("SELECT at, rules FROM held WHERE set_id = ?", (set_id,))
+        return rows[0] if rows else None
+
+    def held(self) -> list[tuple[str, float, dict[str, Any]]]:
+        """Return (set id, when it was planned, the run) for every held run, oldest first."""
+        return [(set_id, at, json.loads(run))
+                for set_id, at, run in self._read("SELECT set_id, at, run FROM held ORDER BY at")]
+
+    def drop_held(self, set_id: str, at: float | None = None) -> bool:
+        """Forget a held run and return whether it was there. *at* picks one exact plan."""
+        with self._write() as db:
+            return db.execute("DELETE FROM held WHERE set_id = ? AND at = COALESCE(?, at)", (set_id, at)).rowcount > 0
+
+    def forget_waits(self, keep: Iterable[str]) -> None:
+        """Drop what waits in folders other than *keep*, because nothing watches them any more."""
+        kept = set(keep)
+        for table in ("waiting", "held"):
+            for (set_id,) in self._read(f"SELECT DISTINCT set_id FROM {table}"):
+                if set_id not in kept:
+                    with self._write() as db:
+                        db.execute(f"DELETE FROM {table} WHERE set_id = ?", (set_id,))
 
     # Loop protection ------------------------------------------------------
     def hops(self, path: str) -> int:

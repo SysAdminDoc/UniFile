@@ -29,9 +29,9 @@ PACKS: dict[str, tuple[str, list[dict[str, Any]]]] = {
         _rule("Archives", [("kind", "is", "archive"), ("kind", "is", "disc")], [_move("Archives")], match="any"),
         _rule("Installers", [("kind", "is", "program")], [_move("Installers")]),
     ]),
-    "Receipts by month": ("Files PDFs that mention a receipt or an invoice by year and month.", [
+    "Receipts by month": ("Files PDFs that mention a receipt or an invoice by the year and month printed on them.", [
         _rule("Receipts and invoices", [("kind", "is", "pdf"), ("content", "regex", r"\b(receipt|invoice|order total)\b")],
-              [_move(r"Receipts\{created:yyyy}\{created:MM MMMM}")]),
+              [_move(r"Receipts\{doc_date:yyyy}\{doc_date:MM MMMM}")]),
     ]),
     "Screenshots by date": ("Moves screenshots into a folder for each month.", [
         _rule("Screenshots", [("name", "like", "screenshot*; screen shot*; screen capture*; snip*; capture*"),
