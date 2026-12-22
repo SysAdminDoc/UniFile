@@ -465,6 +465,20 @@ def _extract_filename_date(name: str) -> dict:
     return {}
 
 
+def _mime_category(mime: str) -> tuple:
+    """Return (category, confidence, method_tag) for a MIME type, or (None, 0, '')."""
+    cat = _MIME_CATEGORY_MAP.get(mime)
+    if cat:
+        return cat, 75, f'mime:{mime}'
+    # Broader prefix match  (image/* → Images, etc.)
+    prefix = mime.split('/')[0]
+    cat = {'image': 'Images', 'video': 'Videos', 'audio': 'Audio', 'text': 'Documents', 'font': 'Fonts'}.get(prefix)
+    return (cat, 65, f'mime_prefix:{prefix}') if cat else (None, 0, '')
+
+
+_DEEP_LOOK_LIMIT = 20 * 1024 * 1024  # puremagic reads a whole file to tell one kind of text from another
+
+
 def _content_mime(filepath: str) -> str:
     """Return the MIME type that the file's own bytes point to, or an empty string."""
     if is_placeholder_file(filepath):
@@ -473,39 +487,39 @@ def _content_mime(filepath: str) -> str:
         return _magic.from_file(filepath, mime=True) or ''
     if _puremagic is None:
         return ''
+    if os.path.getsize(filepath) > _DEEP_LOOK_LIMIT:
+        with open(filepath, 'rb') as file:
+            matches = _puremagic.magic_stream(file)
+    else:
+        matches = _puremagic.magic_file(filepath)
     # Below 0.3 a match rests on one or two bytes, which any file can have by chance.
-    return next((match.mime_type for match in _puremagic.magic_file(filepath)
-                 if match.mime_type and match.confidence >= 0.3), '')
+    known = [match for match in matches if match.confidence >= 0.3 and _mime_category(match.mime_type)[0]]
+    best = [match.mime_type for match in known if match.confidence == max(m.confidence for m in known)]
+    # Formats that start alike, such as AVI, WAV and CorelDRAW, can only be told apart by a better match.
+    return best[0] if len({_mime_category(mime)[0] for mime in best}) == 1 else ''
+
+
+def _extension_category(filepath: str) -> tuple:
+    """Return the category and MIME type that Python's own list has for the extension, or (None, '')."""
+    mime = _mimetypes.guess_type(filepath)[0] or ''
+    return _MIME_CATEGORY_MAP.get(mime), mime
 
 
 def _detect_mime_category(filepath: str) -> tuple:
     """Detect file category via MIME type. Returns (category, confidence, method_tag) or (None, 0, '')."""
-    # The content is the most reliable sign
+    by_name, name_mime = _extension_category(filepath)
+    # The content is the most reliable sign, unless all it says is that the file holds text
     if HAS_CONTENT_DETECTION:
         try:
             mime = _content_mime(filepath)
-            if mime:
-                cat = _MIME_CATEGORY_MAP.get(mime)
-                if cat:
-                    return cat, 75, f'mime:{mime}'
-                # Broader prefix match  (image/* → Images, etc.)
-                prefix = mime.split('/')[0]
-                prefix_map = {'image': 'Images', 'video': 'Videos', 'audio': 'Audio',
-                              'text': 'Documents', 'font': 'Fonts'}
-                cat = prefix_map.get(prefix)
-                if cat:
-                    return cat, 65, f'mime_prefix:{prefix}'
+            if mime and not (by_name and mime.startswith('text/')):
+                found = _mime_category(mime)
+                if found[0]:
+                    return found
         except Exception:
             pass
-    # Fallback to stdlib mimetypes (extension-based but wider coverage)
-    try:
-        mime, _ = _mimetypes.guess_type(filepath)
-        if mime:
-            cat = _MIME_CATEGORY_MAP.get(mime)
-            if cat:
-                return cat, 55, f'mimetypes:{mime}'
-    except Exception:
-        pass
+    if by_name:
+        return by_name, 55, f'mimetypes:{name_mime}'
     return None, 0, ''
 
 

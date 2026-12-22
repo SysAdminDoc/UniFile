@@ -59,6 +59,7 @@ All notable changes to UniFile will be documented in this file.
 - Labels inside cards no longer have a box drawn around each of them.
 - Reading video details and adding the Send To shortcut no longer flash a console window.
 - Exit in the tray menu always closes the app.
+- Looking up where a photo was taken no longer starts a process for every processor core.
 - Place names for photos and movie and show details from file names work in the portable app. Their data files were missing.
 - Cleanup finds broken shortcuts after a normal install. It needed a package that was never installed.
 - Files with an unknown extension are recognized by their content after a normal install on Python 3.12 or newer. That used to need a package nobody was told to install.

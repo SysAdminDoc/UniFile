@@ -38,8 +38,8 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
-# UniFile only reads pictures with OpenCV, never video.
-a.binaries = [entry for entry in a.binaries if 'videoio_ffmpeg' not in entry[0]]
+# UniFile only reads pictures with OpenCV, never video, and draws nothing with OpenGL.
+a.binaries = [entry for entry in a.binaries if not any(name in entry[0] for name in ('videoio_ffmpeg', 'opengl32sw'))]
 pyz = PYZ(a.pure)
 
 exe = EXE(

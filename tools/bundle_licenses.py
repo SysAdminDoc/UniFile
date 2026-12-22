@@ -6,14 +6,34 @@ import os
 import platform
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LICENSE_FILE = re.compile(r"licen[cs]e|copying|notice|copyright", re.IGNORECASE)
 CODE_SUFFIXES = {".py", ".pyc", ".pyi", ".h"}
-# These wheels carry no license text, so it comes from a bundled package under the same license.
-SAME_LICENSE_AS = {"reverse-geocoder": "py7zr", "tokenizers": "requests"}
+APACHE = (ROOT / "tools" / "licenses" / "Apache-2.0.txt").read_text(encoding="utf-8")
+# These wheels carry no license text. One gets it from a bundled package under the same license.
+SAME_LICENSE_AS = {"reverse-geocoder": "py7zr"}
+LICENSE_TEXTS = {"tokenizers": APACHE}
+# PyPI has only the built files of these, so this is where their source code is.
+SOURCE_CODE = {
+    "easyocr": "https://github.com/JaidedAI/EasyOCR/tree/v{version}",
+    "onnxruntime": "https://github.com/microsoft/onnxruntime/tree/v{version}",
+    "psd-tools": "https://github.com/psd-tools/psd-tools/tree/v{version}",
+    "pyqt6-qt6": "https://download.qt.io/official_releases/qt/{minor}/{version}/",
+    "pywin32": "https://github.com/mhammond/pywin32/tree/b{version}",
+    "torch": "https://github.com/pytorch/pytorch/tree/v{version}",
+    "torchvision": "https://github.com/pytorch/vision/tree/v{version}",
+}
+# Parts that come inside a package or Python and aren't named in its license: file, name, license, link, text.
+PARTS = [
+    ("libcrypto-3.dll", "OpenSSL 3", "Apache-2.0", "https://github.com/openssl/openssl", APACHE),
+    ("rg_cities1000.csv", "GeoNames cities", "CC BY 4.0", "https://download.geonames.org/export/dump/",
+     "The list of cities is from GeoNames (https://www.geonames.org), shortened to the name, region and\n"
+     "position of each place by reverse_geocoder. It's under the Creative Commons Attribution 4.0 license:\n"
+     "https://creativecommons.org/licenses/by/4.0/\n"),
+]
 README = """UniFile {version}: licenses
 
 UniFile's own source code is under the MIT license. See UniFile-{version}.txt.
@@ -80,7 +100,7 @@ def bundled_distributions(
 
 
 def write_licenses(
-    sources: Iterable[str], app_dir: Path, version: str, search_path: list[str] | None = None
+    sources: Collection[str], app_dir: Path, version: str, search_path: list[str] | None = None
 ) -> Path:
     """Write ``licenses/`` into ``app_dir`` for the packages behind the bundled ``sources``."""
     target = Path(app_dir) / "licenses"
@@ -93,21 +113,27 @@ def write_licenses(
     lines = []
     for distribution in distributions:
         name, package_version = distribution.metadata["Name"], distribution.version
-        text = texts[_normalized(name)] or texts.get(SAME_LICENSE_AS.get(_normalized(name), ""), "")
+        key = _normalized(name)
+        text = texts[key] or LICENSE_TEXTS.get(key, "") or texts.get(SAME_LICENSE_AS.get(key, ""), "")
         if not text:
             raise RuntimeError(f"{name} {package_version} is bundled without a license text")
         (target / f"{name}-{package_version}.txt").write_text(text, encoding="utf-8", newline="\n")
-        lines.append(
-            f"{name} {package_version} ({_license_name(distribution)})\n"
-            f"    https://pypi.org/project/{name}/{package_version}/\n"
-        )
+        link = SOURCE_CODE.get(key, "https://pypi.org/project/{name}/{version}/").format(
+            name=name, version=package_version, minor=package_version.rpartition(".")[0])
+        lines.append(f"{name} {package_version} ({_license_name(distribution)})\n    {link}\n")
 
     python_version = platform.python_version()
     python_license = Path(sys.base_prefix) / "LICENSE.txt"
     (target / f"Python-{python_version}.txt").write_text(
         python_license.read_text(encoding="utf-8", errors="replace"), encoding="utf-8", newline="\n"
     )
-    lines.append(f"Python {python_version} (PSF-2.0)\n    https://docs.python.org/3/license.html\n")
+    lines.append(f"Python {python_version} (PSF-2.0)\n    https://www.python.org/downloads/source/\n")
+
+    bundled = {os.path.basename(source).lower() for source in sources if source}
+    for file, name, license_name, link, text in PARTS:
+        if file in bundled:
+            (target / f"{name.replace(' ', '-')}.txt").write_text(text, encoding="utf-8", newline="\n")
+            lines.append(f"{name} ({license_name})\n    {link}\n")
 
     (target / "GPL-3.0.txt").write_text(texts["pyqt6"].partition("====\n\n")[2], encoding="utf-8", newline="\n")
     (target / f"UniFile-{version}.txt").write_text(

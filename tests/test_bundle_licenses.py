@@ -57,6 +57,22 @@ def test_writes_the_license_of_every_bundled_package(bundler, tmp_path):
     assert "Build-Tool" not in readme
 
 
+def test_names_the_parts_inside_packages_and_where_the_source_code_is(bundler, tmp_path):
+    site, app = tmp_path / "site", tmp_path / "app"
+    sources = [_package(site, "PyQt6", "GPL"), _package(site, "PyQt6-Qt6", "LGPL"), _package(site, "tokenizers", None),
+               str(site / "libcrypto-3.dll"), str(site / "rg_cities1000.csv")]
+
+    folder = bundler.write_licenses(sources, app, "1.2.3", [str(site)])
+
+    readme = (folder / "README.txt").read_text(encoding="utf-8")
+    assert "https://download.qt.io/official_releases/qt/1/1.0/" in readme
+    assert "https://pypi.org/project/tokenizers/1.0/" in readme and "GeoNames cities (CC BY 4.0)" in readme
+    for name in ("tokenizers-1.0.txt", "OpenSSL-3.txt"):
+        text = (folder / name).read_text(encoding="utf-8")
+        assert "Apache License" in text and "END OF TERMS AND CONDITIONS" in text and "Kenneth Reitz" not in text
+    assert "geonames.org" in (folder / "GeoNames-cities.txt").read_text(encoding="utf-8")
+
+
 def test_a_bundled_package_without_a_license_stops_the_build(bundler, tmp_path):
     site = tmp_path / "site"
     sources = [_package(site, "PyQt6", "GPL"), _package(site, "Bare", None)]

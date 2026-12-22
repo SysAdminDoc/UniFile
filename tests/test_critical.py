@@ -6,6 +6,7 @@ fixtures so no network, Ollama, or GUI is required.
 import os
 import sqlite3
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -220,6 +221,99 @@ def test_a_file_without_a_known_extension_is_recognized_by_its_content(tmp_path,
     category, _confidence, method = files._detect_mime_category(str(path))
     assert category == expected
     assert (method.startswith("mime:")) is bool(expected)
+
+
+@pytest.mark.parametrize(("name", "content", "expected"), [
+    ("style.xsl", b"\xef\xbb\xbf<xsl:stylesheet>\n</xsl:stylesheet>\n", "Code"),
+    ("service.wsdl", b"\xef\xbb\xbf<definitions>\n</definitions>\n", "Code"),
+    ("readme.unknown", b"\xef\xbb\xbfJust a few words.\n", "Documents"),
+])
+def test_text_says_less_than_a_known_extension(tmp_path, name, content, expected):
+    files = pytest.importorskip("unifile.files")
+    path = tmp_path / name
+    path.write_bytes(content)
+    assert files._detect_mime_category(str(path))[0] == expected
+
+
+def test_only_the_best_match_for_the_content_counts(tmp_path, monkeypatch):
+    files = pytest.importorskip("unifile.files")
+    path = tmp_path / "logo.cdr"
+    path.write_bytes(b"RIFF" + bytes(4) + b"CDR9vrsn" + bytes(64))
+    if files.HAS_CONTENT_DETECTION:
+        assert files._detect_mime_category(str(path))[0] in (None, "Images")
+        path.write_bytes(b"RIFF\x10\0\0\0WAVEfmt " + bytes(64))
+        assert files._detect_mime_category(str(path))[0] == "Audio"
+
+    class Library:
+        def __init__(self, *matches):
+            self.matches = [types.SimpleNamespace(mime_type=mime, confidence=sure) for mime, sure in matches]
+
+        def magic_file(self, _path):
+            if not self.matches:
+                raise ValueError("no idea")
+            return self.matches
+
+    monkeypatch.setattr(files, "HAS_MAGIC", False)
+    monkeypatch.setattr(files, "HAS_CONTENT_DETECTION", True)
+    unknown = tmp_path / "x.unknown"
+    unknown.write_bytes(b"x")
+    for matches, expected in [
+        ([("video/x-msvideo", 0.4), ("audio/x-wav", 0.4)], None), ([("image/png", 0.2)], None), ([], None),
+        ([("", 0.8), ("video/mp4", 0.8), ("image/png", 0.4)], "Videos"), ([("", 0.9), ("image/png", 0.4)], "Images"),
+    ]:
+        monkeypatch.setattr(files, "_puremagic", Library(*matches))
+        assert files._detect_mime_category(str(unknown))[0] == expected, matches
+
+
+def test_a_big_file_is_not_read_whole_to_recognize_it(tmp_path, monkeypatch):
+    files = pytest.importorskip("unifile.files")
+    if files.HAS_MAGIC or not files.HAS_CONTENT_DETECTION:
+        pytest.skip("needs puremagic")
+    path = tmp_path / "big.unknown"
+    path.write_bytes(b"%PDF-1.7\n" + b"x" * 5000)
+    monkeypatch.setattr(files, "_DEEP_LOOK_LIMIT", 1000)
+    monkeypatch.setattr(files._puremagic, "magic_file", lambda _path: pytest.fail("read whole"))
+    assert files._detect_mime_category(str(path))[0] == "Documents"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shortcuts")
+def test_shortcuts_are_checked_from_every_thread(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from unifile import cleanup
+    client = pytest.importorskip("win32com.client")
+    import pythoncom
+
+    pythoncom.CoInitialize()
+    try:
+        (tmp_path / "here.txt").write_text("x", "utf-8")
+        for name, target in (("broken", tmp_path / "gone.txt"), ("works", tmp_path / "here.txt")):
+            shortcut = client.Dispatch("WScript.Shell").CreateShortCut(str(tmp_path / f"{name}.lnk"))
+            shortcut.TargetPath = str(target)
+            shortcut.Save()
+        del shortcut
+    finally:
+        pythoncom.CoUninitialize()
+
+    def scan():
+        return [os.path.basename(item.path) for item in cleanup.scan_sweep(str(tmp_path))]
+
+    for _scan in range(2):
+        with ThreadPoolExecutor(1) as pool:  # each scan in the window gets a thread of its own
+            assert pool.submit(scan).result() == ["broken.lnk"]
+
+
+def test_a_new_place_starts_no_other_processes(monkeypatch):
+    from unifile import photos
+
+    asked = []
+    monkeypatch.setattr(photos, "HAS_REVERSE_GEOCODER", True)
+    monkeypatch.setattr(photos, "_rg", types.SimpleNamespace(
+        search=lambda places, **how: asked.append(how) or [{"name": "Venice", "cc": "US"}]), raising=False)
+    photos._reverse_geocode.cache_clear()
+    assert photos._reverse_geocode(27.1, -82.45) == {"city": "Venice", "country": "US"}
+    assert asked == [{"mode": 1, "verbose": False}]
+    photos._reverse_geocode.cache_clear()
 
 
 def test_scan_broken_files_flags_invalid_jpeg(tmp_path):

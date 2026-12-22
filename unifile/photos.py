@@ -284,7 +284,8 @@ def _reverse_geocode(lat: float, lon: float) -> dict:
     if not HAS_REVERSE_GEOCODER:
         return {}
     try:
-        results = _rg.search(((lat, lon),))
+        # Mode 1 looks it up right here. The default starts a process for every processor, for each new place.
+        results = _rg.search(((lat, lon),), mode=1, verbose=False)
         if results:
             r = results[0]
             return {

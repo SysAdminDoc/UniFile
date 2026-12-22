@@ -68,6 +68,7 @@ def _bootstrap():
         'pdfminer.six': 'pdfminer',
         'tomli-w': 'tomli_w',
         'isbnlib2': 'isbnlib',
+        'pywin32': 'win32com',
     }
     required = ['PyQt6>=6.5', 'SQLAlchemy>=2.1.10', 'keyring>=25.7.0']
     optional = [
@@ -86,6 +87,10 @@ def _bootstrap():
         'pdf2image>=1.17.0', 'cmake', 'dlib', 'face_recognition', 'nexaai',
         'isbnlib2>=3.11.7',
     ]
+    if sys.platform == 'win32':
+        optional.append('pywin32>=312')
+    if sys.version_info >= (3, 12):
+        optional.append('puremagic>=2.3.0')
 
     # Cache failed optional installs so we don't retry pip every launch (7-day TTL)
     _cache_dir = os.path.join(os.path.expanduser('~'), '.unifile')
