@@ -82,7 +82,7 @@ class CommandPalette(QDialog):
         # Card container
         card = QFrame()
         card.setStyleSheet(
-            f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
+            f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
             f"border-radius: 14px; }}"
         )
         card_lay = QVBoxLayout(card)
@@ -383,26 +383,35 @@ def build_commands(main_window) -> list[_Command]:
             return
         commands.append(_Command("Command", label, hint, fn))
 
+    def _workspace(label: str, hint: str, op_name: str):
+        """Add a command that opens one of the sidebar workspaces."""
+        nav, op = getattr(mw, "_on_sidebar_nav", None), getattr(mw, op_name, None)
+        if nav is not None and op is not None:
+            _add(label, hint, fn=lambda: nav(op))
+
     _add("Scan",              "Scan the selected source folder",      "_on_scan")
     _add("Apply",             "Apply pending moves / renames",        "_on_apply")
     _add("Open Settings",     "Open the Settings Hub",                "_open_settings_hub")
-    _add("Open Tag Library",  "Manage and browse your tag database",  "_open_tag_library")
+    _workspace("Open Tag Library",  "Manage and browse your tag database",  "OP_TAGS")
     _add("Project Audit",    "Find shared, orphaned, and missing media references", "_open_project_audit")
     _add("File Health",      "Verify SHA-256 digests and inspect unexpected changes", "_open_file_health")
     _add("Voice Control",   "Parse and review an offline voice command", "_open_voice_control")
-    _add("Open Media Lookup", "Fetch metadata from TMDb / OMDb",      "_open_media_lookup")
-    _add("Open Duplicates",   "Find and remove duplicate files",      "_open_duplicates")
-    _add("Open Cleanup",      "Remove empty folders & junk files",    "_open_cleanup")
+    _workspace("Open Media Lookup", "Fetch metadata from TMDb / OMDb",      "OP_MEDIA")
+    if hasattr(mw, "_open_cleanup_tab"):
+        _add("Open Duplicates", "Find and remove duplicate files",
+             fn=lambda: mw._open_cleanup_tab(mode="duplicates"))
+    _add("Open Cleanup",      "Remove empty folders & junk files",    "_open_cleanup_tools")
     _add("Semantic Search",   "Natural-language file search",         "_open_semantic_search")
+    _add("Folder Rules",      "Keep folders sorted with your own rules", "_open_folder_rules")
     _add("Rule Editor",       "Create if/then classification rules",  "_open_rule_editor")
     _add("Theme Picker",      "Change the color theme",               "_open_theme_picker")
-    _add("View Undo History", "Step back through past operations",    "_open_undo_timeline")
-    _add("Statistics",        "File-type breakdown charts",           "_open_stats")
+    _add("View Undo History", "Step back through past operations",    "_show_undo_timeline")
+    _workspace("Statistics",  "File-type breakdown charts",           "OP_STATS")
     _add("Watch Mode",        "Auto-organize new files on arrival",   "_toggle_watch_mode")
     _add("Export Rules",      "Save custom rules to a JSON file",     "_export_rules")
     _add("Import Rules",      "Load rules from a JSON file",          "_import_rules")
     _add("Clear Cache",       "Reset classification cache + learner", "_clear_cache")
-    _add("Virtual Library",   "Non-destructive library overlay",      "_open_virtual_library")
+    _workspace("Virtual Library", "Non-destructive library overlay",  "OP_VLIB")
     _add("Shell Integration", "Install / remove Explorer context menu",
          fn=lambda: _open_shell_integration(mw))
     _add("Accessibility",     "Adjust UI font size",                  "_open_accessibility")

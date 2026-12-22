@@ -165,3 +165,12 @@ def sample_file_items():
         it.method = "test"
         items.append(it)
     return items
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    """A folder to organize with folder rules, sandboxed away from the real ones."""
+    from tests.folder_rules_kit import make_box
+    made = make_box(tmp_path, monkeypatch)
+    yield made
+    made.service.activity.close()

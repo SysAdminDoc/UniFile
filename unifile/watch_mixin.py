@@ -78,8 +78,7 @@ class WatchMixin:
                 f"QPushButton {{ font-size: 11px; padding: 2px 10px; background: {_t['sidebar_profile_border']};"
                 f"color: {_t['sidebar_profile_fg']}; border: 1px solid {_t['border']}; border-radius: 4px; }}"
                 f"QPushButton:hover {{ background: {_t['btn_hover']}; }}")
-            if self._tray:
-                self._tray.hide()
+            self._update_tray_visibility()
 
     def _open_watch_history(self):
         """Open the watch history dialog."""

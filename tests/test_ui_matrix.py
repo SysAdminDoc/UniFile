@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
+
 import pytest
 from PyQt6.QtCore import Qt, qInstallMessageHandler
 from PyQt6.QtGui import QFont
@@ -24,6 +27,23 @@ _KNOWN_OFFSCREEN_MESSAGES = (
     "QFontDatabase: Cannot find font directory",
     "This plugin does not support propagateSizeHints()",
 )
+
+
+def _folder_rules_window():
+    """Return the Folder Rules window with one filled-in rule, away from the real rules."""
+    from unifile.dialogs.folder_rules import FolderRulesDialog
+    from unifile.folder_rules import Activity, FolderRules, RuleStore, new_set
+    from unifile.folder_rules.packs import pack_rules
+
+    home = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    service = FolderRules(RuleStore(os.path.join(home.name, "rules.json")),
+                          Activity(os.path.join(home.name, "rules.sqlite")))
+    ruleset = new_set(home.name, "Downloads")
+    ruleset["rules"] = pack_rules("Tidy Downloads")
+    service.store.save({"sets": [ruleset], "tags": []})
+    window = FolderRulesDialog(service)
+    window.home = home
+    return window
 
 
 def _panel_factories():
@@ -51,6 +71,7 @@ def _panel_factories():
         ("cloud", CloudRemotesDialog),
         ("virtual-library", VirtualLibraryPanel),
         ("stats", StatsPanel),
+        ("folder-rules", _folder_rules_window),
     )
 
 

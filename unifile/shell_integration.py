@@ -120,6 +120,61 @@ def _reg_value_exists(key_path: str, name: str) -> bool:
 
 # ── Send To shortcut ──────────────────────────────────────────────────────────
 
+def _create_shortcut(link: Path, target: str, arguments: str, description: str) -> bool:
+    """Create a .lnk with arguments through Windows' own scripting object."""
+    import subprocess
+    script = (
+        f'$ws = New-Object -ComObject WScript.Shell; '
+        f'$lnk = $ws.CreateShortcut({_ps_string(str(link))}); '
+        f'$lnk.TargetPath = {_ps_string(target)}; '
+        f'$lnk.Arguments = {_ps_string(arguments)}; '
+        f'$lnk.Description = {_ps_string(description)}; '
+        f'$lnk.Save()'
+    )
+    # PowerShell 7's module path keeps Windows PowerShell from finding its own commands.
+    env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            timeout=30,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return link.exists()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _startup_lnk() -> Path:
+    return (Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+            / "Startup" / "UniFile.lnk")
+
+
+def is_startup_installed() -> bool:
+    return sys.platform == "win32" and _startup_lnk().exists()
+
+
+def install_startup() -> bool:
+    """Start UniFile in the tray at sign-in, with a shortcut in the user's Startup folder."""
+    if sys.platform != "win32" or not _startup_lnk().parent.is_dir():
+        return False
+    exe, extra = _exe_and_args()
+    windowless = Path(exe).with_name("pythonw.exe")
+    if extra and windowless.exists():  # python.exe would leave a console window open
+        exe = str(windowless)
+    return _create_shortcut(_startup_lnk(), exe, f"{extra} --tray".strip(), "Start UniFile in the tray")
+
+
+def uninstall_startup() -> bool:
+    """Remove the Startup shortcut. Returns True when it's gone."""
+    try:
+        _startup_lnk().unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 def install_sendto() -> bool:
     """Create a .lnk in the Windows 'Send To' folder.
 
@@ -141,28 +196,8 @@ def install_sendto() -> bool:
         return True
     except ImportError:
         # winshell not available — create shortcut via PowerShell
-        try:
-            lnk_path = str(_sendto_lnk())
-            exe, _extra = _exe_and_args()
-            target = exe
-            arguments = _source_arguments("%1")
-            ps_script = (
-                f'$ws = New-Object -ComObject WScript.Shell; '
-                f'$lnk = $ws.CreateShortcut({_ps_string(lnk_path)}); '
-                f'$lnk.TargetPath = {_ps_string(target)}; '
-                f'$lnk.Arguments = {_ps_string(arguments)}; '
-                f'$lnk.Description = {_ps_string("Organize with UniFile")}; '
-                f'$lnk.Save()'
-            )
-            import subprocess
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_script],
-                capture_output=True,
-                timeout=15,
-            )
-            return _sendto_lnk().exists()
-        except Exception:
-            return False
+        exe, _extra = _exe_and_args()
+        return _create_shortcut(_sendto_lnk(), exe, _source_arguments("%1"), "Organize with UniFile")
     except Exception:
         return False
 

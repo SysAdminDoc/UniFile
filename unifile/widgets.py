@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime
 from typing import Any
 
@@ -490,7 +491,7 @@ class WatchSettingsDialog(QDialog):
         lay.addLayout(delay_row)
 
         # Auto-apply
-        self.chk_auto = QCheckBox("Auto-apply (move files without confirmation)")
+        self.chk_auto = QCheckBox("Auto-apply (move high-confidence files without asking)")
         self.chk_auto.setChecked(self.settings.get('auto_apply', False))
         lay.addWidget(self.chk_auto)
 
@@ -549,6 +550,7 @@ class WatchModeManager:
         self._watcher = QFileSystemWatcher()
         self._watcher.directoryChanged.connect(self._on_dir_changed)
         self._active = False
+        self._applying_to = ''  # the folder whose watch scan auto-apply waits for
         self._snapshots = {}
         self._files_organized = 0
 
@@ -563,7 +565,11 @@ class WatchModeManager:
         watched = self._watcher.directories()
         if watched:
             self._watcher.removePaths(watched)
+        self._applying_to = ''
         for folder in folders:
+            if self._has_folder_rules(folder):
+                self.parent._log(f"Watch: {folder} is already kept sorted by Folder Rules, so Watch Mode skips it")
+                continue
             if os.path.isdir(folder):
                 self._watcher.addPath(folder)
                 self._snapshots[folder] = self._snapshot_dir(folder)
@@ -592,12 +598,21 @@ class WatchModeManager:
         except OSError:
             return set()
 
+    def _has_folder_rules(self, folder: str) -> bool:
+        """Return whether Folder Rules already keep this folder sorted."""
+        covers = getattr(self.parent, '_folder_rules_covers', None)
+        return covers is not None and covers(folder) is True
+
     def _is_download_folder(self, folder: str) -> bool:
         return os.path.basename(folder).lower() in self._DOWNLOAD_NAMES
 
     def _on_dir_changed(self, path: str):
         """Called when a watched directory changes. Enqueues settle jobs."""
         from unifile.watch_jobs import add_or_update_job, load_jobs, save_jobs
+
+        if self._has_folder_rules(path):  # they may have been switched on after Watch Mode
+            self._snapshots[path] = self._snapshot_dir(path)
+            return
 
         self._detect_manual_moves(path)
 
@@ -640,8 +655,12 @@ class WatchModeManager:
         jobs = check_settle(jobs, float(self._delay))
         jobs = purge_completed(jobs)
 
-        ready_folders = get_ready_folders(jobs)
-        for folder in ready_folders:
+        if self._applying_to or self._window_is_busy():
+            # Pressing Scan during a scan cancels it, so wait for the current one.
+            save_jobs(jobs)
+            return
+
+        for folder in get_ready_folders(jobs)[:1]:  # the next folder gets its turn after this one
             jobs = mark_running(jobs, folder)
             save_jobs(jobs)
             try:
@@ -654,6 +673,27 @@ class WatchModeManager:
                 if hasattr(self.parent, '_log'):
                     self.parent._log(f"Watch: scan failed for {folder}: {exc}")
         save_jobs(jobs)
+
+    def _window_is_busy(self) -> bool:
+        """Return whether a scan or an apply run is still going."""
+        workers = (getattr(self.parent, name, None) for name in ('worker', 'apply_worker'))
+        return (getattr(self.parent, '_scanning', False) is True
+                or any(worker is not None and worker.isRunning() is True for worker in workers))
+
+    def _apply_when_scanned(self, folder: str, deadline: float):
+        """Move the confident results of a watch scan, if auto-apply is switched on."""
+        if self._active and self._window_is_busy() and time.monotonic() < deadline:
+            QTimer.singleShot(500, lambda: self._apply_when_scanned(folder, deadline))
+            return
+        self._applying_to = ''
+        if not self._active or self._window_is_busy():
+            return
+        source = self.parent._pc_src_path() or ''
+        if (self.parent.cmb_op.currentIndex() != self.parent.OP_FILES
+                or os.path.normcase(os.path.normpath(source)) != os.path.normcase(os.path.normpath(folder))):
+            return  # the user moved on to something else in the meantime
+        if self.parent._prepare_auto_apply():
+            self.parent._apply_files()
 
     def _detect_manual_moves(self, folder: str):
         """Compare folder snapshot to detect manually moved/deleted files and learn."""
@@ -707,6 +747,10 @@ class WatchModeManager:
             self.parent.txt_pc_src.setText(folder)
         self.parent.cmb_op.setCurrentIndex(3)  # OP_FILES
         QTimer.singleShot(100, self.parent._on_scan)
+        if _load_watch_settings().get('auto_apply'):
+            self._applying_to = folder
+            deadline = time.monotonic() + 30 * 60
+            QTimer.singleShot(1000, lambda: self._apply_when_scanned(folder, deadline))
 
     def notify_file_organized(self, filename: str, category: str):
         """Called after a file is organized to show tray notification."""

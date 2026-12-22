@@ -99,6 +99,7 @@ from unifile.duplicates import ConflictResolver
 from unifile.engine import EventGrouper, RenameTemplateEngine, RuleEngine
 from unifile.files import _load_pc_categories, _save_pc_categories, default_pc_destination
 from unifile.filter_mixin import FilterMixin
+from unifile.folder_rules_mixin import FolderRulesMixin
 from unifile.i18n import translate
 from unifile.learning import get_learner
 from unifile.library_context import set_active_library_root
@@ -158,7 +159,7 @@ from unifile.xmp_writer import write_sidecar as xmp_write_sidecar
 
 
 class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
-              TrayMixin, WatchMixin, DialogsMixin, QMainWindow):
+              TrayMixin, WatchMixin, FolderRulesMixin, DialogsMixin, QMainWindow):
     OP_AEP   = 0
     OP_CAT   = 1
     OP_SMART = 2   # Categorize + rename from project files (combined)
@@ -774,6 +775,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             menu_tools.addAction("Register Shell Extension", self._register_shell_extension)
             menu_tools.addAction("Unregister Shell Extension", self._unregister_shell_extension)
         menu_tools.addSeparator()
+        menu_tools.addAction("Folder Rules...", self._open_folder_rules)
         menu_tools.addAction("Classification Rules...", self._open_rule_editor)
         menu_tools.addAction("Natural Language Rules...", self._open_natural_language_rules)
         if sys.platform == 'win32':
@@ -4872,13 +4874,12 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.btn_undo.setEnabled(bool(_load_undo_stack()))
 
     def closeEvent(self, event):
-        """Override close event to minimize to tray when watch mode is active."""
-        if (self._watch_manager and self._watch_manager.is_active
-                and self._tray and self._tray.isVisible()):
+        """Override close event to minimize to tray while folders are being watched."""
+        if self._works_in_background() and self._tray and self._tray.isVisible():
             settings = _load_watch_settings()
             if settings.get('minimize_to_tray', True):
-                self.hide()
-                self._tray.showMessage("UniFile", "Minimized to tray — Watch mode active",
+                self._stay_in_tray()
+                self._tray.showMessage("UniFile", "Still watching your folders from the tray",
                                        QSystemTrayIcon.MessageIcon.Information, 2000)
                 event.ignore()
                 return

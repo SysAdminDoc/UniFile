@@ -224,6 +224,9 @@ class SettingsHubDialog(QDialog):
             "User-defined classification rules, CSV sort rules, and watched "
             "folders that auto-organize new files.",
             [
+                ("Folder Rules…",
+                 "Give a folder its own rules and keep it sorted, by hand or by itself.",
+                 self._open_folder_rules),
                 ("Custom Categories…",
                  "Add or edit the category keywords used by the classifier.",
                  self._open_categories),
@@ -359,6 +362,7 @@ class SettingsHubDialog(QDialog):
     def _open_embedding(self):        self._call('_open_embedding_settings')
 
     # Rules tab
+    def _open_folder_rules(self):     self._call('_open_folder_rules')
     def _open_categories(self):       self._call('_open_custom_cats')
     def _open_rules(self):            self._call('_open_rule_editor')
     def _open_natural_rules(self):    self._call('_open_natural_language_rules')

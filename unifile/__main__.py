@@ -920,7 +920,13 @@ def main():
                         help="After scan completes, write a machine-readable "
                              "scan plan to this path (JSON).")
 
+    parser.add_argument("--tray", action="store_true",
+                        help="Start in the system tray without opening the window")
+
     subparsers = parser.add_subparsers(dest="subcommand")
+
+    from unifile import cli_folder_rules
+    cli_folder_rules.add_parser(subparsers)
 
     p_classify = subparsers.add_parser(
         "classify",
@@ -1367,6 +1373,8 @@ def main():
         sys.exit(_cmd_scan(args))
     if args.subcommand == "watch":
         sys.exit(_cmd_watch(args))
+    if args.subcommand == "folder-rules":
+        sys.exit(cli_folder_rules.run(args))
     if args.subcommand == "tag":
         sys.exit(_cmd_tag(args))
     if args.subcommand == "report":
@@ -1569,7 +1577,10 @@ def main():
             window._log(f"Profile not found: {args.profile}")
         except Exception as e:
             window._log(f"Failed to load profile '{args.profile}': {e}")
-    window.show()
+    if not (args.tray and window._stay_in_tray()):
+        window.show()
+    if not os.environ.get("UNIFILE_GUI_SMOKE_EXIT_MS"):  # a test launch must not touch real folders
+        QTimer.singleShot(500, window.start_folder_rules)
     QTimer.singleShot(1200, window.start_update_check)
 
     if args.source and os.path.isdir(args.source):
