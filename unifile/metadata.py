@@ -676,6 +676,12 @@ class MetadataExtractor:
                                 meta['orientation'] = int(val) if val else None
                             elif tag_name == 'ColorSpace':
                                 meta['color_space'] = str(val).strip()
+                        # The date taken lives in the Exif sub-block. The DateTime tag
+                        # read above is only the last edit, so it's just a fallback.
+                        exif_ifd = exif_data.get_ifd(0x8769)
+                        taken = str(exif_ifd.get(0x9003) or exif_ifd.get(0x9004) or '').strip(' \x00')
+                        if taken:
+                            meta['date_taken'] = taken
                         # GPS info (IFD 0x8825)
                         gps_ifd = exif_data.get_ifd(0x8825)
                         if gps_ifd:
@@ -833,7 +839,10 @@ class MetadataExtractor:
                 '-show_format', '-show_streams',
                 filepath
             ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
             if result.returncode != 0:
                 return meta
             data = json.loads(result.stdout)
