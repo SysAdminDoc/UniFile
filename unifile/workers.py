@@ -1243,9 +1243,12 @@ class ModelListWorker(QThread):
     def __init__(self, url: str):
         super().__init__()
         self.url = url
+        self.online = False
 
     def run(self):
-        self.finished.emit(_ollama_list_models_detailed(self.url))
+        models = _ollama_list_models_detailed(self.url)
+        self.online = bool(models) or ollama_state(self.url, '') != 'off'
+        self.finished.emit(models)
 
 
 class ModelPullWorker(QThread):
@@ -1258,16 +1261,23 @@ class ModelPullWorker(QThread):
         super().__init__()
         self.model = model
         self.url = url
-        self._cancelled = False
+        self.cancelled = False
+        self.last_error = ''
 
     def cancel(self):
-        self._cancelled = True
+        self.cancelled = True
+
+    def _on_log(self, message: str):
+        if message.startswith('Error: '):
+            self.last_error = message.removeprefix('Error: ')
+        self.log.emit(message)
 
     def run(self):
         ok = _ollama_pull_model_streaming(
             self.model, self.url,
             progress_cb=lambda c, t, s: self.progress.emit(c, t, s),
-            log_cb=lambda msg: self.log.emit(msg)
+            log_cb=self._on_log,
+            stopped=lambda: self.cancelled,
         )
         self.finished.emit(ok, self.model)
 

@@ -1,8 +1,8 @@
 """UniFile dialogs — Settings dialogs (Ollama, Photo, Face, Model Manager)."""
 import base64
 
-from PyQt6.QtCore import QSize, Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QPixmap
+from PyQt6.QtCore import QSize, Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -21,30 +22,40 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSlider,
     QSpinBox,
+    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
+from unifile.accessibility import ensure_accessible_metadata
 from unifile.bootstrap import HAS_CV2, HAS_FACE_RECOGNITION, HAS_REVERSE_GEOCODER
 from unifile.confidence import ConfidenceTiers
 from unifile.config import get_active_stylesheet, get_active_theme
-from unifile.dialogs.common import build_dialog_header
+from unifile.dialogs.common import build_dialog_header, running_job, scrolling, start_job
 from unifile.ollama import (
     _MODEL_CATALOG,
     _MODEL_CATALOG_MAP,
     _OLLAMA_DEFAULTS,
-    _is_ollama_server_running,
+    _normalize_ollama_url,
     _ollama_list_models,
-    _ollama_pull_model,
     load_ollama_settings,
     normalize_vision_batch_size,
-    ollama_test_connection,
     save_ollama_settings,
 )
 from unifile.photos import _PHOTO_FOLDER_PRESETS, FaceDB, load_photo_settings, save_photo_settings
 from unifile.profiles import get_active_profile_name, get_confidence_tiers, get_profile_names
-from unifile.workers import ModelDeleteWorker, ModelListWorker, ModelPullWorker, format_size
+from unifile.workers import (
+    ModelDeleteWorker,
+    ModelListWorker,
+    ModelPullWorker,
+    OllamaCheckWorker,
+    format_size,
+)
+
+_AMBER = "#f59e0b"
+_RED = "#ef4444"
 
 
 class ConfidenceTiersDialog(QDialog):
@@ -120,6 +131,10 @@ class ConfidenceTiersDialog(QDialog):
         buttons.rejected.connect(self.reject)
         footer.addWidget(buttons)
         layout.addLayout(footer)
+        self.cmb_profile.setAccessibleName("Scan profile")
+        self.spn_auto.setAccessibleName("Auto-apply threshold")
+        self.spn_suggest.setAccessibleName("Suggest threshold")
+        ensure_accessible_metadata(self, "Confidence tiers")
 
         self._load_profile(self.cmb_profile.currentText())
 
@@ -169,367 +184,350 @@ class ConfidenceTiersDialog(QDialog):
         return ConfidenceTiers(self.spn_auto.value(), self.spn_suggest.value())
 
 
+class _OllamaLookWorker(OllamaCheckWorker):
+    """Ask what state Ollama is in and which models it has."""
+    found = pyqtSignal(str, str, list)  # state, what to do about it, model names
+
+    def run(self):
+        state, _badge, tip = self.look()
+        self.found.emit(state, tip, [] if state == 'off' else _ollama_list_models(self.url))
+
+
 class OllamaSettingsDialog(QDialog):
-    """Dialog for configuring Ollama LLM integration with model catalog."""
+    """Choose the Ollama server and model, and how the model is used."""
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Ollama LLM Settings")
-        self.setMinimumSize(560, 520)
+        self.resize(640, 640)
         self.setStyleSheet(get_active_stylesheet())
         self.settings = load_ollama_settings()
+        self._look_worker = None
+        self._look_again = False
+        self._download = None
         self._build_ui()
+        self._select_preset(self.settings['model'])
+        self._look()
+        download = running_job(ModelPullWorker)
+        if download is not None:
+            self._show_download(download)
 
     def _build_ui(self):
-        _t = get_active_theme()
-        layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(18, 18, 18, 18)
+        root = QVBoxLayout(self)
+        root.setSpacing(12)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.addWidget(build_dialog_header(
+            get_active_theme(), "AI", "Ollama Settings",
+            "Pick the model that sorts your files. It runs on your own computer or server."))
+        tabs = QTabWidget()
+        tabs.addTab(self._model_page(), "Model")
+        tabs.addTab(scrolling(self._options_page()), "Options")
+        root.addWidget(tabs, 1)
 
-        layout.addWidget(build_dialog_header(
-            _t,
-            "AI",
-            "Ollama Settings",
-            "Choose the local model that powers classification, tune how aggressively it reasons, and keep connection checks and downloads in one place."
-        ))
-
-        # ── URL ──────────────────────────────────────────────────────────────
-        row_url = QHBoxLayout()
-        row_url.addWidget(QLabel("Server URL"))
-        self.txt_url = QLineEdit(self.settings['url'])
-        self.txt_url.setPlaceholderText("http://localhost:11434")
-        self.txt_url.setClearButtonEnabled(True)
-        row_url.addWidget(self.txt_url, 1)
-        layout.addLayout(row_url)
-
-        lbl_url_hint = QLabel("Use the local Ollama endpoint unless you intentionally run the server elsewhere.")
-        lbl_url_hint.setWordWrap(True)
-        lbl_url_hint.setStyleSheet(f"color: {_t['muted']}; font-size: 11px; padding: 0 2px;")
-        layout.addWidget(lbl_url_hint)
-
-        sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet(f"QFrame{{background-color:{_t['border']};max-height:1px;}}"); layout.addWidget(sep)
-
-        # ── Model Catalog ─────────────────────────────────────────────────────
-        layout.addWidget(QLabel("Model Presets"))
-
-        self.lst_models = QListWidget()
-        self.lst_models.setAlternatingRowColors(True)
-        self.lst_models.setStyleSheet(
-            f"QListWidget {{ background:{_t['input_bg']}; border:1px solid {_t['border']}; border-radius:4px; }}"
-            f"QListWidget::item {{ padding:6px 10px; color:{_t['fg']}; }}"
-            f"QListWidget::item:selected {{ background:{_t['selection']}; color:{_t['fg_bright']}; }}"
-            f"QListWidget::item:alternate {{ background:{_t['bg_alt']}; }}"
-            f"QListWidget::item[group='true'] {{ background:{_t['header_bg']}; color:{_t['muted']}; font-weight:bold; padding:4px 6px; }}"
-        )
-        self.lst_models.setFixedHeight(220)
-
-        current_group = None
-        for entry in _MODEL_CATALOG:
-            if entry['group'] != current_group:
-                current_group = entry['group']
-                header = QListWidgetItem(f"  ── {current_group} ──")
-                header.setFlags(Qt.ItemFlag.NoItemFlags)
-                header.setForeground(QColor("#7c9fc4"))
-                header.setBackground(QColor("#111"))
-                f = header.font(); f.setBold(True); header.setFont(f)
-                header.setData(Qt.ItemDataRole.UserRole, None)
-                self.lst_models.addItem(header)
-
-            item = QListWidgetItem(f"  {entry['label']}")
-            item.setData(Qt.ItemDataRole.UserRole, entry['name'])
-            item.setToolTip(entry['description'])
-            if entry.get('vision'):
-                item.setForeground(QColor("#22d3ee"))  # cyan for vision models
-            self.lst_models.addItem(item)
-
-        self.lst_models.currentItemChanged.connect(self._on_model_selected)
-        layout.addWidget(self.lst_models)
-
-        # Description label under list
-        self.lbl_desc = QLabel("Select a preset to load sensible defaults for local classification.")
-        self.lbl_desc.setStyleSheet(f"color: {_t['muted']}; font-size: 11px; padding: 2px 4px;")
-        self.lbl_desc.setWordWrap(True)
-        layout.addWidget(self.lbl_desc)
-
-        sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.HLine)
-        sep2.setStyleSheet(f"QFrame{{background-color:{_t['border']};max-height:1px;}}"); layout.addWidget(sep2)
-
-        # ── Advanced / Custom Override ────────────────────────────────────────
-        adv_header = QHBoxLayout()
-        adv_header.addWidget(QLabel("Advanced Settings:"))
-        adv_header.addStretch()
-        self.lbl_custom_model = QLabel("")
-        self.lbl_custom_model.setStyleSheet(f"color: {_t['muted']}; font-size: 11px;")
-        adv_header.addWidget(self.lbl_custom_model)
-        layout.addLayout(adv_header)
-
-        grid = QHBoxLayout()
-
-        # Custom model name (manual override / locally installed not in catalog)
-        col1 = QVBoxLayout()
-        col1.addWidget(QLabel("Model name:"))
-        self.cmb_model = QComboBox()
-        self.cmb_model.setEditable(True)
-        self.cmb_model.setInsertPolicy(QComboBox.InsertPolicy.InsertAtTop)
-        self.cmb_model.setMinimumWidth(180)
-        col1.addWidget(self.cmb_model)
-        btn_refresh = QPushButton("Refresh Installed Models")
-        btn_refresh.setProperty("class", "toolbar")
-        btn_refresh.clicked.connect(self._refresh_models)
-        col1.addWidget(btn_refresh)
-        grid.addLayout(col1)
-
-        grid.addSpacing(12)
-
-        # Numeric options
-        col2 = QVBoxLayout()
-        col2.addWidget(QLabel("Temperature:"))
-        self.spn_temp = QSlider(Qt.Orientation.Horizontal)
-        self.spn_temp.setRange(0, 10); self.spn_temp.setSingleStep(1)
-        self.spn_temp.setValue(int(self.settings.get('temperature', 0.1) * 10))
-        self.lbl_temp = QLabel(f"{self.settings.get('temperature', 0.1):.1f}")
-        self.spn_temp.valueChanged.connect(lambda v: self.lbl_temp.setText(f"{v/10:.1f}"))
-        r = QHBoxLayout(); r.addWidget(self.spn_temp, 1); r.addWidget(self.lbl_temp)
-        col2.addLayout(r)
-
-        col2.addWidget(QLabel("Max tokens (num_predict):"))
-        self.spn_tokens = QSpinBox()
-        self.spn_tokens.setRange(256, 8192); self.spn_tokens.setSingleStep(512)
-        self.spn_tokens.setValue(self.settings.get('num_predict', 4096))
-        col2.addWidget(self.spn_tokens)
-        grid.addLayout(col2)
-
-        grid.addSpacing(12)
-
-        col3 = QVBoxLayout()
-        col3.addWidget(QLabel("Batch size:"))
-        self.spn_batch = QSpinBox()
-        self.spn_batch.setRange(1, 25); self.spn_batch.setValue(self.settings.get('batch_size', 10))
-        self.spn_batch.setToolTip("Folders per Ollama request. Lower = more reliable, higher = faster.")
-        col3.addWidget(self.spn_batch)
-
-        col3.addWidget(QLabel(" "))
-        self.chk_think = QCheckBox("Enable thinking mode")
-        self.chk_think.setChecked(self.settings.get('think', False))
-        self.chk_think.setToolTip("Enable Qwen3.x chain-of-thought reasoning (slower but may improve accuracy)")
-        col3.addWidget(self.chk_think)
-        grid.addLayout(col3)
-
-        grid.addSpacing(12)
-
-        col4 = QVBoxLayout()
-        col4.addWidget(QLabel("Vision:"))
-        self.chk_vision = QCheckBox("Enable vision classification")
-        self.chk_vision.setChecked(self.settings.get('vision_enabled', True))
-        self.chk_vision.setToolTip("When a vision model is selected, send images for visual classification")
-        col4.addWidget(self.chk_vision)
-
-        col4.addWidget(QLabel("Max image size (MB):"))
-        self.spn_vision_mb = QSpinBox()
-        self.spn_vision_mb.setRange(1, 100); self.spn_vision_mb.setValue(self.settings.get('vision_max_file_mb', 20))
-        self.spn_vision_mb.setToolTip("Skip images larger than this (MB)")
-        col4.addWidget(self.spn_vision_mb)
-
-        col4.addWidget(QLabel("Max resize (px):"))
-        self.spn_vision_px = QSpinBox()
-        self.spn_vision_px.setRange(256, 4096); self.spn_vision_px.setSingleStep(256)
-        self.spn_vision_px.setValue(self.settings.get('vision_max_pixels', 1024))
-        self.spn_vision_px.setToolTip("Resize images to this max dimension before sending to model")
-        col4.addWidget(self.spn_vision_px)
-
-        col4.addWidget(QLabel("Vision batch size:"))
-        self.spn_vision_batch = QSpinBox()
-        self.spn_vision_batch.setRange(1, 32)
-        self.spn_vision_batch.setValue(
-            normalize_vision_batch_size(self.settings.get('vision_batch_size', 32))
-        )
-        self.spn_vision_batch.setToolTip(
-            "Images per multimodal request. Up to 32 reduces model call overhead."
-        )
-        col4.addWidget(self.spn_vision_batch)
-
-        col4.addWidget(QLabel(" "))
-        col4.addWidget(QLabel("Content Extraction:"))
-        self.chk_content = QCheckBox("Read file content for AI naming")
-        self.chk_content.setChecked(self.settings.get('content_extraction', True))
-        self.chk_content.setToolTip("Extract text from PDFs, docs, code files for smarter naming")
-        col4.addWidget(self.chk_content)
-        col4.addWidget(QLabel("Content max chars:"))
-        self.spn_content_chars = QSpinBox()
-        self.spn_content_chars.setRange(200, 2000); self.spn_content_chars.setSingleStep(100)
-        self.spn_content_chars.setValue(self.settings.get('content_max_chars', 800))
-        col4.addWidget(self.spn_content_chars)
-
-        grid.addLayout(col4)
-
-        layout.addLayout(grid)
-
-        # Select the current model in the list (or populate the combobox)
-        self._populate_models(self.settings['model'])
-        self._select_catalog_model(self.settings['model'])
-
-        sep3 = QFrame(); sep3.setFrameShape(QFrame.Shape.HLine)
-        sep3.setStyleSheet(f"QFrame{{background-color:{_t['border']};max-height:1px;}}"); layout.addWidget(sep3)
-
-        # ── Test / Pull / Status ──────────────────────────────────────────────
-        row_test = QHBoxLayout()
-        btn_test = QPushButton("Check Connection")
-        btn_test.setProperty("class", "toolbar")
-        btn_test.clicked.connect(self._test)
-        row_test.addWidget(btn_test)
-        self.btn_pull = QPushButton("Download Missing Model")
-        self.btn_pull.setProperty("class", "success")
-        self.btn_pull.setVisible(False)
-        self.btn_pull.clicked.connect(self._pull_model)
-        row_test.addWidget(self.btn_pull)
-        self.lbl_status = QLabel("Connection has not been checked yet.")
-        self.lbl_status.setWordWrap(True)
-        self.lbl_status.setStyleSheet(f"color: {_t['muted']}; font-size: 11px;")
-        row_test.addWidget(self.lbl_status, 1)
-        layout.addLayout(row_test)
-
-        # ── Model Manager ─────────────────────────────────────────────────────
-        row_mgr = QHBoxLayout()
-        btn_mgr = QPushButton("Open Model Manager")
-        btn_mgr.setToolTip("Browse, download, and delete Ollama models")
-        btn_mgr.setProperty("class", "primary")
-        btn_mgr.clicked.connect(self._open_model_manager)
-        row_mgr.addWidget(btn_mgr)
-        row_mgr.addStretch()
-        layout.addLayout(row_mgr)
-
-        # ── Save / Cancel ─────────────────────────────────────────────────────
-        row_btns = QHBoxLayout()
+        footer = QHBoxLayout()
+        footer.addStretch()
         btn_save = QPushButton("Save AI Settings")
         btn_save.setProperty("class", "primary")
         btn_save.clicked.connect(self._save)
         btn_cancel = QPushButton("Cancel")
         btn_cancel.clicked.connect(self.reject)
-        row_btns.addStretch()
-        row_btns.addWidget(btn_save)
-        row_btns.addWidget(btn_cancel)
-        layout.addLayout(row_btns)
+        footer.addWidget(btn_save)
+        footer.addWidget(btn_cancel)
+        root.addLayout(footer)
 
-        # Tab order + initial focus: users almost always edit the URL or
-        # pick a model; start on URL so they can type immediately.
+        ensure_accessible_metadata(self, "Ollama settings")
         self.setTabOrder(self.txt_url, self.lst_models)
         self.txt_url.setFocus()
 
-    def _on_model_selected(self, item):
-        if item is None:
+    @staticmethod
+    def _row(form: QGridLayout, label: str, control: QWidget, tip: str):
+        control.setAccessibleName(label)
+        control.setAccessibleDescription(tip)
+        control.setToolTip(tip)
+        row = form.rowCount()
+        form.addWidget(QLabel(label), row, 0)
+        form.addWidget(control, row, 1)
+
+    def _model_page(self) -> QWidget:
+        t = get_active_theme()
+        tab = QWidget()
+        page = QVBoxLayout(tab)
+        page.setSpacing(10)
+        form = QGridLayout()
+        form.setColumnStretch(1, 1)
+        self.txt_url = QLineEdit(self.settings['url'])
+        self.txt_url.setPlaceholderText(_OLLAMA_DEFAULTS['url'])
+        self.txt_url.setClearButtonEnabled(True)
+        self.txt_url.editingFinished.connect(self._on_url_edited)
+        self._row(form, "Server", self.txt_url, "Leave it as it is unless Ollama runs on another computer.")
+        self.cmb_model = QComboBox()
+        self.cmb_model.setEditable(True)
+        self.cmb_model.addItem(self.settings['model'])
+        self.cmb_model.textActivated.connect(self._on_model_typed)
+        self._row(form, "Model", self.cmb_model, "A model Ollama already has, or the name of one to download.")
+        page.addLayout(form)
+
+        page.addWidget(QLabel("Presets"))
+        self.lst_models = QListWidget()
+        self.lst_models.setAccessibleName("Presets")
+        self.lst_models.setAccessibleDescription("Models with settings that suit them")
+        self.lst_models.setMinimumHeight(100)
+        self.lst_models.setStyleSheet(
+            f"QListWidget {{ background: {t['input_bg']}; border: 1px solid {t['border']}; border-radius: 4px; }}"
+            f"QListWidget::item {{ padding: 5px 10px; }}"
+            f"QListWidget::item:selected {{ background: {t['selection']}; color: {t['fg_bright']}; }}")
+        group = None
+        for entry in _MODEL_CATALOG:
+            if entry['group'] != group:
+                group = entry['group']
+                heading = QListWidgetItem(group)
+                heading.setFlags(Qt.ItemFlag.NoItemFlags)
+                heading.setForeground(QColor(t['muted']))
+                font = heading.font()
+                font.setBold(True)
+                heading.setFont(font)
+                self.lst_models.addItem(heading)
+            item = QListWidgetItem(entry['label'])
+            item.setData(Qt.ItemDataRole.UserRole, entry['name'])
+            item.setToolTip(entry['description'])
+            item.setForeground(QColor(t['accent'] if entry.get('vision') else t['fg']))
+            self.lst_models.addItem(item)
+        self.lst_models.currentItemChanged.connect(self._on_preset_picked)
+        page.addWidget(self.lst_models, 1)
+
+        self.lbl_desc = QLabel("A preset also fills in the settings under Options.")
+        self.lbl_desc.setWordWrap(True)
+        self.lbl_desc.setStyleSheet(f"color: {t['muted']}; font-size: 11px;")
+        page.addWidget(self.lbl_desc)
+
+        self.lbl_status = QLabel()
+        self.lbl_status.setWordWrap(True)
+        page.addWidget(self.lbl_status)
+        buttons = QHBoxLayout()
+        self.btn_check = QPushButton("Check again")
+        self.btn_check.setToolTip("Ask Ollama whether it's on and which models it has")
+        self.btn_check.clicked.connect(self._look)
+        self.btn_pull = QPushButton("Download model")
+        self.btn_pull.setProperty("class", "success")
+        self.btn_pull.clicked.connect(self._start_or_stop_download)
+        self.btn_pull.hide()
+        self.btn_get = QPushButton("Get Ollama")
+        self.btn_get.setToolTip("Open ollama.com/download in your browser")
+        self.btn_get.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://ollama.com/download")))
+        self.btn_get.hide()
+        btn_manager = QPushButton("Manage models")
+        btn_manager.setToolTip("See, download and delete the models on this server")
+        btn_manager.clicked.connect(self._open_model_manager)
+        for button in (self.btn_check, self.btn_pull, self.btn_get, btn_manager):
+            if button is not self.btn_pull:
+                button.setProperty("class", "toolbar")
+            buttons.addWidget(button)
+        buttons.addStretch()
+        page.addLayout(buttons)
+        return tab
+
+    def _options_page(self) -> QVBoxLayout:
+        page = QVBoxLayout()
+        page.setSpacing(10)
+
+        def group(title: str) -> QGridLayout:
+            box = QGroupBox(title)
+            page.addWidget(box)
+            grid = QGridLayout(box)
+            grid.setColumnStretch(1, 1)
+            return grid
+
+        def number(key: str, low: int, high: int, step: int = 1, suffix: str = "") -> QSpinBox:
+            box = QSpinBox()
+            box.setRange(low, high)
+            box.setSingleStep(step)
+            box.setSuffix(suffix)
+            box.setValue(int(self.settings.get(key, _OLLAMA_DEFAULTS[key])))
+            return box
+
+        form = group("Answers")
+        self.spn_temp = QSlider(Qt.Orientation.Horizontal)
+        self.spn_temp.setRange(0, 10)
+        self.lbl_temp = QLabel()
+        self.spn_temp.valueChanged.connect(lambda value: self.lbl_temp.setText(f"{value / 10:.1f}"))
+        self.spn_temp.setValue(round(self.settings['temperature'] * 10))
+        self.lbl_temp.setText(f"{self.spn_temp.value() / 10:.1f}")
+        temperature = QHBoxLayout()
+        temperature.addWidget(self.spn_temp, 1)
+        temperature.addWidget(self.lbl_temp)
+        self.spn_temp.setAccessibleName("Temperature")
+        self.spn_temp.setAccessibleDescription("Low gives the same answer each time, high varies more")
+        self.spn_temp.setToolTip("Low gives the same answer each time, high varies more")
+        form.addWidget(QLabel("Temperature"), 0, 0)
+        form.addLayout(temperature, 0, 1)
+        self.spn_tokens = number('num_predict', 256, 8192, 512, " tokens")
+        self._row(form, "Longest answer", self.spn_tokens, "How much the model may write for one request")
+        self.spn_batch = number('batch_size', 1, 25)
+        self._row(form, "Folders per request", self.spn_batch, "Fewer is more reliable, more is faster")
+        self.chk_think = QCheckBox("Let the model think first")
+        self.chk_think.setToolTip("Slower, but it may sort better. Works with models that support it, such as Qwen3.")
+        self.chk_think.setChecked(self.settings['think'])
+        form.addWidget(self.chk_think, form.rowCount(), 0, 1, 2)
+
+        form = group("Pictures")
+        self.chk_vision = QCheckBox("Show pictures to models that can see them")
+        self.chk_vision.setChecked(self.settings['vision_enabled'])
+        form.addWidget(self.chk_vision, 0, 0, 1, 2)
+        self.spn_vision_mb = number('vision_max_file_mb', 1, 100, suffix=" MB")
+        self._row(form, "Largest picture", self.spn_vision_mb, "Bigger pictures are sorted without the model seeing them")
+        self.spn_vision_px = number('vision_max_pixels', 256, 4096, 256, " px")
+        self._row(form, "Shrink to", self.spn_vision_px, "The longest side of the copy that goes to the model")
+        self.spn_vision_batch = number('vision_batch_size', 1, 32)
+        self.spn_vision_batch.setValue(normalize_vision_batch_size(self.settings['vision_batch_size']))
+        self._row(form, "Pictures per request", self.spn_vision_batch, "More is faster but needs more memory")
+
+        form = group("Text")
+        self.chk_content = QCheckBox("Read the text in files")
+        self.chk_content.setToolTip("The start of PDFs, documents and code goes to the model for better names")
+        self.chk_content.setChecked(self.settings['content_extraction'])
+        form.addWidget(self.chk_content, 0, 0, 1, 2)
+        self.spn_content_chars = number('content_max_chars', 200, 2000, 100, " characters")
+        self._row(form, "Text per file", self.spn_content_chars, "How much of each file's text the model gets")
+        page.addStretch()
+        return page
+
+    # ── Model and preset ─────────────────────────────────────────────────────
+    def _model(self) -> str:
+        return self.cmb_model.currentText().strip() or _OLLAMA_DEFAULTS['model']
+
+    def _url(self) -> str:
+        return _normalize_ollama_url(self.txt_url.text().strip())
+
+    def _select_preset(self, model: str):
+        """Mark the row of a model without touching the settings, which may be the user's own."""
+        rows = (self.lst_models.item(row) for row in range(self.lst_models.count()))
+        self.lst_models.blockSignals(True)
+        self.lst_models.setCurrentItem(
+            next((item for item in rows if item.data(Qt.ItemDataRole.UserRole) == model), None))
+        self.lst_models.blockSignals(False)
+        entry = _MODEL_CATALOG_MAP.get(model)
+        if entry:
+            self.lbl_desc.setText(entry['description'])
+
+    def _on_preset_picked(self, item):
+        entry = _MODEL_CATALOG_MAP.get(item.data(Qt.ItemDataRole.UserRole)) if item else None
+        if entry is None:
             return
-        model_name = item.data(Qt.ItemDataRole.UserRole)
-        if not model_name:
-            return  # group header
-        entry = _MODEL_CATALOG_MAP.get(model_name)
-        if not entry:
-            return
-        # Apply catalog defaults to controls
-        self.cmb_model.setCurrentText(model_name)
-        self.spn_temp.setValue(int(entry['temperature'] * 10))
+        self.cmb_model.setCurrentText(entry['name'])
+        self.spn_temp.setValue(round(entry['temperature'] * 10))
         self.spn_tokens.setValue(entry['num_predict'])
         self.spn_batch.setValue(entry['batch_size'])
         self.chk_think.setChecked(entry.get('think', False))
         self.lbl_desc.setText(entry['description'])
-        self.lbl_custom_model.setText(f"Preset: {model_name}")
+        self._look()
 
-    def _select_catalog_model(self, model_name: str):
-        """Highlight the catalog row matching model_name, if any."""
-        for i in range(self.lst_models.count()):
-            item = self.lst_models.item(i)
-            if item.data(Qt.ItemDataRole.UserRole) == model_name:
-                self.lst_models.setCurrentItem(item)
-                return
-        # Not in catalog — just set combo text
-        self.cmb_model.setCurrentText(model_name)
+    def _on_model_typed(self, model: str):
+        self._select_preset(model.strip())
+        self._look()
 
-    def _populate_models(self, current_model: str = ''):
-        """Fetch installed models from Ollama and fill the combobox."""
+    def _on_url_edited(self):
+        if self._look_worker is None or self._look_worker.url != self._url():
+            self._look()
+
+    # ── What Ollama says ─────────────────────────────────────────────────────
+    def _say(self, text: str, color: str):
+        self.lbl_status.setText(text)
+        self.lbl_status.setStyleSheet(f"color: {color}; font-size: 11px;")
+
+    def _look(self):
+        """Ask Ollama in the background. A second question waits for the first answer."""
+        if self._look_worker is not None and self._look_worker.isRunning():
+            self._look_again = True
+            return
+        self._say("Checking Ollama...", get_active_theme()['muted'])
+        self._look_worker = _OllamaLookWorker(self._url(), self._model())
+        self._look_worker.found.connect(self._on_found)
+        self._look_worker.finished.connect(self._on_look_done)
+        start_job(self._look_worker)
+
+    def _on_look_done(self):
+        if self._look_again:
+            self._look_again = False
+            self._look()
+
+    def _on_found(self, state: str, tip: str, models: list):
+        typed = self.cmb_model.currentText()
         self.cmb_model.clear()
-        models = _ollama_list_models(self.txt_url.text().strip() or None)
-        if models:
-            self.cmb_model.addItems(models)
-        if current_model and current_model not in models:
-            self.cmb_model.insertItem(0, current_model)
-        idx = self.cmb_model.findText(current_model)
-        if idx >= 0:
-            self.cmb_model.setCurrentIndex(idx)
-        elif current_model:
-            self.cmb_model.setCurrentText(current_model)
-
-    def _refresh_models(self):
-        current = self.cmb_model.currentText().strip()
-        self._populate_models(current)
-        count = self.cmb_model.count()
-        self.lbl_status.setText(
-            f"{count} installed model{'s' if count != 1 else ''} found."
-            if count else
-            "No installed models found yet."
-        )
-        self.lbl_status.setStyleSheet(f"color: {get_active_theme()['muted']};")
-
-    def _test(self):
-        self.lbl_status.setText("Checking Ollama connection...")
-        self.lbl_status.setStyleSheet("color: #f59e0b;")  # semantic: warning amber
-        self.btn_pull.setVisible(False)
-        self.lbl_status.repaint()
-        model = self.cmb_model.currentText().strip()
-        ok, msg, models = ollama_test_connection(self.txt_url.text().strip(), model)
-        self.lbl_status.setText(msg)
-        self.lbl_status.setStyleSheet(f"color: {get_active_theme()['green'] if ok else '#ef4444'};")
-        if models is not None:
-            self._populate_models(model)
-            model_base = model.split(':')[0]
-            model_installed = any(model_base in m for m in models)
-            self.btn_pull.setVisible(ok and not model_installed)
-
-    def _pull_model(self):
-        model = self.cmb_model.currentText().strip() or self.settings['model']
-        self.lbl_status.setText(f"Downloading {model}. This can take several minutes.")
-        self.lbl_status.setStyleSheet("color: #f59e0b;")
-        self.btn_pull.setEnabled(False)
-        self.lbl_status.repaint()
-
-        class _PullWorker(QThread):
-            done = pyqtSignal(bool)
-            def __init__(self, m): super().__init__(); self.m = m
-            def run(self): self.done.emit(_ollama_pull_model(self.m))
-
-        self._pull_worker = _PullWorker(model)
-        self._pull_worker.done.connect(self._on_pull_done)
-        self._pull_worker.start()
-
-    def _on_pull_done(self, success):
-        model = self.cmb_model.currentText().strip()
-        if success:
-            self.lbl_status.setText(f"{model} downloaded successfully.")
-            self.lbl_status.setStyleSheet(f"color: {get_active_theme()['green']};")
-            self._populate_models(model)
-            self.btn_pull.setVisible(False)
+        self.cmb_model.addItems(models)
+        self.cmb_model.setCurrentText(typed)
+        for row in range(self.lst_models.count()):
+            item = self.lst_models.item(row)
+            entry = _MODEL_CATALOG_MAP.get(item.data(Qt.ItemDataRole.UserRole))
+            if entry:
+                here = entry['name'] in models or f"{entry['name']}:latest" in models
+                item.setText(f"{entry['label']}  (downloaded)" if here else entry['label'])
+        self.btn_get.setVisible(state == 'off')
+        if self._download is not None:
+            return  # the status line belongs to the download
+        t = get_active_theme()
+        self.btn_pull.setVisible(state == 'no_model')
+        if state == 'ready':
+            self._say(f"Ollama is on and has {self._look_worker.model}.", t['green'])
+        elif state == 'no_model':
+            self._say(f"Ollama is on, but it doesn't have {self._look_worker.model} yet.", _AMBER)
         else:
-            self.lbl_status.setText(f"Download failed. Run manually: ollama pull {model}")
-            self.lbl_status.setStyleSheet("color: #ef4444;")
+            self._say(tip, _AMBER)
+
+    # ── Download ─────────────────────────────────────────────────────────────
+    def _start_or_stop_download(self):
+        if self._download is not None:
+            self.btn_pull.setEnabled(False)
+            self._download.cancel()
+        elif running_job(ModelPullWorker) is None:
+            worker = ModelPullWorker(self._model(), self._url())
+            self._show_download(worker)
+            start_job(worker)
+
+    def _show_download(self, worker: ModelPullWorker):
+        """Follow a download, also one that was started before this window opened."""
+        self._download = worker
+        self.btn_pull.setText("Stop download")
         self.btn_pull.setEnabled(True)
+        self.btn_pull.show()
+        self._say(f"Downloading {worker.model}. It goes on if you close this window.", _AMBER)
+        worker.progress.connect(self._on_download_progress)
+        worker.finished.connect(self._on_download_done)
+
+    def _on_download_progress(self, done: int, total: int, _status: str):
+        if total and self._download is not None:
+            self._say(f"Downloading {self._download.model}: {format_size(done)} of {format_size(total)}. "
+                      "It goes on if you close this window.", _AMBER)
+
+    def _on_download_done(self, success: bool, model: str):
+        worker, self._download = self._download, None
+        self.btn_pull.setText("Download model")
+        self.btn_pull.setEnabled(True)
+        if success:
+            self._look()
+        elif worker.cancelled:
+            self._say(f"The download of {model} was stopped. What's there so far is kept.", get_active_theme()['muted'])
+        else:
+            self._say(f"The download of {model} failed. {worker.last_error}".rstrip(), _RED)
 
     def _open_model_manager(self):
-        dlg = ModelManagerDialog(url=self.txt_url.text().strip() or self.settings['url'], parent=self)
-        dlg.exec()
-        # Refresh combobox -- models may have been added/removed
-        self._populate_models(self.cmb_model.currentText().strip())
+        ModelManagerDialog(url=self._url(), parent=self).exec()
+        self._look()
 
     def _save(self):
-        self.settings['url'] = self.txt_url.text().strip() or _OLLAMA_DEFAULTS['url']
-        self.settings['model'] = self.cmb_model.currentText().strip() or _OLLAMA_DEFAULTS['model']
-        self.settings['temperature'] = round(self.spn_temp.value() / 10, 1)
-        self.settings['num_predict'] = self.spn_tokens.value()
-        self.settings['batch_size'] = self.spn_batch.value()
-        self.settings['think'] = self.chk_think.isChecked()
-        self.settings['vision_enabled'] = self.chk_vision.isChecked()
-        self.settings['vision_max_file_mb'] = self.spn_vision_mb.value()
-        self.settings['vision_max_pixels'] = self.spn_vision_px.value()
-        self.settings['vision_batch_size'] = self.spn_vision_batch.value()
-        self.settings['content_extraction'] = self.chk_content.isChecked()
-        self.settings['content_max_chars'] = self.spn_content_chars.value()
+        self.settings.update({
+            'url': self._url(),
+            'model': self._model(),
+            'temperature': self.spn_temp.value() / 10,
+            'num_predict': self.spn_tokens.value(),
+            'batch_size': self.spn_batch.value(),
+            'think': self.chk_think.isChecked(),
+            'vision_enabled': self.chk_vision.isChecked(),
+            'vision_max_file_mb': self.spn_vision_mb.value(),
+            'vision_max_pixels': self.spn_vision_px.value(),
+            'vision_batch_size': self.spn_vision_batch.value(),
+            'content_extraction': self.chk_content.isChecked(),
+            'content_max_chars': self.spn_content_chars.value(),
+        })
         save_ollama_settings(self.settings)
         self.accept()
 
@@ -539,23 +537,23 @@ class PhotoSettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Photo Organization Settings")
-        self.setMinimumSize(480, 420)
+        self.resize(560, 640)
         self.setStyleSheet(get_active_stylesheet())
         self.settings = load_photo_settings()
         self._build_ui()
 
     def _build_ui(self):
         _t = get_active_theme()
-        layout = QVBoxLayout(self)
+        root = QVBoxLayout(self)
+        root.setSpacing(12)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.addWidget(build_dialog_header(
+            _t, "Photos", "Photo Organization Settings",
+            "How photos are grouped, and what UniFile looks up about each one."))
+        layout = QVBoxLayout()
         layout.setSpacing(12)
-        layout.setContentsMargins(18, 18, 18, 18)
-
-        layout.addWidget(build_dialog_header(
-            _t,
-            "Photos",
-            "Photo Organization Settings",
-            "Set how UniFile groups photos, enriches image metadata, and manages people-aware organization. Keep this workflow readable and predictable before you turn it on."
-        ))
+        layout.setContentsMargins(0, 0, 6, 0)
+        root.addWidget(scrolling(layout), 1)
 
         # ── Master enable ────────────────────────────────────────────────────
         self.chk_enabled = QCheckBox("Enable photo organization workflow")
@@ -565,7 +563,7 @@ class PhotoSettingsDialog(QDialog):
         layout.addWidget(self.chk_enabled)
 
         sep1 = QFrame(); sep1.setFrameShape(QFrame.Shape.HLine)
-        sep1.setStyleSheet(f"QFrame{{background-color:{_t['border']};max-height:1px;}}"); layout.addWidget(sep1)
+        sep1.setStyleSheet(f"QFrame{{background-color:{_t['border']};max-height:1px;border:none;}}"); layout.addWidget(sep1)
 
         # ── Folder structure preset ──────────────────────────────────────────
         row_preset = QHBoxLayout()
@@ -589,7 +587,7 @@ class PhotoSettingsDialog(QDialog):
         self._update_preview()
 
         sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.HLine)
-        sep2.setStyleSheet(f"QFrame{{background-color:{_t['border']};max-height:1px;}}"); layout.addWidget(sep2)
+        sep2.setStyleSheet(f"QFrame{{background-color:{_t['border']};max-height:1px;border:none;}}"); layout.addWidget(sep2)
 
         # ── Feature toggles ──────────────────────────────────────────────────
         lbl_feat = QLabel("Features")
@@ -619,7 +617,6 @@ class PhotoSettingsDialog(QDialog):
         self.spn_blur.setRange(10, 1000)
         self.spn_blur.setValue(int(self.settings.get('blur_threshold', 100)))
         self.spn_blur.setToolTip("Laplacian variance below this value = blurry (default 100)")
-        self.spn_blur.setFixedWidth(80)
         row_thresh.addWidget(self.spn_blur)
         row_thresh.addStretch()
         layout.addLayout(row_thresh)
@@ -642,7 +639,6 @@ class PhotoSettingsDialog(QDialog):
         row_face.addSpacing(24)
         self.btn_face_mgr = QPushButton("Open Face Library")
         self.btn_face_mgr.setProperty("class", "toolbar")
-        self.btn_face_mgr.setFixedWidth(140)
         self.btn_face_mgr.setEnabled(HAS_FACE_RECOGNITION)
         if not HAS_FACE_RECOGNITION:
             self.btn_face_mgr.setToolTip("Requires face_recognition library for identity management")
@@ -676,7 +672,10 @@ class PhotoSettingsDialog(QDialog):
         btn_box.button(QDialogButtonBox.StandardButton.Ok).setProperty("class", "primary")
         btn_box.accepted.connect(self._save_and_close)
         btn_box.rejected.connect(self.reject)
-        layout.addWidget(btn_box)
+        root.addWidget(btn_box)
+        self.cmb_preset.setAccessibleName("Folder Structure")
+        self.spn_blur.setAccessibleName("Blur threshold")
+        ensure_accessible_metadata(self, "Photo settings")
 
         self._on_toggle(self.chk_enabled.isChecked())
 
@@ -908,13 +907,18 @@ class ModelManagerDialog(QDialog):
         super().__init__(parent)
         self.url = url or load_ollama_settings()['url']
         self.setWindowTitle("Ollama Model Manager")
-        self.setMinimumSize(720, 560)
+        self.resize(720, 600)
         self.setStyleSheet(get_active_stylesheet())
         self._installed = {}  # name -> model_obj
         self._pull_worker = None
         self._delete_worker = None
+        self._list_worker = None
         self._build_ui()
         self._load_models()
+        ensure_accessible_metadata(self, "Model manager")
+        download = running_job(ModelPullWorker)
+        if download is not None:
+            self._show_download(download)
 
     def _build_ui(self):
         _t = get_active_theme()
@@ -988,6 +992,11 @@ class ModelManagerDialog(QDialog):
         self.lbl_pull_bytes = QLabel("")
         self.lbl_pull_bytes.setStyleSheet(f"color: {_t['muted']}; font-size: 11px;")
         pf_top.addWidget(self.lbl_pull_bytes)
+        self.btn_stop = QPushButton("Stop download")
+        self.btn_stop.setProperty("class", "toolbar")
+        self.btn_stop.setToolTip("What's already downloaded is kept, so you can go on later.")
+        self.btn_stop.clicked.connect(self._stop_download)
+        pf_top.addWidget(self.btn_stop)
         pf_lay.addLayout(pf_top)
 
         self.progress_bar = QProgressBar()
@@ -1024,17 +1033,17 @@ class ModelManagerDialog(QDialog):
         self.lbl_summary.setText("Loading installed models and catalog status...")
         self.lbl_server.setText("Checking connection...")
         self.lbl_server.setStyleSheet("color: #f59e0b; font-size: 11px;")  # semantic: warning amber
-        if hasattr(self, '_list_worker') and self._list_worker is not None:
+        if self._list_worker is not None:
             try: self._list_worker.finished.disconnect()
             except (TypeError, RuntimeError): pass
         self._list_worker = ModelListWorker(self.url)
         self._list_worker.finished.connect(self._on_models_loaded)
-        self._list_worker.start()
+        start_job(self._list_worker)
 
     def _on_models_loaded(self, models: list):
         self._installed = {m['name']: m for m in models}
 
-        if models or _is_ollama_server_running(self.url):
+        if self._list_worker.online:
             self.lbl_server.setText("Connected")
             self.lbl_server.setStyleSheet(f"color: {get_active_theme()['green']}; font-size: 11px;")
         else:
@@ -1135,7 +1144,8 @@ class ModelManagerDialog(QDialog):
 
     def _add_action_button(self, item: QTreeWidgetItem, action: str, model: str):
         btn = QPushButton(action)
-        btn.setFixedWidth(80)
+        btn.setAccessibleName(f"{action} {model}")
+        btn.setAccessibleDescription(f"{action} {model} on the Ollama server")
         btn.setProperty("model", model)
         if action == "Download":
             btn.setProperty("class", "success")
@@ -1163,20 +1173,29 @@ class ModelManagerDialog(QDialog):
 
     # ── Download ──────────────────────────────────────────────────────────────
     def _start_download(self, model: str):
-        if self._pull_worker and self._pull_worker.isRunning():
-            return
+        if running_job(ModelPullWorker) is None:
+            worker = ModelPullWorker(model, self.url)
+            self._show_download(worker)
+            start_job(worker)
+
+    def _show_download(self, worker: ModelPullWorker):
+        """Follow a download, also one that was started before this window opened."""
+        self._pull_worker = worker
         self._set_all_buttons_enabled(False)
         self.progress_frame.setVisible(True)
         self.progress_bar.setValue(0)
-        self.lbl_pull_name.setText(f"Downloading: {model}")
+        self.lbl_pull_name.setText(f"Downloading: {worker.model}")
         self.lbl_pull_bytes.setText("")
-        self.lbl_pull_status.setText("Starting download...")
+        self.lbl_pull_status.setText("It goes on if you close this window.")
+        self.btn_stop.setEnabled(True)
+        worker.progress.connect(self._on_pull_progress)
+        worker.log.connect(self._on_pull_log)
+        worker.finished.connect(self._on_pull_finished)
 
-        self._pull_worker = ModelPullWorker(model, self.url)
-        self._pull_worker.progress.connect(self._on_pull_progress)
-        self._pull_worker.log.connect(self._on_pull_log)
-        self._pull_worker.finished.connect(self._on_pull_finished)
-        self._pull_worker.start()
+    def _stop_download(self):
+        self.btn_stop.setEnabled(False)
+        self.lbl_pull_status.setText("Stopping...")
+        self._pull_worker.cancel()
 
     def _on_pull_progress(self, completed: int, total: int, status: str):
         if total > 0:
@@ -1189,12 +1208,15 @@ class ModelManagerDialog(QDialog):
         self.lbl_pull_status.setText(msg)
 
     def _on_pull_finished(self, success: bool, model: str):
-        if success:
-            self.lbl_pull_status.setText(f"{model} downloaded successfully!")
+        self.btn_stop.setEnabled(False)
+        if self._pull_worker.cancelled:
+            self.lbl_pull_status.setText(f"The download of {model} was stopped. What's there so far is kept.")
+        elif success:
+            self.lbl_pull_status.setText(f"{model} is ready.")
             self.lbl_pull_status.setStyleSheet(f"color: {get_active_theme()['green']}; font-size: 11px;")
             self.progress_bar.setValue(100)
         else:
-            self.lbl_pull_status.setText(f"Download failed for {model}")
+            self.lbl_pull_status.setText(f"The download of {model} failed. {self._pull_worker.last_error}".rstrip())
             self.lbl_pull_status.setStyleSheet("color: #ef4444; font-size: 11px;")
         self._set_all_buttons_enabled(True)
         self._load_models()
@@ -1207,7 +1229,7 @@ class ModelManagerDialog(QDialog):
         self.lbl_summary.setText(f"Deleting {model}...")
         self._delete_worker = ModelDeleteWorker(model, self.url)
         self._delete_worker.finished.connect(self._on_delete_finished)
-        self._delete_worker.start()
+        start_job(self._delete_worker)
 
     def _on_delete_finished(self, success: bool, model: str):
         self._set_all_buttons_enabled(True)

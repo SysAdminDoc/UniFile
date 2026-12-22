@@ -345,7 +345,7 @@ QScrollBar:horizontal {{ background: transparent; height: 12px; border: none; ma
 QScrollBar::handle:horizontal {{ background: {t['border']}; border-radius: 6px; min-width: 30px; }}
 QScrollBar::handle:horizontal:hover {{ background: {t['border_hover']}; }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
-QCheckBox {{ spacing: 8px; color: {t['fg']}; min-height: 22px; }}
+QCheckBox {{ background: transparent; spacing: 8px; color: {t['fg']}; min-height: {font_size + 9}px; }}
 QCheckBox::indicator {{
     width: 18px; height: 18px; border-radius: 6px;
     border: 2px solid {t['border']}; background: {t['input_bg']};

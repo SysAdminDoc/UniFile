@@ -66,6 +66,11 @@ All notable changes to UniFile will be documented in this file.
 - Conditions in the classification rule editor can be changed after you add them, and four size and age comparisons and two list comparisons are now offered. Closing the editor keeps the rule you were editing.
 - Seven command palette entries that never showed up are back: Tag Library, Media Lookup, Virtual Library, Statistics, Duplicates, Cleanup and Undo History.
 - Media Lookup made the main window taller than a 1080p screen. Its details pane scrolls now.
+- The AI, photo and undo history windows fit a 1280x720 screen. The AI settings used to draw controls on top of each other. They have two tabs now, Model and Options.
+- Opening the AI settings and saving them replaced your own temperature, answer length and batch size with the preset's. Presets are only applied when you pick one.
+- Downloading a model in the AI settings uses the server you typed in, shows how far it is and can be stopped. It goes on if you close the window. A download that broke off used to count as finished.
+- The AI settings no longer freeze for a few seconds when Ollama is off. They say what to do and link to the Ollama download.
+- An Ollama address works without `http://` in front.
 - Labels inside cards no longer have a box drawn around each of them.
 - Reading video details and adding the Send To shortcut no longer flash a console window.
 - Exit in the tray menu always closes the app.

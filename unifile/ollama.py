@@ -81,10 +81,11 @@ _OLLAMA_DEFAULTS = {
 }
 
 def _normalize_ollama_url(url: str) -> str:
-    """Strip trailing slashes — all API paths assume no trailing slash on the base URL."""
-    if not url:
-        return 'http://localhost:11434'
-    return url.rstrip('/').strip() or 'http://localhost:11434'
+    """Return the server address with a scheme and no slash at the end, as the API paths expect."""
+    url = (url or '').strip().rstrip('/')
+    if url and '://' not in url:
+        url = f'http://{url}'
+    return url or 'http://localhost:11434'
 
 
 def _ollama_settings_path(library_root: str | None = None) -> str:
@@ -1527,6 +1528,9 @@ def _is_ollama_server_running(url: str = None) -> bool:
         return False
 
 
+_STATE_TIMEOUT = 4  # less than the main window waits for a worker when it closes
+
+
 def ollama_state(url: str, model: str) -> str:
     """'ready', 'no_model', or 'off' when nothing usable answers. One short request."""
     try:
@@ -1535,7 +1539,7 @@ def ollama_state(url: str, model: str) -> str:
         here = address.hostname in ('localhost', '127.0.0.1', '::1')
         port = address.port or (443 if address.scheme == 'https' else 80)
         socket.create_connection((address.hostname, port), timeout=0.3 if here else 2).close()
-        data = request_json(f"{url}/api/tags", timeout=3, provider="ollama", allow_local=True)
+        data = request_json(f"{url}/api/tags", timeout=_STATE_TIMEOUT, provider="ollama", allow_local=True)
         models = [m['name'] for m in data.get('models') or []]
     except Exception:
         return 'off'
@@ -1579,9 +1583,11 @@ def _ollama_delete_model(model: str, url: str = None) -> bool:
         return False
 
 
-def _ollama_pull_model_streaming(model: str, url: str = None, progress_cb=None, log_cb=None) -> bool:
-    """Pull a model via Ollama API with streaming progress. Falls back to CLI on failure."""
+def _ollama_pull_model_streaming(model: str, url: str = None, progress_cb=None, log_cb=None,
+                                 stopped=lambda: False) -> bool:
+    """Download a model through Ollama's API, with progress. Ollama keeps what it has when this stops early."""
     url = url or load_ollama_settings()['url']
+    status = ''
     try:
         body = json.dumps({"name": model, "stream": True}).encode()
         # `with` guarantees connection cleanup even if we raise mid-stream.
@@ -1595,7 +1601,7 @@ def _ollama_pull_model_streaming(model: str, url: str = None, progress_cb=None, 
             allow_local=True,
         ) as resp:
             buf = b''
-            while True:
+            while not stopped():
                 chunk = resp.read(1)
                 if not chunk:
                     break
@@ -1620,8 +1626,8 @@ def _ollama_pull_model_streaming(model: str, url: str = None, progress_cb=None, 
                         if log_cb:
                             log_cb(f"Error: {obj['error']}")
                         return False
-        return True
+        return status == 'success'
     except Exception as e:
         if log_cb:
-            log_cb(f"API pull failed ({e}), falling back to CLI...")
-        return _ollama_pull_model(model, url=url, log_cb=log_cb)
+            log_cb(f"Error: {e}")
+        return False

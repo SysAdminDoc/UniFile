@@ -631,7 +631,7 @@ class UndoTimelineDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Undo Timeline")
-        self.setMinimumSize(760, 500)
+        self.resize(860, 600)
         self.setStyleSheet(get_active_stylesheet())
         self.restored = []  # what was undone while the window was open
         self._worker = None
@@ -718,6 +718,10 @@ class UndoTimelineDialog(QDialog):
         right.addWidget(btn_close)
         lay.addLayout(right, 2)
         root.addLayout(lay, 1)
+        self.lst_timeline.setAccessibleName("Past runs")
+        self.tree_ops.setAccessibleName("Files in the selected run")
+        self.spn_last_n.setAccessibleName("How many of the newest moves to undo")
+        ensure_accessible_metadata(self, "Undo timeline")
 
         self._populate()
 

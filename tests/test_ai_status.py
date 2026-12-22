@@ -14,10 +14,13 @@ MODEL = "qwen2.5:7b"
 
 
 class Ollama:
-    """Answers `/api/tags` the way Ollama does, and can be stopped and started on one port."""
+    """Answers `/api/tags` and `/api/pull` the way Ollama does, and can be stopped and started on one port."""
 
     def __init__(self):
         self.models = [MODEL]
+        self.pulls = []  # the model names asked for
+        self.pull_error = ""
+        self.go_on = threading.Event()  # a download waits here, half done
         self.port = 0
         self.server = None
 
@@ -32,6 +35,26 @@ class Ollama:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def do_POST(self):
+                name = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["name"]
+                owner.pulls.append(name)
+                self.send_response(200)
+                self.end_headers()
+
+                def say(**line):
+                    self.wfile.write(json.dumps(line).encode() + b"\n")
+
+                try:
+                    say(status="pulling manifest")
+                    if owner.pull_error:
+                        return say(error=owner.pull_error)
+                    while not owner.go_on.wait(0.02):
+                        say(status="pulling 1a2b", completed=512, total=1024)
+                    owner.models.append(name)
+                    say(status="success")
+                except OSError:
+                    pass  # the download was stopped
+
             def log_message(self, *_args):
                 pass
 
@@ -41,6 +64,7 @@ class Ollama:
         return self
 
     def stop(self):
+        self.go_on.set()
         if self.server:
             self.server.shutdown()
             self.server.server_close()
@@ -52,7 +76,8 @@ class Ollama:
 
 
 @pytest.fixture
-def ollama():
+def ollama(monkeypatch):
+    monkeypatch.setattr("unifile.ollama._STATE_TIMEOUT", 20)  # a busy PC answers late
     server = Ollama().start()
     yield server
     server.stop()

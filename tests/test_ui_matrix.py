@@ -6,7 +6,7 @@ import os
 import tempfile
 
 import pytest
-from PyQt6.QtCore import Qt, qInstallMessageHandler
+from PyQt6.QtCore import QPoint, Qt, qInstallMessageHandler
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QAbstractButton,
@@ -15,8 +15,11 @@ from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QComboBox,
+    QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QScrollArea,
+    QTabWidget,
     QTextEdit,
     QWidget,
 )
@@ -250,3 +253,69 @@ def test_main_window_renders_across_themes_and_font_extremes(
         app.setStyleSheet(previous_style)
         app.setFont(previous_font)
         app.setLayoutDirection(previous_direction)
+
+
+def _settings_dialogs():
+    from unifile.dialogs.settings import (
+        ConfidenceTiersDialog,
+        ModelManagerDialog,
+        OllamaSettingsDialog,
+        PhotoSettingsDialog,
+    )
+    from unifile.dialogs.tools import UndoTimelineDialog
+
+    return (OllamaSettingsDialog, PhotoSettingsDialog, UndoTimelineDialog, ModelManagerDialog, ConfidenceTiersDialog)
+
+
+def _layout_problems(window: QWidget) -> list[str]:
+    """Controls on top of each other, and texts with less room than they need."""
+    problems = []
+    seen = []
+    for child in window.findChildren(QWidget):
+        parent = child.parentWidget()
+        if (not isinstance(child, (QAbstractButton, QAbstractItemView, QAbstractSlider, QAbstractSpinBox,
+                                   QComboBox, QLineEdit, QLabel))
+                or not child.isVisible() or isinstance(parent, (QComboBox, QAbstractSpinBox, QAbstractItemView))):
+            continue
+        name = child.accessibleName() or (child.text() if hasattr(child, "text") else type(child).__name__)
+        if isinstance(child, (QAbstractButton, QLabel)) and child.text():
+            wraps = isinstance(child, QLabel) and child.wordWrap()
+            if not wraps and child.width() < child.sizeHint().width() - 1:
+                problems.append(f"{name!r} is cut: {child.width()} of {child.sizeHint().width()} px wide")
+            needed = child.heightForWidth(child.width()) if wraps else child.fontMetrics().height()
+            if child.height() < needed - 1:
+                problems.append(f"{name!r} is cut: {child.height()} of {needed} px high")
+        area = child.visibleRegion().boundingRect().translated(child.mapTo(window, QPoint(0, 0)))
+        for other, other_name, other_area in seen:
+            shared = area.intersected(other_area)
+            if shared.width() > 1 and shared.height() > 1 and not (
+                    other.isAncestorOf(child) or child.isAncestorOf(other)):
+                problems.append(f"{name!r} overlaps {other_name!r}")
+        seen.append((child, name, area))
+    return problems
+
+
+@pytest.mark.parametrize("font_size", (8, 13, 20))
+@pytest.mark.parametrize("dialog", _settings_dialogs(), ids=lambda kind: kind.__name__)
+def test_settings_dialogs_fit_a_720p_screen(qapp, qtbot, monkeypatch, tmp_path, dialog, font_size):
+    monkeypatch.setattr("unifile.config._cached_font_size", font_size)
+    previous = qapp.styleSheet()
+    qapp.setStyleSheet(_build_theme_qss(THEMES["Steam Dark"], font_size))
+    try:
+        window = dialog()
+        qtbot.addWidget(window)
+        window.show()
+        assert window.minimumSizeHint().height() <= 640 and window.minimumSizeHint().width() <= 1280
+        window.resize(min(window.width(), 1280), min(window.height(), 640))  # the taskbar and title bar take the rest
+        tabs = window.findChild(QTabWidget)
+        for index in range(tabs.count() if tabs else 1):
+            if tabs:
+                tabs.setCurrentIndex(index)
+            qapp.processEvents()
+            assert not _layout_problems(window)
+        for area in window.findChildren(QScrollArea):
+            assert area.widget().height() <= area.viewport().height() or area.verticalScrollBar().maximum() > 0
+        for child in _interactive_children(window):
+            assert child.accessibleName() and child.accessibleDescription(), child
+    finally:
+        qapp.setStyleSheet(previous)
