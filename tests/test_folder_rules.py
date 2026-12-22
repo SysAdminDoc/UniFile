@@ -412,7 +412,8 @@ def test_move_between_drives_copies_checks_then_removes(tmp_path, monkeypatch):
     monkeypatch.setattr(fileops.os, "stat", other_drive)
     monkeypatch.setattr(fileops.os, "remove", lambda path: (_ for _ in ()).throw(PermissionError(13, "in use"))
                         if str(path) == str(src) else os.unlink(path))
-    with pytest.raises(fileops.StepError):
+    # Windows won't remove a file somebody holds open, and the patch above says no everywhere else.
+    with open(src, encoding="utf-8"), pytest.raises(fileops.StepError):
         fileops.move_file(str(src), str(folder / "a.txt"))
     # The original couldn't be removed, so the copy goes and the original stays.
     assert src.exists() and not list(folder.iterdir())
