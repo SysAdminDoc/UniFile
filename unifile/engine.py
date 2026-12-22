@@ -48,12 +48,17 @@ _TEXT_EXTS = {
 _CONTENT_READ_LIMIT = 8192
 
 
-def extract_file_text(path: str) -> str:
+def text_limit(pages: int) -> int:
+    """Return how much text to keep when somebody wants this many pages read."""
+    return _CONTENT_READ_LIMIT * (pages if pages > 3 else 1)
+
+
+def extract_file_text(path: str, pages: int = 3) -> str:
     """Best-effort text extraction from a file (no OCR, no LLM).
 
-    Supports plain text files and digital PDFs (via pdfminer). Returns empty
-    string when the format is unsupported, extraction fails, or the file is
-    only in the cloud and would have to be downloaded.
+    Supports plain text files and the first pages of digital PDFs (via
+    pdfminer). Returns empty string when the format is unsupported, extraction
+    fails, or the file is only in the cloud and would have to be downloaded.
     """
     if is_placeholder_file(path):
         return ''
@@ -67,8 +72,8 @@ def extract_file_text(path: str) -> str:
     if ext == '.pdf':
         try:
             from pdfminer.high_level import extract_text
-            text = extract_text(path, maxpages=3)
-            return (text or '').strip()[:_CONTENT_READ_LIMIT]
+            text = extract_text(path, maxpages=pages)
+            return (text or '').strip()[:text_limit(pages)]
         except Exception:
             return ''
     return ''

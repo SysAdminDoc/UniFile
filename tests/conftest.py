@@ -3,6 +3,7 @@ import gc
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -61,6 +62,9 @@ def pytest_sessionfinish(session, exitstatus):
         _close_all_sqlite_connections()
     except Exception as exc:
         diagnostics.append(f"SQLite cleanup: {type(exc).__name__}: {exc}")
+    if "unifile.ocr" in sys.modules:
+        for engine in sys.modules["unifile.ocr"].ENGINES.values():
+            getattr(engine, "close", lambda: None)()
     gc.collect()
 
     alive_threads = [
@@ -184,6 +188,15 @@ def sample_file_items():
         it.method = "test"
         items.append(it)
     return items
+
+
+@pytest.fixture
+def scans(tmp_path, monkeypatch):
+    """Scanned files with known text, a pretend text recognition and an empty cache."""
+    from tests import scan_kit
+
+    yield scan_kit.install(tmp_path, monkeypatch)
+    scan_kit.forget_everything()
 
 
 @pytest.fixture

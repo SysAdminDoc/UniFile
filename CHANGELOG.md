@@ -22,6 +22,8 @@ All notable changes to UniFile will be documented in this file.
 - A watched folder asks first when a run would change more than 25 files. The plan waits under Activity until you choose Run or Skip. You can change the number or turn it off.
 - Lists and folders with a name that any folder rule can use. Change one and every rule follows. You can also replace a folder in all rules at once, see which rules it affects first, and undo it.
 - Folder rules can use the date, total and vendor on a receipt or an invoice. If a date or total could be read two ways, the file stays put and you're told why.
+- Folder rules read the text in photos and scanned PDFs, right on your computer. Windows does the reading with the languages you've added in its settings, and RapidOCR does it on Linux and macOS. A file whose text can't be read stays put and you're told why.
+- Each folder rule can set how many pages of a document it reads. The live list shows the text it found and whether it came from a scan.
 - Folder rules can compress a file to a ZIP or extract an archive. Neither replaces a file, both can be undone, and the original stays unless the rule recycles it. Files from a downloaded archive keep Windows' warning.
 - `--tray` starts UniFile in the system tray, and Folder Rules has a switch to start it there when you sign in to Windows.
 
@@ -35,6 +37,7 @@ All notable changes to UniFile will be documented in this file.
 - With Docker, only UniFile and the computer it runs on can reach Ollama. Set `OLLAMA_BIND=0.0.0.0` if you want to share it. The Ollama version is fixed too, so it won't change by itself.
 
 ### Removed
+- EasyOCR and PyTorch, along with the closed-source Intel libraries that came with them.
 - The Nexa SDK backend. The package it needs changed and it could no longer load a model. If you had it turned on, UniFile tells you once and uses Ollama.
 
 ### Fixed
@@ -63,6 +66,7 @@ All notable changes to UniFile will be documented in this file.
 - Undo gets the right file back from the Recycle Bin when several files with the same name went there.
 - Undo no longer moves a different folder that has since taken the same name.
 - The first start after a crash no longer fails when one of the files is open in another program. It tries again at the next start.
+- Tools > OCR Indexer reads the files in your library, and you can search for the text it finds with `field:file_text=invoice`. Its button did nothing before.
 - "Date taken" for JPEG photos now comes from the moment the photo was taken. It used to be the date the file was last edited.
 - The "Auto-apply" box in Watch Mode now works. It had no effect before. It only moves high-confidence results.
 - Watch Mode no longer cancels a scan that's already running, and it handles several changed folders one after another.

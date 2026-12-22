@@ -16,14 +16,15 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EXE = ROOT / "dist" / "UniFile" / ("UniFile.exe" if os.name == "nt" else "UniFile")
 GUI_SMOKE_EXIT_ENV = "UNIFILE_GUI_SMOKE_EXIT_MS"
 GUI_SMOKE_FOLDER_RULES_ENV = "UNIFILE_GUI_SMOKE_FOLDER_RULES"
-# Packages earlier builds picked up from the build machine. Nothing in UniFile uses them.
+# Packages earlier builds picked up from the build machine. Nothing in UniFile uses them, and torch comes with
+# closed-source Intel libraries that the GPL doesn't allow in the app.
 LEFTOVERS = (
     "IPython", "MySQLdb", "asyncpg", "av", "boto3", "botocore", "hypothesis", "imageio_ffmpeg", "llvmlite",
     "matplotlib", "mypy", "numba", "oracledb", "pandas", "psycopg", "psycopg2", "pymysql", "pyodbc", "pytest",
-    "sklearn",
+    "sklearn", "torch",
 )
 FFMPEG_FILE = re.compile(r"ffmpeg|^(avcodec|avformat|avutil|swresample|swscale)\b", re.IGNORECASE)
-NEEDED = ("isbnlib", "puremagic", "pypdfium2", "win32com")
+NEEDED = ("isbnlib", "puremagic", "pypdfium2", "win32com", "winrt")
 
 
 def default_executable() -> Path:
@@ -147,8 +148,8 @@ def check_contents(app_dir: Path, modules: set[str]) -> None:
     if not (app_dir / "licenses" / "GPL-3.0.txt").is_file():
         problems.append("the licenses folder is missing")
     packages.update(path.name.removesuffix(".libs") for path in (app_dir / "_internal").glob("*"))
-    if "torchvision" in packages and not list(app_dir.glob("_internal/torchvision/_C*.pyd")):
-        problems.append("torchvision's native part is missing, so EasyOCR can't load")
+    if not (app_dir / "_internal" / "winrt" / "windows" / "media" / "ocr" / "_table.pywinrt").is_file():
+        problems.append("the table for Windows text recognition is missing, so scans can't be read")
     for path in app_dir.rglob("*"):
         if path.suffix.lower() in {".exe", ".dll", ".pyd"}:
             if FFMPEG_FILE.search(path.name):

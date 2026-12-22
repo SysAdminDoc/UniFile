@@ -1,4 +1,5 @@
 """UniFile — Tag Library Panel (inline stacked widget page)."""
+import html
 import os
 
 from PyQt6.QtCore import QSize, Qt, QThread, QTimer, pyqtSignal
@@ -822,7 +823,8 @@ class TagLibraryPanel(QWidget):
             lines = []
             for key, value in fields.items():
                 if value:
-                    lines.append(f"<b>{key.replace('_', ' ').title()}:</b> {value}")
+                    text = html.escape(str(value)).replace("\n", "<br>")
+                    lines.append(f"<b>{key.replace('_', ' ').title()}:</b> {text}")
             self._preview_fields.setHtml("<br>".join(lines) if lines else
                                           "<i style='color: gray;'>No fields set</i>")
         else:

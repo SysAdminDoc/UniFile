@@ -82,13 +82,17 @@ def _bootstrap():
         'Flask>=3.1.3',
         'babelfish>=0.6.1', 'pydantic>=2.13.4', 'platformdirs>=4.10.0',
         'PyYAML>=6.0.3', 'tomli-w>=1.2.0',
-        'pyacoustid>=1.3.1', 'musicbrainzngs>=0.7.1', 'pytesseract>=0.3.13',
-        'easyocr>=1.7.2', 'pdfminer.six>=20260107', 'pypdfium2>=5.12.1',
-        'pdf2image>=1.17.0', 'cmake', 'dlib', 'face_recognition',
-        'isbnlib2>=3.11.7',
+        'pyacoustid>=1.3.1', 'musicbrainzngs>=0.7.1',
+        'pdfminer.six>=20260107', 'pypdfium2>=5.12.1',
+        'cmake', 'dlib', 'face_recognition', 'isbnlib2>=3.11.7',
     ]
     if sys.platform == 'win32':
-        optional.append('pywin32>=312')
+        optional += [
+            'pywin32>=312', 'winrt-runtime>=4.2.1', 'winrt-Windows.Media.Ocr>=4!10.0.28000.3231',
+            'winrt-Windows.Graphics.Imaging>=4!10.0.28000.3231', 'winrt-Windows.Globalization>=4!10.0.28000.3231',
+        ]
+    else:
+        optional += ['rapidocr>=3.10.1', 'onnxruntime>=1.20.0']
     if sys.version_info >= (3, 12):
         optional.append('puremagic>=2.3.0')
 
@@ -117,6 +121,8 @@ def _bootstrap():
 
     def _mod_name(pkg):
         name = _pkg_name(pkg)
+        if name.startswith('winrt-'):
+            return name.replace('-', '.')
         return _IMPORT_MAP.get(name, name.replace('-', '_').lower())
 
     def _min_version(pkg):
@@ -136,7 +142,10 @@ def _bootstrap():
         )
 
     def _is_installed(pkg):
-        if importlib.util.find_spec(_mod_name(pkg)) is None:
+        try:
+            if importlib.util.find_spec(_mod_name(pkg)) is None:
+                return False
+        except ModuleNotFoundError:  # the package it's part of is missing too
             return False
         minimum = _min_version(pkg)
         if not minimum:

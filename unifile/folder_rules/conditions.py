@@ -60,6 +60,8 @@ OPERATORS: dict[str, dict[str, str]] = {
     },
 }
 NO_VALUE = {"always", "empty", "not_empty"}
+_TEXT_FIELDS = {"content", "doc_date", "amount"}
+_TEXT_TAG = re.compile(r"\{\s*(?:doc_date|amount|vendor)\b", re.IGNORECASE)
 _LISTS = re.compile(r"[,;\n]")
 _SIZE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(b|bytes?|kb|mb|gb|tb)?\s*", re.IGNORECASE)
 _SIZE_UNITS = {"b": 1, "byte": 1, "bytes": 1, "kb": 1024, "mb": 1024**2, "gb": 1024**3, "tb": 1024**4}
@@ -167,6 +169,18 @@ def condition_problem(row: dict[str, str]) -> str:
     return ""
 
 
+def _reads_text(row: dict[str, str]) -> bool:
+    return row["field"] in _TEXT_FIELDS
+
+
+def needs_text(rule: dict[str, Any], tags: list[dict[str, str]]) -> bool:
+    """Return whether a rule looks at the text in a file, in a condition or through a tag."""
+    values = " ".join(value for action in rule["actions"] for value in action.values())
+    used = " ".join(tag.get("source", "") for tag in tags
+                    if re.search(r"\{\s*" + re.escape(tag["name"]) + r"\b", values, re.I))
+    return any(map(_reads_text, rule["conditions"] + rule["except"])) or bool(_TEXT_TAG.search(f"{values} {used}"))
+
+
 def field_value(facts: FileFacts, field: str) -> Any:
     """Return the value a condition looks at. None means the file doesn't have one."""
     simple = {"name": "stem", "filename": "filename", "extension": "ext", "size": "size", "path": "path",
@@ -260,10 +274,13 @@ def rule_matches(rule: dict[str, Any], facts: FileFacts, now: datetime) -> bool:
     conditions don't settle the answer without it.
     """
     doubts: list[Uncertain] = []
+    easy_exceptions = [row for row in rule["except"] if not _reads_text(row)]
 
     def check(rows: list[dict[str, str]]) -> Iterator[bool]:
-        # Lazy, so reading content stops as soon as the answer is known.
-        for row in rows:
+        # Lazy, and text comes last. Reading a scan takes a second, and often the answer is known before.
+        for row in sorted(rows, key=_reads_text):
+            if _reads_text(row) and any(matches(other, facts, now) for other in easy_exceptions):
+                return  # an exception applies, whatever the text says
             try:
                 yield matches(row, facts, now)
             except Uncertain as exc:

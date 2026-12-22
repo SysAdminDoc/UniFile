@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import zipfile
+from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
 from functools import cached_property
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit
 
 from unifile.folder_rules.receipts import Receipt, read_receipt
 from unifile.folder_rules.tokens import Uncertain
+from unifile.ocr import PAGES, FileText, NotRead, OcrError, file_text
 
 # kind -> (label, extensions). A file can have several kinds: a PDF is also a document.
 _PDF = {"pdf"}
@@ -53,7 +55,6 @@ RUNNABLE = KINDS["program"][1] | KINDS["script"][1] | KINDS["shortcut"][1] | {"a
 
 _PART_SPLIT = re.compile(r"[\s_\-.,()\[\]]+")
 _DOCX_TEXT_LIMIT = 4 * 1024 * 1024
-_PDF_PAGES = 3  # how many of them engine.extract_file_text reads
 
 
 def split_name(filename: str) -> tuple[str, str]:
@@ -82,13 +83,23 @@ def _parse_taken(value: Any) -> datetime | None:
 
 
 class FileFacts:
-    """Facts about a file. ``moved_to`` changes where it appears to be, not its contents."""
+    """Facts about a file. ``moved_to`` changes where it appears to be, not its contents.
 
-    def __init__(self, path: str, root: str, info: os.stat_result | None = None):
+    ``pages`` is how much of a document is read for its text. With ``only_known`` a scan
+    that nobody has read yet isn't read now either, and its text is uncertain.
+    """
+
+    def __init__(self, path: str, root: str, info: os.stat_result | None = None, *, pages: int = PAGES,
+                 cancel: Callable[[], bool] | None = None, only_known: bool = False):
         self.source = path
         self.path = path
         self.root = root
         self.info = info if info is not None else os.stat(path)
+        self.pages = pages
+        self._cancel = cancel
+        self._only_known = only_known
+        self._texts: dict[int, FileText | OcrError] = {}
+        self._receipts: dict[int, Receipt] = {}
 
     def moved_to(self, path: str) -> FileFacts:
         clone = FileFacts.__new__(FileFacts)
@@ -153,8 +164,24 @@ class FileFacts:
         return getattr(self, "_origin", self)._meta
 
     @property
+    def file_text(self) -> FileText:
+        """Return the text and where it came from. Raises Uncertain when there's a scan that can't be read."""
+        found = self._texts.get(self.pages)  # shared by every planned location, like the receipts
+        if found is None:
+            try:
+                found = self._read_text()
+            except OcrError as exc:
+                found = exc
+            self._texts[self.pages] = found
+        if isinstance(found, NotRead):
+            raise Uncertain("It wasn't read, because the rest of the rule was enough.")
+        if isinstance(found, OcrError):
+            raise Uncertain(f"The text in this file isn't known. {found}")
+        return found
+
+    @property
     def text(self) -> str:
-        return getattr(self, "_origin", self)._text
+        return self.file_text.text
 
     @property
     def source_url(self) -> str:
@@ -183,17 +210,21 @@ class FileFacts:
         return self._on_receipt("vendor") or ""
 
     def _on_receipt(self, key: str) -> Any:
-        found = getattr(getattr(self, "_origin", self)._receipt, key)
+        found = getattr(self._receipt, key)
         if found.problem:
             raise Uncertain(found.problem)
         return found.value
 
-    @cached_property
+    @property
     def _receipt(self) -> Receipt:
-        from unifile.engine import _CONTENT_READ_LIMIT
-        text = self._text
-        more_pages = self._source_ext == "pdf" and self._meta.get("pages", 0) > _PDF_PAGES
-        return read_receipt(text[:_CONTENT_READ_LIMIT], cut_off=more_pages or len(text) >= _CONTENT_READ_LIMIT)
+        from unifile.engine import text_limit
+        if self.pages not in self._receipts:
+            found, limit = self.file_text, text_limit(self.pages)
+            more = found.more or len(found.text) >= limit
+            if self._source_ext == "pdf" and not found.scan:
+                more = more or self.meta.get("pages", 0) > self.pages
+            self._receipts[self.pages] = read_receipt(found.text[:limit], cut_off=more)
+        return self._receipts[self.pages]
 
     @cached_property
     def _source_ext(self) -> str:
@@ -220,12 +251,10 @@ class FileFacts:
                     return {}
         return {}
 
-    @cached_property
-    def _text(self) -> str:
+    def _read_text(self) -> FileText:
         if self._source_ext == "docx":
-            return _docx_text(self.source)
-        from unifile.engine import extract_file_text
-        return extract_file_text(self.source)
+            return FileText(_docx_text(self.source))
+        return file_text(self.source, pages=self.pages, cancel=self._cancel, only_known=self._only_known)
 
     @cached_property
     def _source_url(self) -> str:

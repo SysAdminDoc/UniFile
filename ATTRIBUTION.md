@@ -46,6 +46,8 @@ Core + optional dependencies are listed in `requirements.txt` and
 | pypdf   | BSD-3 |
 | puremagic | MIT |
 | pypdfium2 (with PDFium) | BSD-3 / Apache-2.0 |
+| PyWinRT (`winrt-*`, Windows only) | MIT |
+| RapidOCR with PaddleOCR's models (not on Windows) | Apache-2.0 |
 | guessit | LGPL-3 |
 
 UniFile's own source code is MIT. **The packaged Windows app is distributed

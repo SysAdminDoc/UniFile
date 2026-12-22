@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from unifile.config import _APP_DATA_DIR, is_protected, load_json_safe, save_json_safe
+from unifile.ocr import MAX_PAGES, PAGES
 
 FORMAT_VERSION = 1
 RULES_FILE = os.path.join(_APP_DATA_DIR, "folder_rules.json")
@@ -61,7 +62,7 @@ _SET_DEFAULTS: dict[str, Any] = {
 }
 _RULE_DEFAULTS: dict[str, Any] = {
     "name": "", "enabled": True, "match": "all", "conditions": [], "except": [],
-    "actions": [], "continue": False,
+    "actions": [], "continue": False, "pages": PAGES,
 }
 TAG_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
@@ -107,6 +108,8 @@ def normalize_rule(raw: Any) -> dict[str, Any]:
     rule = _filled(raw, _RULE_DEFAULTS)
     if rule["match"] not in MATCH_MODES:
         rule["match"] = "all"
+    if not 1 <= rule["pages"] <= MAX_PAGES:
+        rule["pages"] = PAGES
     for part, key in (("conditions", "field"), ("except", "field"), ("actions", "type")):
         rule[part] = [row for row in (_clean_row(item, key) for item in rule[part]) if row]
     return rule
@@ -162,6 +165,8 @@ def with_new_ids(item: dict[str, Any]) -> dict[str, Any]:
 def rule_fingerprint(rule: dict[str, Any]) -> str:
     """Identify what a rule does, so renaming it doesn't make it run again."""
     core = {key: rule.get(key) for key in ("match", "conditions", "except", "actions")}
+    if rule.get("pages", PAGES) != PAGES:  # only then, or every older rule would run again
+        core["pages"] = rule["pages"]
     raw = json.dumps(core, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 

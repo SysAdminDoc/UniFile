@@ -322,6 +322,8 @@ DEFAULT_FIELDS = [
     {"key": "project_names", "name": "Project Names", "type": FieldTypeEnum.TEXT_LINE, "is_default": False, "position": 60},
     {"key": "project_modified", "name": "Project Modified", "type": FieldTypeEnum.TEXT_LINE, "is_default": False, "position": 61},
     {"key": "project_reference_count", "name": "Project Reference Count", "type": FieldTypeEnum.TEXT_LINE, "is_default": False, "position": 62},
+    # What a file says, read by the OCR Indexer
+    {"key": "file_text", "name": "File Text", "type": FieldTypeEnum.TEXT_BOX, "is_default": False, "position": 52},
     # AI-generated (from Local-File-Organizer integration)
     {"key": "ai_summary", "name": "AI Summary", "type": FieldTypeEnum.TEXT_BOX, "is_default": False, "position": 50},
     {"key": "ai_category", "name": "AI Category", "type": FieldTypeEnum.TEXT_LINE, "is_default": False, "position": 51},

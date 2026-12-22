@@ -1,5 +1,7 @@
 import sys
 
+import pytest
+
 
 def test_bootstrap_does_not_install_without_opt_in(monkeypatch):
     import unifile.bootstrap as bootstrap
@@ -49,3 +51,23 @@ def test_scan_files_llm_worker_does_not_auto_pull_missing_model(monkeypatch, tmp
 
     assert ok is False
     assert calls == []
+
+
+@pytest.mark.parametrize(("system", "wanted", "unwanted"), [
+    ("win32", "winrt-Windows.Media.Ocr", "rapidocr"), ("linux", "rapidocr", "winrt-Windows.Media.Ocr")])
+def test_bootstrap_installs_the_text_recognition_of_the_system(monkeypatch, tmp_path, system, wanted, unwanted):
+    import unifile.bootstrap as bootstrap
+
+    def find_spec(name):
+        if "." in name:  # what Python does when the package around it is missing
+            raise ModuleNotFoundError(name)
+
+    calls = []
+    monkeypatch.setenv("UNIFILE_INSTALL_DEPS", "1")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(bootstrap.sys, "platform", system)
+    monkeypatch.setattr(bootstrap.importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(bootstrap.subprocess, "check_call", lambda command, **_options: calls.append(command[4].partition(">")[0]))
+    bootstrap._bootstrap()
+    assert wanted in calls and unwanted not in calls and not {"easyocr", "pytesseract"} & set(calls)

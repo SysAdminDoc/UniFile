@@ -7,7 +7,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -42,7 +42,7 @@ from unifile.config import get_active_stylesheet, get_active_theme, load_json_sa
 from unifile.dialogs.common import build_dialog_header
 from unifile.dialogs.folder_rule_editor import RuleEditor, choose, combo, small_button
 from unifile.folder_rules import FolderRules, add_import, export_sets, new_rule, new_set
-from unifile.folder_rules.conditions import explain
+from unifile.folder_rules.conditions import explain, needs_text
 from unifile.folder_rules.facts import FileFacts
 from unifile.folder_rules.model import (
     INTERVALS,
@@ -68,16 +68,28 @@ from unifile.folder_rules.shared import (
     uses,
     written_out,
 )
-from unifile.folder_rules.tokens import Expander
+from unifile.folder_rules.tokens import Expander, Uncertain
+from unifile.ocr import FileText
 
 TEST_LIMIT = 300
+TEXT_SHOWN = 5000
 _PATH = Qt.ItemDataRole.UserRole
+_READ = Qt.ItemDataRole.UserRole + 1
 _STATUS = {"ready": "Ready", "handled": "Already handled", "nothing": "No change", "ignored": "Left alone",
            "blocked": "Needs a look", "waiting": "Waiting", "busy": "In use"}
 _ANSWERS = {True: "Yes", False: "No", None: "Can't tell"}
 _ACTION_NAMES = {"move": "Move", "copy": "Copy", "recycle": "Recycle", "compress": "Compress",
                  "extract": "Extract", "shortcut": "Shortcut", "open": "Open", "print": "Print", "run": "Run", "notify": "Notify"}
 _TAG_FIELDS = ("name", "source", "find", "replace")
+
+
+class _Tested(NamedTuple):
+    """One file in the rule tester. ``read`` is its text, or why there isn't any."""
+    path: str
+    text: str
+    mark: str
+    tip: str
+    read: FileText | str | None
 
 
 class _Task(QThread):
@@ -134,6 +146,7 @@ class FolderRulesDialog(QDialog):
         self._tasks: set[_Task] = set()
         self._latest: dict[str, int] = {}
         self._loading = False
+        self._tested = ""  # the file selected in the tester
         self._plan: Any = None
         self._held: Any = None
         self._replaced: list[FolderUse] = []
@@ -273,7 +286,13 @@ class FolderRulesDialog(QDialog):
         self.lst_test = QListWidget()
         self.lst_test.setAccessibleName("Files this rule would match")
         self.lst_test.setAlternatingRowColors(True)
-        column.addWidget(self.lst_test, 1)
+        self.lst_test.currentItemChanged.connect(self._show_read)
+        shown = QSplitter(Qt.Orientation.Horizontal)
+        shown.addWidget(self.lst_test)
+        shown.addWidget(self._build_read())
+        shown.setStretchFactor(0, 3)
+        shown.setStretchFactor(1, 2)
+        column.addWidget(shown, 1)
         right.addWidget(test)
         right.setStretchFactor(0, 3)
         right.setStretchFactor(1, 2)
@@ -281,6 +300,23 @@ class FolderRulesDialog(QDialog):
         page.setStretchFactor(1, 1)
         page.setSizes([210, 690])
         return page
+
+    def _build_read(self) -> QWidget:
+        """Build the panel with the text that was read from the file selected in the tester."""
+        self.box_read = QWidget()
+        column = QVBoxLayout(self.box_read)
+        column.setContentsMargins(6, 0, 0, 0)
+        self.lbl_read = QLabel("")
+        self.lbl_read.setWordWrap(True)
+        column.addWidget(self.lbl_read)
+        self.txt_read = QPlainTextEdit()
+        self.txt_read.setReadOnly(True)
+        self.txt_read.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)  # the lines of a receipt say what belongs together
+        self.txt_read.setAccessibleName("Text in the selected file")
+        self.txt_read.setAccessibleDescription("What the rule sees when it looks at the text inside this file")
+        column.addWidget(self.txt_read, 1)
+        self.box_read.hide()
+        return self.box_read
 
     def _build_preview(self) -> QWidget:
         page = QWidget()
@@ -526,16 +562,20 @@ class FolderRulesDialog(QDialog):
 
     def _start(self, name: str, work: Callable[[Callable[[], bool]], Any], done: Callable[[Any], None]) -> None:
         """Run *work* in the background. A newer request with the same name replaces an older one."""
-        number = self._latest[name] = self._latest.get(name, 0) + 1
-        task = _Task(name, number, work, done, self)
+        self._stop(name)
+        task = _Task(name, self._latest[name], work, done, self)
         # Bound methods, so Qt drops a late answer once this window is gone.
         task.finished_with.connect(self._task_answered)
         task.finished.connect(self._drop_finished_tasks)
-        for older in self._tasks:
-            if older.name == name:
-                older.requestInterruption()
         self._tasks.add(task)
         task.start()
+
+    def _stop(self, name: str) -> None:
+        """Give up on work whose answer nobody needs any more. Reading scans can take minutes."""
+        self._latest[name] = self._latest.get(name, 0) + 1
+        for task in self._tasks:
+            if task.name == name:
+                task.requestInterruption()
 
     def _task_answered(self, task: _Task, result: Any, error: str) -> None:
         if self._latest.get(task.name) != task.number:
@@ -588,6 +628,9 @@ class FolderRulesDialog(QDialog):
         self._show_uses()
         if self.tabs.currentIndex() == 1:
             self.refresh_preview()
+        else:
+            self._stop("preview")
+        self._stop("test")
         self._test_timer.start()
 
     def _show_statuses(self) -> None:
@@ -740,8 +783,13 @@ class FolderRulesDialog(QDialog):
         self.editor.setVisible(rule is not None)
         if rule:
             self.editor.load(rule, *([entry["name"] for entry in self.draft[key]] for key in ("tags", "lists", "folders")))
-            self.editor.show_problems([p.message for p in rule_problems(rule, self.draft["tags"], self.draft)])
+            self._judge(rule)
         self._test_timer.start()
+
+    def _judge(self, rule: dict[str, Any]) -> None:
+        """Show in the editor what follows from the rule as it is now."""
+        self.editor.show_problems([p.message for p in rule_problems(rule, self.draft["tags"], self.draft)])
+        self.editor.show_pages(needs_text(rule, self.draft["tags"]))
 
     def _rule_toggled(self, item: QListWidgetItem) -> None:
         if not self._loading:
@@ -754,7 +802,7 @@ class FolderRulesDialog(QDialog):
         if rule is None:
             return
         rule.update(self.editor.data())
-        self.editor.show_problems([p.message for p in rule_problems(rule, self.draft["tags"], self.draft)])
+        self._judge(rule)
         self._show_rules()
         self._show_used_by()
         self._changed()
@@ -797,8 +845,12 @@ class FolderRulesDialog(QDialog):
     def _run_test(self) -> None:
         """List the files the selected rule would match right now."""
         ruleset, rule = self.current, self.current_rule
-        self._latest["test"] = self._latest.get("test", 0) + 1  # drop an answer about another rule
+        self._stop("test")  # it was about another rule, or about this one before it changed
+        if self.lst_test.currentItem():
+            self._tested = self.lst_test.currentItem().data(_PATH)
         self.lst_test.clear()
+        reads = rule is not None and needs_text(rule, self.draft["tags"])
+        self.box_read.setVisible(reads)
         if rule is None:
             self.lbl_test.setText("Add a rule to see which files it matches." if ruleset else "")
             return
@@ -810,9 +862,9 @@ class FolderRulesDialog(QDialog):
             return
         alone = copy.deepcopy({**ruleset, "unmatched": "leave", "rules": [{**rule, "enabled": True}]})
         document = copy.deepcopy(self.draft)
-        self.lbl_test.setText("Checking the folder...")
+        self.lbl_test.setText("Checking the folder..." + (" Reading scans can take a while." if reads else ""))
 
-        def work(cancelled: Callable[[], bool]) -> tuple[int, int, list[tuple[str, str, str]]]:
+        def work(cancelled: Callable[[], bool]) -> tuple[int, int, list[_Tested]]:
             plan = self.service.preview(alone, document, redo=True, cancel=cancelled)
             marked: dict[str, list[Any]] = {"✓": [], "?": [], "": []}
             for item in plan.files:
@@ -825,26 +877,48 @@ class FolderRulesDialog(QDialog):
                     break
                 name = os.path.relpath(item.path, ruleset["folder"])
                 result = "; ".join(describe_step(step, ruleset["folder"]) for step in item.steps) or item.message
+                answers, read = [], None
                 try:
-                    answers = explain(plan.ruleset["rules"][0], FileFacts(item.path, ruleset["folder"]), datetime.now())
+                    # The rule itself read every scan it needs. Explaining it mustn't read the others.
+                    # The reason a scan can't be read isn't kept, so asking for it means trying again.
+                    facts = FileFacts(item.path, ruleset["folder"], pages=rule["pages"], cancel=cancelled,
+                                      only_known=mark != "?")
+                    answers = explain(plan.ruleset["rules"][0], facts, datetime.now())
+                    read = facts.file_text if reads else None
+                except Uncertain as exc:
+                    read = str(exc)
                 except OSError:
-                    answers = []
-                rows.append((f"{name}\n    {result}" if mark else name, mark,
-                             "\n".join(f"{_ANSWERS[answer]}: {text}" for text, answer in answers)))
+                    pass
+                rows.append(_Tested(item.path, f"{name}\n    {result}" if mark else name, mark,
+                                    "\n".join(f"{_ANSWERS[answer]}: {text}" for text, answer in answers), read))
             return len(marked["✓"]), len(plan.files), rows
 
         self._start("test", work, self._show_test)
 
-    def _show_test(self, result: tuple[int, int, list[tuple[str, str, str]]]) -> None:
+    def _show_test(self, result: tuple[int, int, list[_Tested]]) -> None:
         hits, total, rows = result
         self.lbl_test.setText(f"Matches {hits} of {total} files in the folder" if total else "The folder has no files.")
         self.lst_test.clear()
-        for text, mark, tip in rows:
-            item = QListWidgetItem((f"{mark} " if mark else "    ") + text)
-            item.setToolTip(tip)
-            if not mark:
+        for row in rows:
+            item = QListWidgetItem((f"{row.mark} " if row.mark else "    ") + row.text)
+            item.setToolTip(row.tip)
+            item.setData(_PATH, row.path)
+            item.setData(_READ, row.read)
+            if not row.mark:
                 item.setForeground(self.palette().placeholderText())
             self.lst_test.addItem(item)
+        if rows and not self.box_read.isHidden():
+            self.lst_test.setCurrentRow(next((n for n, row in enumerate(rows) if row.path == self._tested), 0))
+
+    def _show_read(self, item: QListWidgetItem | None, _before: Any = None) -> None:
+        """Show what was read from the selected file, and whether it came from a scan."""
+        read = item.data(_READ) if item else None
+        self.txt_read.setPlainText(read.text[:TEXT_SHOWN] if isinstance(read, FileText) else "")
+        if isinstance(read, FileText):
+            name = os.path.basename(item.data(_PATH))
+            source = f"Read from a scan: {name}" if read.scan else f"Text stored in {name}"
+            read = source if read.text.strip() else f"No text found in {name}"
+        self.lbl_read.setText(read or "Select a file to see its text.")
 
     # Preview ------------------------------------------------------------------
     def _tab_changed(self, index: int) -> None:
@@ -1345,12 +1419,21 @@ class FolderRulesDialog(QDialog):
         if not self.dirty and self._stored() not in (None, self._base):
             self.discard()
             self.say("")
+        elif not event.spontaneous():  # closing the window stopped these
+            self._test_timer.start()
+            self._tab_changed(self.tabs.currentIndex())
         super().showEvent(event)
 
-    def done(self, code: int) -> None:
+    def _leave(self) -> None:
         self.keep_draft()
+        self._test_timer.stop()
+        self._stop("test")
+        self._stop("preview")
+
+    def done(self, code: int) -> None:
+        self._leave()
         super().done(code)
 
     def closeEvent(self, event) -> None:
-        self.keep_draft()
+        self._leave()
         super().closeEvent(event)

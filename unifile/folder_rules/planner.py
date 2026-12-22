@@ -20,6 +20,7 @@ from unifile.folder_rules.model import Problem, folder_problem, rule_fingerprint
 from unifile.folder_rules.shared import written_out
 from unifile.folder_rules.tokens import Expander, MissingValue, Uncertain, fill_counter, has_counter
 from unifile.ignore import IgnoreFilter
+from unifile.ocr import OcrStopped
 from unifile.walker import Skipped, Walk, every_file
 
 MAX_PATH = 259
@@ -120,7 +121,8 @@ class Planner:
     """Work out every step for the files of one rule set."""
 
     def __init__(self, ruleset: dict[str, Any], tags: list[dict[str, str]], *,
-                 handled: dict[str, set[tuple[str, int, int]]] | None = None, now: datetime | None = None):
+                 handled: dict[str, set[tuple[str, int, int]]] | None = None, now: datetime | None = None,
+                 cancel: Callable[[], bool] | None = None):
         from unifile.cli_scan import _effective_categories
         from unifile.files import _build_ext_map
 
@@ -128,6 +130,7 @@ class Planner:
         self.root = os.path.normpath(ruleset["folder"])
         self.handled = handled or {}
         self.now = now or datetime.now()
+        self.cancel = cancel
         self.categories = _effective_categories(Path(self.root))
         self._ext_map = _build_ext_map(self.categories)
         self.expander = Expander(tags, self.category, self.now)
@@ -163,7 +166,7 @@ class Planner:
                 return plan
         reserved_before = set(self._reserved)
         try:
-            _FileWalk(self, plan, FileFacts(path, self.root, info)).walk()
+            _FileWalk(self, plan, FileFacts(path, self.root, info, cancel=self.cancel)).walk()
         except (_Blocked, MissingValue) as exc:
             plan.status, plan.message, plan.steps = "blocked", str(exc), []
             if isinstance(exc, _DriveAway):
@@ -230,6 +233,7 @@ class _FileWalk:
         plan, ruleset = self.plan, self.planner.ruleset
         claimed = False
         for rule, key in self.planner.rules:
+            self.facts.pages = rule["pages"]
             try:
                 if not rule_matches(rule, self.facts, self.planner.now):
                     continue
@@ -391,7 +395,7 @@ def plan_folder(ruleset: dict[str, Any], tags: list[dict[str, str]], *, activity
         return result
     handled = activity.handled(ruleset["id"]) if activity and not redo else {}
     before = activity.baseline(ruleset["id"]) if activity and ruleset["new_only"] and not redo else {}
-    planner = Planner(ruleset, tags, handled=handled, now=now)
+    planner = Planner(ruleset, tags, handled=handled, now=now, cancel=cancel)
     for path, info in files:
         if cancel and cancel():
             break
@@ -399,5 +403,8 @@ def plan_folder(ruleset: dict[str, Any], tags: list[dict[str, str]], *, activity
             result.files.append(FilePlan(path, info.st_size, info.st_mtime_ns, "handled",
                                          "It was here before watching started."))
         else:
-            result.files.append(planner.plan_file(path, info))
+            try:
+                result.files.append(planner.plan_file(path, info))
+            except OcrStopped:
+                break
     return result

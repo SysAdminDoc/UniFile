@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -28,24 +29,33 @@ from unifile.folder_rules.facts import KINDS
 from unifile.folder_rules.model import ACTIONS, CLASH_ACTIONS, CLASH_MODES, MATCH_MODES
 from unifile.folder_rules.shared import LIST_OPS
 from unifile.folder_rules.tokens import TOKENS
+from unifile.ocr import MAX_PAGES
 
 _HINTS = {"size": "10 MB", "number": "1920", "date": "2026-12-31"}
 
 
-class _Combo(QComboBox):
-    """A combo box that scrolling past can't change by accident."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.setMinimumContentsLength(7)  # the longest label must not set the width of the whole editor
+class _Steady:
+    """Makes a field that scrolling past can't change by accident."""
 
     def wheelEvent(self, event) -> None:
         if self.hasFocus():
             super().wheelEvent(event)
         else:
             event.ignore()
+
+
+class _Spin(_Steady, QSpinBox):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+
+class _Combo(_Steady, QComboBox):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(7)  # the longest label must not set the width of the whole editor
 
 
 def combo(items: dict[str, str], name: str) -> QComboBox:
@@ -366,6 +376,7 @@ class RuleEditor(QWidget):
         self._section(layout, "conditions", "Add condition", {"field": "name", "op": "contains", "value": ""})
         layout.addWidget(self._heading("Except when", theme))
         self._section(layout, "except", "Add exception", {"field": "name", "op": "contains", "value": ""})
+        layout.addWidget(self._build_pages())
         layout.addWidget(self._heading("Do this, in order", theme))
         self._section(layout, "actions", "Add action", {"type": "move", "folder": "", "clash": "number"})
 
@@ -378,6 +389,22 @@ class RuleEditor(QWidget):
         self.problems.setStyleSheet(f"color: {theme['danger_fg']};")
         layout.addWidget(self.problems)
         layout.addStretch(1)
+
+    def _build_pages(self) -> QWidget:
+        self.box_pages = QWidget()
+        row = QHBoxLayout(self.box_pages)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(QLabel("To find text, read at most"))
+        self.pages = _Spin()
+        self.pages.setRange(1, MAX_PAGES)
+        self.pages.setAccessibleName("Most pages to read")
+        self.pages.setAccessibleDescription("How many pages of a PDF or a scan this rule reads to find text")
+        self.pages.setToolTip("Scans take about a second a page. A total is only used when the whole document was read.")
+        self.pages.valueChanged.connect(self._edited)
+        row.addWidget(self.pages)
+        row.addWidget(QLabel("pages of a PDF or a scan"))
+        row.addStretch(1)
+        return self.box_pages
 
     @staticmethod
     def _heading(text: str, theme: dict[str, str]) -> QLabel:
@@ -434,6 +461,7 @@ class RuleEditor(QWidget):
         self.name.setText(rule["name"])
         choose(self.match, rule["match"])
         self.keep_going.setChecked(rule["continue"])
+        self.pages.setValue(rule["pages"])
         for part in self.rows:
             for widget in list(self.rows[part]):
                 self._remove(part, widget)
@@ -445,7 +473,11 @@ class RuleEditor(QWidget):
         self.problems.setText("\n".join(messages))
         self.problems.setVisible(bool(messages))
 
+    def show_pages(self, shown: bool) -> None:
+        """Offer the page limit only to a rule that looks at the text in files."""
+        self.box_pages.setVisible(shown)
+
     def data(self) -> dict[str, Any]:
         return {**self._rule, "name": self.name.text(), "match": self.match.currentData(),
-                "continue": self.keep_going.isChecked(),
+                "continue": self.keep_going.isChecked(), "pages": self.pages.value(),
                 **{part: [row.data() for row in rows] for part, rows in self.rows.items()}}

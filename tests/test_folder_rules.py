@@ -598,7 +598,7 @@ def test_a_rule_file_from_before_loads_unchanged(box):
            "tags": [{"name": "show", "source": "{name}", "find": "(x)", "replace": r"\1"}]}
     Path(box.service.store.path).write_text(json.dumps(old), encoding="utf-8")
     document = box.service.document()
-    assert document == {**old, "sets": [{**ruleset, "limit": 25}], "lists": [], "folders": []}
+    assert document == {**old, "sets": [{**ruleset, "limit": 25, "rules": [{**rule_row, "pages": 3}]}], "lists": [], "folders": []}
     # What was handled is remembered by this value, so it may never change for an old rule.
     assert model.rule_fingerprint(shared.written_out(document["sets"][0], document)["rules"][0]) == "5d3bf8b3e7ba82d9"
     assert model.rule_problems(rule_row, document["tags"], document) == []

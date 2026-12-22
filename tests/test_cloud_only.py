@@ -20,6 +20,7 @@ from unifile import (
     files,
     metadata,
     natural_rules,
+    ocr,
     ocr_indexer,
     ollama,
     photos,
@@ -200,21 +201,26 @@ class Reader:
         return lambda path, *_a, **_kw: open(path, "rb").read()
 
 
-def test_the_optional_readers_do_not_download_either(cloud, tmp_path, monkeypatch):
+def test_the_optional_readers_do_not_download_either(cloud, scans, tmp_path, monkeypatch):
     monkeypatch.setattr(photos, "HAS_CV2", True)
     monkeypatch.setattr(photos, "_cv2", Reader(), raising=False)
     assert photos._compute_blur_score(cloud / NAMES[0]) == -1.0
-    for probe, answer in (("_probe_tesseract", True), ("_probe_easyocr", False)):
-        monkeypatch.setattr(ocr_indexer.OcrWorker, probe, lambda _self, answer=answer: answer)
-    monkeypatch.setitem(sys.modules, "pytesseract", Reader())
     monkeypatch.setitem(sys.modules, "pdfminer.high_level", types.SimpleNamespace(extract_text=Reader().read))
     library = TagLibrary(str(tmp_path / "library"))
     library.open()
+    results = []
     try:
-        ocr_indexer.OcrWorker([(1, cloud / NAMES[0]), (2, cloud / "invoice.pdf")], library).run()
+        library.add_entries_bulk([cloud / NAMES[0], cloud / "invoice.pdf"])
+        worker = ocr_indexer.OcrWorker(library)
+        worker.ended.connect(results.append)
+        worker.run()
     finally:
         library.close()
-    assert not cloud.asked_for
+    assert results[0].in_cloud == 2
+    for name in (NAMES[0], "invoice.pdf"):
+        with pytest.raises(ocr.OcrError, match="only in the cloud"):
+            ocr.file_text(cloud / name)
+    assert not cloud.asked_for and not scans.read_pages
 
 
 def test_the_phone_page_and_the_tag_library_do_not_download(cloud, tmp_path, qtbot):

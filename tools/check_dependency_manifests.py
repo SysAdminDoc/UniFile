@@ -39,17 +39,16 @@ PARSER_MINIMUMS = {
     "pyyaml": "6.0.3",
     "pyacoustid": "1.3.1",
     "musicbrainzngs": "0.7.1",
-    "pytesseract": "0.3.13",
-    "easyocr": "1.7.2",
     "pdfminer-six": "20260107",
     "pypdfium2": "5.12.1",
-    "pdf2image": "1.17.0",
+    "rapidocr": "3.10.1",
+    "winrt-windows-media-ocr": "4!10.0.28000.3231",
     "isbnlib2": "3.11.7",
 }
 REQUIRED_EXTRA_PACKAGES = {
     "full": set(PARSER_MINIMUMS),
     "media": {"mutagen", "pyacoustid", "musicbrainzngs"},
-    "ocr": {"pytesseract", "easyocr", "pdfminer-six", "pypdfium2", "pdf2image"},
+    "ocr": {"winrt-windows-media-ocr", "rapidocr", "pdfminer-six", "pypdfium2"},
 }
 
 

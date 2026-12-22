@@ -4768,22 +4768,12 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         dlg.exec()
 
     def _open_ocr_indexer(self):
-        from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QVBoxLayout
-
-        from unifile.ocr_indexer import OcrSettingsPanel
-        dlg = QDialog(self)
-        dlg.setWindowTitle("OCR Indexer")
-        dlg.setMinimumWidth(420)
-        dlg.setStyleSheet(get_active_stylesheet())
-        lay = QVBoxLayout(dlg)
-        panel = OcrSettingsPanel(parent=dlg)
-        if hasattr(self, '_tag_panel') and self._tag_panel._lib.is_open:
-            panel._lib = self._tag_panel._lib
-        lay.addWidget(panel)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        bb.rejected.connect(dlg.reject)
-        lay.addWidget(bb)
+        from unifile.ocr_indexer import OcrDialog
+        panel = getattr(self, '_tag_panel', None)
+        dlg = OcrDialog(panel.library if panel else None, parent=self)
         dlg.exec()
+        if dlg.changed:
+            panel._on_entry_selection_changed()  # the preview shows what was read
 
     # Theme methods are provided by ThemeMixin (theme_mixin.py)
 

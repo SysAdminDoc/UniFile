@@ -78,6 +78,8 @@ def frozen_app(tmp_path):
     app = tmp_path / "UniFile"
     (app / "_internal" / "cv2").mkdir(parents=True)
     (app / "_internal" / "cv2" / "cv2.pyd").write_bytes(b"MZ")
+    (app / "_internal" / "winrt" / "windows" / "media" / "ocr").mkdir(parents=True)
+    (app / "_internal" / "winrt" / "windows" / "media" / "ocr" / "_table.pywinrt").write_bytes(b"table")
     (app / "licenses").mkdir()
     (app / "licenses" / "GPL-3.0.txt").write_text("GPL", encoding="utf-8")
     return app
@@ -85,7 +87,8 @@ def frozen_app(tmp_path):
 
 def test_bundle_check_accepts_a_clean_app(frozen_app):
     module = _load_module(ROOT / "tools" / "smoke_pyinstaller_build.py", "smoke_contents_clean_test")
-    module.check_contents(frozen_app, {"isbnlib", "puremagic.main", "pypdfium2.raw", "win32com.client", "unifile.media.av"})
+    module.check_contents(frozen_app, {"isbnlib", "puremagic.main", "pypdfium2.raw", "win32com.client", "winrt.runtime",
+                                      "unifile.media.av"})
 
 
 @pytest.mark.parametrize(("spoil", "message"), [
@@ -94,16 +97,17 @@ def test_bundle_check_accepts_a_clean_app(frozen_app):
     (lambda app: (app / "_internal" / "cv2" / "opencv_videoio_ffmpeg4130_64.dll").write_bytes(b"MZ"), "is FFmpeg"),
     (lambda app: (app / "_internal" / "cv2" / "cv2.pyd").write_bytes(b"MZ" + bytes(500) + b"UPX0"), "packed with UPX"),
     (lambda app: (app / "licenses" / "GPL-3.0.txt").unlink(), "licenses folder is missing"),
-    (lambda app: (app / "_internal" / "torchvision").mkdir(), "EasyOCR can't load"),
+    (lambda app: (app / "_internal" / "torch").mkdir(), "torch should not be bundled"),
+    (lambda app: (app / "_internal/winrt/windows/media/ocr/_table.pywinrt").unlink(), "scans can't be read"),
 ])
 def test_bundle_check_refuses(frozen_app, spoil, message):
     module = _load_module(ROOT / "tools" / "smoke_pyinstaller_build.py", "smoke_contents_refuse_test")
     spoil(frozen_app)
     with pytest.raises(RuntimeError, match=message):
-        module.check_contents(frozen_app, {"isbnlib", "puremagic", "pypdfium2", "win32com"})
+        module.check_contents(frozen_app, {"isbnlib", "puremagic", "pypdfium2", "win32com", "winrt"})
 
 
 def test_bundle_check_looks_at_packed_modules(frozen_app):
     module = _load_module(ROOT / "tools" / "smoke_pyinstaller_build.py", "smoke_contents_modules_test")
-    with pytest.raises(RuntimeError, match="isbnlib is missing; win32com is missing; hypothesis should not be bundled"):
+    with pytest.raises(RuntimeError, match="isbnlib is missing; win32com is missing; winrt is missing; hypothesis should not be bundled"):
         module.check_contents(frozen_app, {"puremagic", "pypdfium2", "hypothesis.core"})

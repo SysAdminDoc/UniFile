@@ -19,13 +19,10 @@ SAME_LICENSE_AS = {"reverse-geocoder": "py7zr"}
 LICENSE_TEXTS = {"tokenizers": APACHE}
 # PyPI has only the built files of these, so this is where their source code is.
 SOURCE_CODE = {
-    "easyocr": "https://github.com/JaidedAI/EasyOCR/tree/v{version}",
     "onnxruntime": "https://github.com/microsoft/onnxruntime/tree/v{version}",
     "psd-tools": "https://github.com/psd-tools/psd-tools/tree/v{version}",
     "pyqt6-qt6": "https://download.qt.io/official_releases/qt/{minor}/{version}/",
     "pywin32": "https://github.com/mhammond/pywin32/tree/b{version}",
-    "torch": "https://github.com/pytorch/pytorch/tree/v{version}",
-    "torchvision": "https://github.com/pytorch/vision/tree/v{version}",
 }
 # Parts that come inside a package or Python and aren't named in its license: files, name, license, link, text.
 PARTS = [

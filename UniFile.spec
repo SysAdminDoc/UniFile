@@ -28,8 +28,6 @@ a = Analysis(
         *collect_submodules('unifile'),
         *collect_submodules('babelfish.converters'),
         *collect_submodules('isbnlib'),
-        # EasyOCR can't load without it, and PyInstaller's hook only knows its old name.
-        'torchvision._C_stable',
     ],
     hookspath=[],
     hooksconfig={},
