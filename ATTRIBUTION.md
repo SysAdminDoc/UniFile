@@ -8,7 +8,7 @@ was followed and no source was copied.
 |---------|---------|-------------------|
 | [TagStudio](https://github.com/TagStudioDev/TagStudio) | GPL-3.0 | Inspiration for tag library data model (hierarchical tags, aliases, entry fields, color coding). UniFile's implementation in `unifile/tagging/` is a clean-room re-implementation. |
 | [FileOrganizer](https://github.com/SysAdminDoc/FileOrganizer) | MIT | Same author. Upstream foundation: 7-level classification pipeline, Ollama integration, PyQt6 GUI scaffolding, 384+ categories. |
-| [Local-File-Organizer](https://github.com/QiuYannnn/Local-File-Organizer) | MIT | Inspiration for the Nexa SDK vision backend (`unifile/nexa_backend.py`). |
+| [Local-File-Organizer](https://github.com/QiuYannnn/Local-File-Organizer) | MIT | Inspiration for sorting files with local vision models. |
 | [classifier](https://github.com/bhrigu123/classifier) | MIT | `.classifier.conf` extension-to-category file format compatibility in `unifile/files.py:import_classifier_config()`. |
 | [mnamer](https://github.com/jkwill87/mnamer) | MIT | Media provider abstraction + `guessit` filename parsing in `unifile/media/providers.py`. |
 | [RoboBasket](https://www.robobasket.com/) | Proprietary | The idea behind Folder Rules (`unifile/folder_rules/`): folders with ordered rules, watching, a preview, custom tags, an activity log and saved layouts. Based on its public website only. |

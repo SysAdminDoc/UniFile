@@ -54,6 +54,7 @@ from PyQt6.QtWidgets import (
 
 from unifile import __version__
 from unifile.accessibility import ensure_accessible_metadata
+from unifile.ai_status_mixin import AIStatusMixin
 from unifile.apply_mixin import ApplyMixin
 from unifile.cache import (
     cache_clear,
@@ -151,14 +152,13 @@ from unifile.widgets import (
 )
 from unifile.window_controllers import WindowControllers
 from unifile.workers import (
-    OllamaSetupWorker,
     format_size,
 )
 from unifile.xmp_writer import write_sidecar as xmp_write_sidecar
 
 
 class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
-              TrayMixin, WatchMixin, FolderRulesMixin, DialogsMixin, QMainWindow):
+              TrayMixin, WatchMixin, FolderRulesMixin, AIStatusMixin, DialogsMixin, QMainWindow):
     OP_AEP   = 0
     OP_CAT   = 1
     OP_SMART = 2   # Categorize + rename from project files (combined)
@@ -215,7 +215,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self._update_check_worker = None
         self._update_banner = None
         self._right_col = None
-        self._ollama_ready = False
         self._command_palette = None
         self._library_store = LibraryProfileStore()
         self._controllers = WindowControllers(self)
@@ -249,8 +248,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self._saved_refresh_timer.timeout.connect(self._refresh_scheduled_saved_searches)
         self._saved_refresh_timer.start()
 
-        # Check Ollama availability without installing binaries or pulling models.
-        self._start_ollama_setup()
+        self._start_ai_checks()
 
     # ═══ DRAG & DROP ═══════════════════════════════════════════════════════════
     def dragEnterEvent(self, event: QDragEnterEvent):
@@ -382,54 +380,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.settings.setValue("type_filter", self.cmb_type_filter.currentText())
 
     # ═══ OLLAMA READINESS CHECK ═══════════════════════════════════════════════
-    def _start_ollama_setup(self):
-        """Launch background Ollama readiness check on app start."""
-        self._log("Ollama LLM: checking local setup...")
-        s = load_ollama_settings()
-        self._ollama_worker = OllamaSetupWorker(s['model'], s['url'])
-        self._ollama_worker.log.connect(self._log)
-        self._ollama_worker.status.connect(self._on_ollama_status)
-        self._ollama_worker.finished.connect(self._on_ollama_ready)
-        self._worker_controller.start("ollama", self._ollama_worker)
-
-    def _on_ollama_status(self, msg):
-        self.lbl_llm_status.setText(msg)
-        color = '#4ade80' if 'ready' in msg.lower() or ':' in msg and 'failed' not in msg.lower() \
-                else '#ef4444' if 'failed' in msg.lower() else '#f59e0b'
-        self.lbl_llm_status.setStyleSheet(f"color: {color}; font-size: 11px;")
-        if hasattr(self, 'lbl_workspace_ai'):
-            state = "AI READY" if color == '#4ade80' else "AI UNAVAILABLE" if color == '#ef4444' else "AI CHECKING"
-            bg = get_active_theme()['selection'] if color != '#ef4444' else '#3b1f24'
-            border = get_active_theme()['border'] if color != '#ef4444' else '#6b2737'
-            self.lbl_workspace_ai.setText(state)
-            self.lbl_workspace_ai.setStyleSheet(
-                f"background: {bg}; color: {color}; border: 1px solid {border}; "
-                "border-radius: 999px; padding: 4px 10px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px;"
-            )
-        if hasattr(self, 'lbl_workspace_meta'):
-            self._refresh_workspace_copy()
-
-    def _on_ollama_ready(self, success):
-        self._ollama_ready = success
-        _t = get_active_theme()
-        if success:
-            s = load_ollama_settings()
-            self.lbl_llm_status.setText(f"LLM: {s['model']}")
-            self.lbl_llm_status.setStyleSheet(f"color: {_t['green']}; font-size: 11px;")
-            self.lbl_ollama.setText("● Ollama")
-            self.lbl_ollama.setStyleSheet(f"color: {_t['green']}; font-size: 11px; font-family: monospace;")
-            self.lbl_ollama.setToolTip(f"Connected — model: {s['model']}")
-            self._log("Ollama LLM: ready")
-        else:
-            self.lbl_llm_status.setText("LLM: unavailable")
-            self.lbl_llm_status.setStyleSheet("color: #ef4444; font-size: 11px;")
-            self.lbl_ollama.setText("● Ollama")
-            self.lbl_ollama.setStyleSheet("color: #ef4444; font-size: 11px; font-family: monospace;")
-            self.lbl_ollama.setToolTip("Ollama not available — rule-based engine will be used")
-            self._log("Ollama LLM: not available (rule-based engine will be used)")
-        if hasattr(self, 'lbl_workspace_meta'):
-            self._refresh_workspace_copy()
-
     # ═══ BUILD UI ═════════════════════════════════════════════════════════════
 
     def _build_ui(self):
@@ -689,9 +639,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self._llm_w = llm_w
         llm_lay = QHBoxLayout(llm_w)
         llm_lay.setContentsMargins(14, 0, 14, 0)
-        self.lbl_llm_status = QLabel("LLM: checking...")
-        self.lbl_llm_status.setStyleSheet(
-            "color: #f59e0b; font-size: 10px; background: transparent;")
+        self.lbl_llm_status = QLabel()
         llm_lay.addWidget(self.lbl_llm_status)
         sb_lay.addWidget(llm_w)
 
@@ -994,11 +942,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         )
         intro_top.addWidget(self.lbl_workspace_section)
         intro_top.addStretch()
-        self.lbl_workspace_ai = QLabel("AI CHECKING")
-        self.lbl_workspace_ai.setStyleSheet(
-            f"background: {_t['selection']}; color: #f59e0b; border: 1px solid {_t['border']}; "
-            "border-radius: 999px; padding: 4px 10px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px;"
-        )
+        self.lbl_workspace_ai = QLabel()
         intro_top.addWidget(self.lbl_workspace_ai)
         intro_lay.addLayout(intro_top)
 
@@ -1763,9 +1707,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.lbl_statusbar.setStyleSheet(f"color: {_t['muted']}; font-size: 11px; font-family: monospace;")
         s_lay.addWidget(self.lbl_statusbar)
         s_lay.addStretch()
-        self.lbl_ollama = QLabel("AI optional")
-        self.lbl_ollama.setStyleSheet(f"color: {_t['muted']}; font-size: 11px; font-family: monospace;")
-        self.lbl_ollama.setToolTip("Checking Ollama status...")
+        self.lbl_ollama = QLabel()
         s_lay.addWidget(self.lbl_ollama)
         self.lbl_prog = self.lbl_statusbar   # backward-compat alias
         right_col.addWidget(status)
@@ -1790,7 +1732,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.setTabOrder(self.sld_conf, self.tbl)
 
         self._mode_labels = [self.cmb_op.itemText(i) for i in range(self.cmb_op.count())]
-        self._refresh_workspace_copy()
+        self._show_ai_state()
         self._library_switch_ready = True
         self._activate_library(self._active_library_profile, initial=True)
 
@@ -1872,11 +1814,10 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             return
         copy = self._mode_presentation(self.cmb_op.currentIndex())
         profile_name = self.cmb_profile.currentText() if hasattr(self, 'cmb_profile') else get_active_profile_name()
-        ai_status = "AI ready" if getattr(self, '_ollama_ready', False) else "AI optional"
         self.lbl_workspace_title.setText(copy["title"])
         self.lbl_workspace_desc.setText(copy["desc"])
         self.lbl_workspace_meta.setText(
-            f"Profile: {profile_name}  •  {copy['meta']}  •  {ai_status}"
+            f"Profile: {profile_name}  •  {copy['meta']}  •  {self._ai_badge}"
         )
         if hasattr(self, 'lbl_action_hint'):
             self.lbl_action_hint.setText(copy["hint"])

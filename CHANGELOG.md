@@ -26,9 +26,14 @@ All notable changes to UniFile will be documented in this file.
 - The portable ZIP is about half the size, 325 MB instead of 627 MB.
 - The packaged Windows app is under GPL v3 because it contains PyQt6. The source code is still MIT. The ZIP has a `licenses` folder with the license of everything inside it.
 - The ZIP's checksum file has the same name as the ZIP, with `.sha256` at the end.
+- The Ollama status is checked every 30 seconds while the window is open, also for Ollama in Docker or on another PC. Setting up Ollama and downloading a model only happen when you ask for it.
 - With Docker, only UniFile and the computer it runs on can reach Ollama. Set `OLLAMA_BIND=0.0.0.0` if you want to share it. The Ollama version is fixed too, so it won't change by itself.
 
+### Removed
+- The Nexa SDK backend. The package it needs changed and it could no longer load a model. If you had it turned on, UniFile tells you once and uses Ollama.
+
 ### Fixed
+- The main window said "AI Ready" when Ollama was off or had no model. It shows the real state now, with what to do about it.
 - Scanning a folder turned its HEIC and WebP photos into JPGs, deleted the originals and overwrote any JPG with the same name. Scans don't change files any more, and the two settings behind it are gone.
 - `--dry-run` really moved folders in the Categorize and Smart Rename modes. It moves nothing in any mode now and prints what would go where. The files stay in the list, so you can still apply them.
 - Moving several files with the same name into one folder kept only one of them. All of them are kept now, with a number added to the name. This affected Move to folder in the duplicate finder and scripts that move files.

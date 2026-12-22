@@ -32,34 +32,6 @@ def test_bootstrap_installs_only_when_opted_in(monkeypatch):
     assert calls == [[sys.executable, "-m", "pip", "install", "PyQt6>=6.5", "-q"]]
 
 
-def test_ollama_setup_worker_does_not_install_by_default(monkeypatch):
-    import unifile.workers as workers
-
-    calls = []
-    worker = workers.OllamaSetupWorker(model="qwen2.5:7b", url="http://localhost:11434")
-    monkeypatch.setattr(workers, "_find_ollama_binary", lambda: "")
-    monkeypatch.setattr(worker, "_install_ollama", lambda: calls.append("install") or True)
-
-    worker._setup()
-
-    assert calls == []
-
-
-def test_ollama_setup_worker_does_not_pull_by_default(monkeypatch):
-    import unifile.workers as workers
-
-    calls = []
-    worker = workers.OllamaSetupWorker(model="qwen2.5:7b", url="http://localhost:11434")
-    monkeypatch.setattr(workers, "_find_ollama_binary", lambda: "ollama")
-    monkeypatch.setattr(workers, "_is_ollama_server_running", lambda _url: True)
-    monkeypatch.setattr(workers, "_ollama_has_model", lambda _model, _url: False)
-    monkeypatch.setattr(worker, "_pull_model", lambda _binary: calls.append("pull") or True)
-
-    worker._setup()
-
-    assert calls == []
-
-
 def test_scan_files_llm_worker_does_not_auto_pull_missing_model(monkeypatch, tmp_path):
     import unifile.workers as workers
 

@@ -84,7 +84,7 @@ def _bootstrap():
         'PyYAML>=6.0.3', 'tomli-w>=1.2.0',
         'pyacoustid>=1.3.1', 'musicbrainzngs>=0.7.1', 'pytesseract>=0.3.13',
         'easyocr>=1.7.2', 'pdfminer.six>=20260107', 'pypdfium2>=5.12.1',
-        'pdf2image>=1.17.0', 'cmake', 'dlib', 'face_recognition', 'nexaai',
+        'pdf2image>=1.17.0', 'cmake', 'dlib', 'face_recognition',
         'isbnlib2>=3.11.7',
     ]
     if sys.platform == 'win32':

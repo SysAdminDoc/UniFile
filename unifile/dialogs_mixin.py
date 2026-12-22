@@ -188,6 +188,7 @@ class DialogsMixin:
         dlg = OllamaSettingsDialog(self)
         if dlg.exec():
             self._log(f"Ollama settings saved: {dlg.settings['url']} / {dlg.settings['model']}")
+            self._check_ai()
 
     def _open_ai_providers(self):
         from unifile.dialogs.advanced_settings import AIProviderSettingsDialog

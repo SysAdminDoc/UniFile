@@ -176,27 +176,12 @@ Saved media, AI-provider, Envato, AcoustID, and OpenSubtitles credentials are st
 
 For format-level metadata work, select a file, open **Tools → Batch Metadata Editor**, and choose **Inspect Raw Metadata**. The inspector enumerates EXIF, XMP sidecar, ID3, mutagen audio, and PDF fields, lets you edit writable values in a proposed-value column, and requires an explicit preview before applying. JPEG/TIFF EXIF, ID3, mutagen, and PDF writes are atomic and backed up for undo; XMP changes remain non-destructive adjacent `.xmp` sidecars.
 
-### Nexa SDK Backend
-
-A second local AI backend you can use instead of Ollama:
-
-| Feature | Description |
-|---------|-------------|
-| LLaVA Vision | Image understanding and description via LLaVA v1.6 |
-| Llama 3.2 Text | Text summarization and classification via Llama 3.2 3B |
-| One-Click Switch | Toggle between Ollama and Nexa in Settings |
-| Image Classification | Vision model describes images, text model classifies |
-| File Content Analysis | Reads text files and generates summaries for classification |
-| Model Catalog | 5 pre-configured model options for vision and text |
-
-Enable in **Settings > Ollama LLM > Alternative Backend: Nexa SDK**. Requires `pip install nexaai`.
-
 ### AI Classification
 
 | Feature | Description |
 |---------|-------------|
 | Ollama LLM | Local AI-powered category + name inference via Ollama |
-| Explicit Ollama Setup | Checks local Ollama/model readiness and points to Settings/manual setup when missing |
+| Ollama Status | Shows whether Ollama is on and has your model, checked every 30 seconds, with what to do when it isn't |
 | 384+ Built-in Categories | Covers design, video, audio, print, web, 3D, photography |
 | 7-Level Pipeline | Extension > Keyword > Fuzzy > Metadata > Composition > Context > LLM |
 | Multiple Profiles | Design Assets, Book Library, PC Files, Photo Library, and custom profiles |
@@ -388,7 +373,6 @@ unifile/
 ├── duplicates.py        # Duplicate detection engine
 ├── widgets.py           # Custom Qt widgets (charts, map, preview)
 ├── main_window.py       # Main application window (UniFile class)
-├── nexa_backend.py      # Nexa SDK AI backend (LLaVA + Llama 3.2)
 ├── scan_mixin.py        # Scan pipeline + auto-tag integration
 ├── apply_mixin.py       # Apply/move operations
 ├── tagging/

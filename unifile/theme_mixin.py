@@ -326,9 +326,8 @@ class ThemeMixin:
         if hasattr(self, 'lbl_statusbar'):
             self.lbl_statusbar.setStyleSheet(
                 f"color: {t['muted']}; font-size: 11px; font-family: monospace;")
-        if hasattr(self, 'lbl_ollama') and not self._ollama_ready:
-            self.lbl_ollama.setStyleSheet(
-                f"color: {t['muted']}; font-size: 11px; font-family: monospace;")
+        if hasattr(self, 'lbl_ollama'):
+            self._show_ai_state()
 
         # ── Grid Scroll ──────────────────────────────────────────────────
         if hasattr(self, 'grid_scroll'):

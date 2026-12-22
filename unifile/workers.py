@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from PyQt6.QtCore import QMutex, QObject, QRunnable, QThread, pyqtSignal
 
@@ -77,12 +78,6 @@ from unifile.naming import (
     _extract_name_hints,
     _is_id_only_folder,
 )
-from unifile.network import request_bytes
-from unifile.nexa_backend import (
-    is_nexa_available,
-    load_nexa_settings,
-    nexa_classify_folder,
-)
 from unifile.ollama import (
     _EVIDENCE_CONFIDENCE_THRESHOLD,
     ModelRouter,
@@ -106,6 +101,7 @@ from unifile.ollama import (
     ollama_classify_batch,
     ollama_classify_folder,
     ollama_classify_vision_batch,
+    ollama_state,
     ollama_test_connection,
 )
 from unifile.photos import (
@@ -304,10 +300,7 @@ def _new_scan_throttle(log_cb):
 
 
 def _get_ai_backend() -> str:
-    """Return 'nexa', 'providers', or 'ollama' based on configuration."""
-    nexa_settings = load_nexa_settings()
-    if nexa_settings.get('enabled') and is_nexa_available():
-        return 'nexa'
+    """Return 'providers' or 'ollama' based on configuration."""
     from unifile.ai_providers import load_providers
     providers = load_providers()
     has_non_ollama = any(
@@ -323,11 +316,7 @@ def _ai_classify_folder(folder_name: str, folder_path: str = None,
                          log_cb=None) -> dict:
     """Route folder classification to the active AI backend."""
     backend = _get_ai_backend()
-    if backend == 'nexa':
-        return nexa_classify_folder(folder_name, folder_path,
-                                     settings=load_nexa_settings(),
-                                     log_cb=log_cb)
-    elif backend == 'providers':
+    if backend == 'providers':
         from unifile.ai_providers import classify_folder_via_chain
         return classify_folder_via_chain(folder_name, folder_path,
                                          log_cb=log_cb)
@@ -1088,210 +1077,40 @@ class ScanLLMWorker(QThread):
 
 
 
-# ── Ollama Readiness Worker ───────────────────────────────────────────────────
-class OllamaSetupWorker(QThread):
-    """Background worker that checks Ollama readiness.
+# ── Ollama Check Worker ───────────────────────────────────────────────────────
+class OllamaCheckWorker(QThread):
+    """Ask once whether Ollama is on and has the chosen model.
 
-    Installing Ollama, starting the server, and pulling models are opt-in so
-    app startup never downloads software or mutates local model state.
+    It never installs, starts or downloads anything.
     """
-    log = pyqtSignal(str)
-    status = pyqtSignal(str)  # short status for UI label
-    finished = pyqtSignal(bool)  # True = ready, False = setup failed
+    checked = pyqtSignal(str, str, str)  # state, badge text, what to do about it
 
-    def __init__(self, model: str = None, url: str = None,
-                 install_missing: bool = False, start_server: bool = False,
-                 pull_missing: bool = False):
+    def __init__(self, url: str, model: str):
         super().__init__()
-        s = load_ollama_settings()
-        self.model = model or s['model']
-        self.url = url or s['url']
-        self.install_missing = install_missing
-        self.start_server = start_server
-        self.pull_missing = pull_missing
+        self.url = url
+        self.model = model
 
     def run(self):
-        try:
-            self._setup()
-        except Exception as e:
-            self.log.emit(f"  Ollama setup error: {e}")
-            self.status.emit("LLM: setup failed")
-            self.finished.emit(False)
+        self.checked.emit(*self.look())
 
-    def _setup(self):
-        import time
-
-        # ── Step 1: Check if Ollama binary exists ──
-        binary = _find_ollama_binary()
-        if binary:
-            self.log.emit(f"  Ollama found: {binary}")
+    def look(self) -> tuple[str, str, str]:
+        state = ollama_state(self.url, self.model)
+        if state == 'ready':
+            return state, "AI ready", f"Ollama is on, using {self.model}."
+        if state == 'no_model':
+            return state, "AI model missing", (
+                f"Ollama is on, but it doesn't have {self.model}. Download it in Tools > Ollama LLM, "
+                f"or run: ollama pull {self.model}")
+        here = (urlsplit(self.url).hostname or '') in ('localhost', '127.0.0.1', '::1')
+        if here and not _find_ollama_binary():
+            tip = "Ollama isn't installed. Get it from ollama.com and start it."
+        elif here:
+            tip = "Ollama isn't running. Start the Ollama app, or run: ollama serve"
         else:
-            if not self.install_missing:
-                self.log.emit("  Ollama not found. Install it manually from https://ollama.com")
-                self.status.emit("LLM: setup needed")
-                self.finished.emit(False)
-                return
-            self.log.emit("  Ollama not found; installing by explicit request...")
-            self.status.emit("LLM: installing Ollama...")
-            if not self._install_ollama():
-                self.status.emit("LLM: install failed")
-                self.finished.emit(False)
-                return
-            binary = _find_ollama_binary()
-            if not binary:
-                self.log.emit("  ERROR: Ollama installed but binary not found in PATH")
-                self.status.emit("LLM: not in PATH")
-                self.finished.emit(False)
-                return
-            self.log.emit(f"  Ollama installed: {binary}")
-
-        # ── Step 2: Ensure Ollama server is running ──
-        if _is_ollama_server_running(self.url):
-            self.log.emit("  Ollama server is running")
-        else:
-            if not self.start_server:
-                self.log.emit("  Ollama server is not running. Start it manually: ollama serve")
-                self.status.emit("LLM: offline")
-                self.finished.emit(False)
-                return
-            self.log.emit("  Starting Ollama server by explicit request...")
-            self.status.emit("LLM: starting server...")
-            self._start_server(binary)
-            # Wait for server to come up (up to 15 seconds)
-            for i in range(30):
-                time.sleep(0.5)
-                if _is_ollama_server_running(self.url):
-                    break
-            if _is_ollama_server_running(self.url):
-                self.log.emit("  Ollama server started")
-            else:
-                self.log.emit("  WARNING: Ollama server did not start within 15s")
-                self.log.emit("  You may need to start it manually: ollama serve")
-                self.status.emit("LLM: server not responding")
-                self.finished.emit(False)
-                return
-
-        # ── Step 3: Check if model is pulled ──
-        if _ollama_has_model(self.model, self.url):
-            self.log.emit(f"  Model ready: {self.model}")
-            self.status.emit(f"LLM: {self.model}")
-            self.finished.emit(True)
-            return
-
-        if not self.pull_missing:
-            self.log.emit(f"  Model '{self.model}' is not installed.")
-            self.log.emit(f"  Download it in Settings > Ollama LLM or run: ollama pull {self.model}")
-            self.status.emit("LLM: model missing")
-            self.finished.emit(False)
-            return
-
-        # ── Step 4: Pull the model ──
-        self.log.emit(f"  Pulling model by explicit request: {self.model} (this may take several minutes)...")
-        self.status.emit(f"LLM: pulling {self.model}...")
-        if self._pull_model(binary):
-            self.log.emit(f"  Model ready: {self.model}")
-            self.status.emit(f"LLM: {self.model}")
-            self.finished.emit(True)
-        else:
-            self.log.emit("  WARNING: Model pull may have failed. Check: ollama list")
-            self.status.emit("LLM: pull failed")
-            self.finished.emit(False)
-
-    def _install_ollama(self) -> bool:
-        """Install Ollama. Returns True on success."""
-        try:
-            if sys.platform == 'win32':
-                return self._install_windows()
-            else:
-                return self._install_unix()
-        except Exception as e:
-            self.log.emit(f"  Install error: {e}")
-            return False
-
-    def _install_windows(self) -> bool:
-        """Download and silently install Ollama on Windows."""
-        installer_url = "https://ollama.com/download/OllamaSetup.exe"
-        installer_path = os.path.join(os.environ.get('TEMP', '.'), 'OllamaSetup.exe')
-        self.log.emit("  Downloading Ollama installer...")
-        try:
-            installer = request_bytes(
-                installer_url,
-                timeout=120,
-                max_bytes=100 * 1024 * 1024,
-                allowed_hosts={"ollama.com"},
-                provider="ollama-installer",
-            )
-            Path(installer_path).write_bytes(installer.content)
-        except Exception as e:
-            self.log.emit(f"  Download failed: {e}")
-            return False
-        self.log.emit("  Running installer (silent)...")
-        try:
-            # /VERYSILENT = no UI, /SUPPRESSMSGBOXES = no dialogs
-            result = subprocess.run(
-                [installer_path, '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'],
-                timeout=300, capture_output=True)
-            return result.returncode == 0
-        except subprocess.TimeoutExpired:
-            self.log.emit("  Installer timed out (5 min)")
-            return False
-        except Exception as e:
-            self.log.emit(f"  Installer failed: {e}")
-            return False
-        finally:
-            try: os.remove(installer_path)
-            except OSError: pass
-
-    def _install_unix(self) -> bool:
-        """Install Ollama on Linux/macOS via official script."""
-        self.log.emit("  Running: curl -fsSL https://ollama.com/install.sh | sh")
-        try:
-            result = subprocess.run(
-                ['bash', '-c', 'curl -fsSL https://ollama.com/install.sh | sh'],
-                timeout=120, capture_output=True, text=True)
-            if result.returncode == 0:
-                return True
-            self.log.emit(f"  Install script output: {result.stderr[-200:]}")
-            return False
-        except FileNotFoundError:
-            self.log.emit("  curl or bash not found")
-            return False
-        except Exception as e:
-            self.log.emit(f"  Install failed: {e}")
-            return False
-
-    def _start_server(self, binary: str):
-        """Start Ollama server in background."""
-        try:
-            if sys.platform == 'win32':
-                # On Windows, 'ollama serve' or just launching ollama starts the server
-                subprocess.Popen(
-                    [binary, 'serve'],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
-            else:
-                subprocess.Popen(
-                    [binary, 'serve'],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    start_new_session=True)
-        except Exception as e:
-            self.log.emit(f"  Failed to start server: {e}")
-
-    def _pull_model(self, binary: str) -> bool:
-        """Pull a model using the ollama CLI. Returns True on success."""
-        try:
-            result = subprocess.run(
-                [binary, 'pull', self.model],
-                timeout=600,  # 10 min max for model download
-                capture_output=True, text=True)
-            return result.returncode == 0
-        except subprocess.TimeoutExpired:
-            self.log.emit("  Model pull timed out (10 min)")
-            return False
-        except Exception as e:
-            self.log.emit(f"  Model pull error: {e}")
-            return False
-
+            tip = f"Ollama doesn't answer at {self.url}. Start it there, or change the address in Tools > Ollama LLM."
+        if _get_ai_backend() == 'providers':
+            return state, "Ollama off", f"{tip} Folders still go to your other AI provider."
+        return state, "AI off", f"{tip} Until then, UniFile sorts by its rules."
 
 
 # ── Apply Workers ──────────────────────────────────────────────────────────────

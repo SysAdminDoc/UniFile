@@ -4,9 +4,11 @@ import io
 import json
 import os
 import re
+import socket
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from unifile.bootstrap import HAS_PILLOW
 
@@ -1461,6 +1463,7 @@ def _ollama_pull_model(model: str, url: str = None, log_cb=None) -> bool:
         proc = subprocess.Popen(
             [binary, 'pull', model],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
         last_pct = ''
         for raw_line in proc.stdout:
@@ -1524,18 +1527,25 @@ def _is_ollama_server_running(url: str = None) -> bool:
         return False
 
 
+def ollama_state(url: str, model: str) -> str:
+    """'ready', 'no_model', or 'off' when nothing usable answers. One short request."""
+    try:
+        # Windows keeps trying a closed port for seconds. This worker is waited for when the window closes.
+        address = urlsplit(url)
+        here = address.hostname in ('localhost', '127.0.0.1', '::1')
+        port = address.port or (443 if address.scheme == 'https' else 80)
+        socket.create_connection((address.hostname, port), timeout=0.3 if here else 2).close()
+        data = request_json(f"{url}/api/tags", timeout=3, provider="ollama", allow_local=True)
+        models = [m['name'] for m in data.get('models') or []]
+    except Exception:
+        return 'off'
+    # Exact match: "qwen3.5:9b" in models, or untagged "qwen3.5" matches "qwen3.5:latest"
+    return 'ready' if any(m == model or m.startswith(model + ':') for m in models) else 'no_model'
+
+
 def _ollama_has_model(model: str, url: str = None) -> bool:
     """Check if a specific model is already pulled (exact match)."""
-    url = url or load_ollama_settings()['url']
-    try:
-        data = request_json(
-            f"{url}/api/tags", timeout=5, provider="ollama", allow_local=True,
-        )
-        models = [m['name'] for m in data.get('models', [])]
-        # Exact match: "qwen3.5:9b" in models, or untagged "qwen3.5" matches "qwen3.5:latest"
-        return model in models or any(m.startswith(model + ':') or m == model for m in models)
-    except Exception:
-        return False
+    return ollama_state(url or load_ollama_settings()['url'], model) == 'ready'
 
 
 def _ollama_list_models_detailed(url: str = None) -> list:
