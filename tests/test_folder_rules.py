@@ -631,6 +631,14 @@ SHOP = "Oak Tools Inc\n1 Low St\n"
     ("26/03/17\nTotal 5.00", "could be March 26, 2017 or March 17, 2026"),
     (SHOP + "March 3, 2026\nMarch 9, 2026", "more than one date: March 3, 2026 and March 9, 2026"),
     (SHOP + "Date: March 3, 2026\nDate: March 9, 2026\nDate: May 1, 2026", "March 3, 2026, March 9, 2026 and May 1, 2026"),
+    ("KIOSCO EL SOL\nFecha 03/04/2026\nTotal $ 4500,00", "03/04/2026 could be"),
+    ("Harbor Books\nToronto, ON M5V 2T6\nDate: 03/04/2026\nTotal $45.00", "03/04/2026 could be"),
+    (SHOP + "Date: 03/04/2026\nTotal $45.00\nVAT not included", "03/04/2026 could be"),
+    ("RAMEN YA\n25/11/24 12:10\nTotal ¥1,200", "could be November 25, 2024 or November 24, 2025"),
+    (SHOP + "April 28, 2026\nAutoPay date: May 12, 2026", "more than one date"),
+    (SHOP + "April 28, 2026\nDUPLICATE\nPrint date: 05/20/2026", "more than one date"),
+    (SHOP + "April 28, 2026\nPolicy start date: June 1, 2026", "more than one date"),
+    (SHOP + "April 28, 2026\nPayment date May 12, 2026", "more than one date"),
     (SHOP + "Invoice No Date Due Date\n1001 03/04/2026 04/03/2026\nTotal $5.00", "isn't clear which is which"),
 ])
 def test_uncertain_document_date(text, problem):
@@ -646,6 +654,10 @@ def test_uncertain_document_date(text, problem):
     ("Invoice no    Date    Due\n1001    03/14/2026    04/14/2026", "2026-03-14"),
     ("Lieferdatum entspricht Rechnungsdatum: 12.03.2026", "2026-03-12"),
     ("Order date 03/01/2026\nDate 03/14/2026", "2026-03-14"),
+    ("MAPLE CAFE\nDATE/TIME: 25/11/24 14:32:10\nTotal $45.00", "2025-11-24"),
+    ("Purchased 28 April 2026\nDate: 12 June 2026 7:30 PM\nVenue: Hall", "2026-04-28"),
+    ("Print date: 05/20/2026", "2026-05-20"), ("Date of birth 03/14/1980\nReg 2 Date 03/14/2026", "2026-03-14"),
+    ("Qty 3 May 24\n1 SET 24 pcs\n2 MARS 24 g\n1 SET 24 $45.00", None), ("3 May 24", "2024-05-03"),
     ("Payment due 03/14/2026", None), ("31/02/2026", None), ("Tel. 01.02.26.53.00", None), ("INV-2026-03-04-001", None),
 ])
 def test_document_date_among_other_dates(text, expected):
@@ -660,6 +672,13 @@ def test_document_date_among_other_dates(text, expected):
     ("We spent $20 on paint and $35.50 on brushes.", "no amount that's marked as the total"),
     ("$50.00\n$4.00\n$54.00\nSubtotal\nTax\nTotal", "no amount that's marked as the total"),
     ("Deposit $200.00", "no amount that's marked as the total"),
+    ("Total R1 234.56", "more than one amount"), ("Total 1 234.56 CHF", "more than one amount"),
+    ("Total 1, 234.56", "more than one amount"), ("Total $45 99", "more than one amount"),
+    ("Amount 1,200.00\nA late fee of $25.00 applies after 30 days.", "no amount that's marked"),
+    ("Total due today $0.00\nTotal after trial $9.99", "no amount that's marked"),
+    ("Total fees $3.00", "no amount that's marked"),
+    ("New balance $950.00\nTotal fees $0.00\nAmount due $35.00", "more than one total: 35.00 and 950.00"),
+    ("Total $80.00\nAmount due $95.00", "more than one total"), ("Total $80.00\nAmount due $35.00", "more than one total"),
 ])
 def test_uncertain_amount(text, problem):
     found = read_receipt(text).amount
@@ -674,7 +693,14 @@ def test_uncertain_amount(text, problem):
     ("Total\n$10.00\n$5.00\nSubtotal\n$15.00\nTotal\n$16.20", "16.20"),
     ("Total tax $3.00\nTotal savings $2.00\nTotal $9.00", "9"),
     ("Total $20.00\nAmount due $0.00", "20"), ("Gesamt 1.250 €", "1250"), ("Total CHF 45.-", "45"), ("Total ($12.34)", "-12.34"),
-    ("Total 1 234,50 kr", "1234.50"), ("Total 5", None), ("Total 19%", None),
+    ("Last bill total $84.12\nTotal payments received $84.12\nCurrent charges $97.40\nAmount due $97.40", "97.40"),
+    ("MILK 3.99\nCOLGATE TOTAL 4.99\nFAGE TOTAL 0% 5.99\nBALANCE 14.97", "14.97"),
+    ("Amount due by 03/28/2026 $97.40\nTotal with late fee $102.27", "97.40"),
+    ("Total miles 45.20\nAmount due $30.28", "30.28"), ("Total des paiements 50,00 €\nSolde dû 70,00 €", "70"),
+    ("Total $500.00\nLess advance $200.00\nAmount due $300.00", "500"),
+    ("Total $54.00\nAmount paid $60.00\nChange $6.00", "54"), ("Total $45⁹⁹", "45.99"), ("Total $45.00¹", "45"),
+    ("03/04/2026 Total 3 items $14.31", "14.31"), ("Gift card balance $25.00\nTotal $10.00", "10"),
+    ("Total 1 234,50 kr", "1234.50"), ("Total 5", None), ("Total 19%", None), ("Total weight 12.50 lbs", None),
 ])
 def test_amount_among_other_amounts(text, expected):
     found = read_receipt(text).amount

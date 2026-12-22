@@ -56,7 +56,7 @@ _MONTH_DAY = re.compile(r"(?<![a-z])" + _MONTH + r"\.?[\s-]*(\d{1,2})(?:st|nd|rd
 
 _ISSUED = re.compile(
     r"\b(?:(?:invoice|receipt|bill|billing|issue|transaction|purchase|sale|statement|document) date"
-    r"|date (?:of )?(?:invoice|receipt|issue|issued|purchase|sale|transaction)|issued|invoiced on|tax point"
+    r"|date (?:of )?(?:invoice|receipt|issue|issued|purchase|sale|transaction)|issued|invoiced on|purchased|tax point"
     r"|(?:rechnungs|beleg|ausstellungs|kauf)datum|rechnung vom"
     r"|date (?:de )?(?:la )?(?:facture|facturation|vente)|date d'(?:emission|achat)|facture du|emise? le"
     r"|fecha (?:de )?(?:la )?(?:factura|emision|expedicion|compra)"
@@ -70,8 +70,18 @@ _OTHER_DATE = re.compile(
     r"|(?:verval|lever)\w*|vencimento|validade)\b")
 _ORDERED = re.compile(r"\b(?:order\w*|paid|payment|booking|reservation|bestell\w*|bezahlt|zahlung\w*|commande|paye"
                       r"|pedido|pagado|pago|ordine|pagato|besteld\w*|betaald|encomenda)\b")
-_DATED = re.compile(r"\b(?:dated?|datum|fecha|data)\b")
-_RANGE = re.compile(r"\s*(?:-|to|through|until|bis|au|al|a|ate|tot|t/m)\s*")
+# Only by itself: an "AutoPay date" or a "print date" is some other date.
+_DATED = re.compile(r"(?:^|[^a-z\s]\s*)(?:dated?|datum|fecha|data)\b\W*(?:(?:and |y |et |und |e |en )?"
+                    r"(?:time|hora|heure|uhrzeit|ora|tijd)\b)?\W*$")
+_ANY_DATE = re.compile(r"\b(?:dated?|datum|fecha|data)\b")
+# "1 set 24 pcs" and "qty 3 may 24" aren't dates.
+_MONTHS_OR_WORDS = {"may", "mars", "mar", "set", "out", "ago", "gen", "mag"}
+_COUNTED = re.compile(r"\b(?:qty|quantity|menge|anzahl|cant|qte|x)\W*$")
+_COUNTS = re.compile(r"\s*(?:(?:g|gr|kg|mg|ml|cl|l|oz|lbs?|pcs?|pieces|ct|pk|packs?|stk|st|x|inch|in|cm|mm)\b"
+                     r"|[$€£]?\s?\d+[.,]\d\d\b)")
+_UNTIL = r"\s*(?:-|to|through|until|bis|au|al|a|ate|tot|t/m)\s*"
+_RANGE = re.compile(_UNTIL)
+_FROM = re.compile(rf"(?:{_MONTH}\.?\s*\d{{1,2}}|\d{{1,2}}\.?\s*{_MONTH}\.?){_UNTIL}$")  # "Apr 22 - May 22, 2026"
 
 _DAY_FIRST = re.compile(r"[€£]|\br\$|\b(?:eur|gbp|chf|sek|nok|dkk|pln|czk|brl|vat|mwst|ust|tva|iva|btw|moms)\b"
                         r"|rechnung|quittung|facture|factura|fattura|factuur|fatura")
@@ -79,7 +89,10 @@ _MONTH_FIRST = re.compile(r"\bsales tax\b")
 _US_ADDRESS = re.compile(
     r"\b(?:A[KLRZ]|C[AOT]|D[CE]|FL|GA|HI|I[ADLN]|K[SY]|LA|M[ADEINOST]|N[CDEHJMVY]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[AT]"
     r"|W[AIVY])\.?,? +\d{5}(?:-\d{4})?\b")
-_OTHER_DOLLARS = re.compile(r"\b(?:gst|hst|pst|qst|abn|cad|aud|nzd|sgd|hkd|mxn)\b|\b(?:ca|a|nz|s|hk|mx)\$")
+_DOLLARS = re.compile(r"(?<![a-z])\$")
+_OTHER_DOLLARS = re.compile(
+    r"\b(?:gst|hst|pst|qst|abn|cad|aud|nzd|sgd|hkd|mxn|fecha|recibo|boleta|efectivo|gracias|hora|folio|rfc|cuit|rut)\b"
+    r"|\b(?:ca|a|nz|s|hk|mx)\$|\b[a-z]\d[a-z] ?\d[a-z]\d\b|\b(?:nsw|vic|qld|tas) \d{4}\b")
 
 _CODES = r"(?<![a-z])(?:usd|euro?|gbp|chf|cad|aud|nzd|jpy|sek|nok|dkk|pln|czk|huf|inr|sgd|hkd|mxn|brl|zar|kr|kc(?!\d)|zł)(?![a-z])\.?"
 _CURRENCY = r"(?:(?:\b(?:us|ca|a|nz|hk|r|s|mx))?\$|[€£¥₹]|" + _CODES + ")"
@@ -96,12 +109,23 @@ _GRAND_TOTAL = re.compile(
 _TOTAL = re.compile(r"\b(?:totale?|totaal|summe|gesamt)\b")
 _TO_PAY = re.compile(
     r"\b(?:(?:amount|total|balance) (?:now )?(?:due|paid|payable|to pay)|amount charged|balance|paid|zu zahlen|zahlbetrag"
+    r"|solde(?: (?:du|a payer))?|saldo"
     r"|bezahlt|(?:total|net) a payer|(?:total )?a pagar|(?:totale )?da pagare|te betalen)\b")
 _NOT_TOTAL = re.compile(
     r"\bsub-? ?total\w*|\bsubtotaal|\bsous-? ?total|\bzwischensumme|\b(?:item|line|unit|page|running) total"
     r"|\bht\b|\bhors tax|\be[xk][ck]l\w*|\bbefore\b|\bnett?o?\b(?! a payer)|\bimponibile|\bbase\b|\bohne\b|\bsav(?:ed|ings?)\b"
     r"|\bdiscounts?\b|\brabatt|\bremise|\bdescuento|\bsconto|\bkorting|\bdesconto|\bshipping|\bpostage|\bversand|\bchange\b"
-    r"|\bcash\b|\btendered|\bdeposit|\bprevious|\bpoints\b|\bhours\b|\brefund")
+    r"|\bcash\b|\btendered|\bdeposit|\bprevious|\bpoints\b|\bhours\b|\brefund|\blate (?:fee|charge|payment)")
+_CHANGE = re.compile(r"\b(?:change|ruckgeld|rendu|monnaie|cambio|resto|wisselgeld|troco)\b")
+# The words that can stand next to "total" without making it the total of something else.
+_PLAIN = frozenset("""
+    the of for in to and by your this is now today new current outstanding remaining final order sale sales purchase invoice receipt bill transaction fuel
+    amount amt price value sum gross charged charge payment pay due paid payable card credit debit visa mastercard amex
+    paypal via euros dollars der die das den zu zum zur von und betrag rechnung bestellung de la le les du des et montant
+    facture commande achat ticket carte el los y importe factura compra venta pedido tarjeta il lo di del della e importo
+    fattura ordine carta van het te en bedrag factuur bestelling do da valor fatura final finale general generale global
+""".split())
+_ITEMS = re.compile(r"\b\d+ (?:items?|articles?|artikel|art|articulos?|articoli|itens|pcs|stk)\b")
 _TIP = re.compile(r"\b(?:tip|gratuity|trinkgeld|pourboire|propina|mancia|fooi|gorjeta)\b")
 _TAX = re.compile(r"\b(?:\w*tax(?:es)?|vat|mwst|ust|tva|iva|btw|gst|hst|pst|qst|moms)\b|" + _TIP.pattern)
 _INCLUDED = re.compile(r"\b(?:inc|in[ck]l\w*|ttc|compri[st]\w*|compres\w*|after|with|mit)\b")
@@ -136,8 +160,15 @@ _BRANCH = re.compile(r"[\s,-]*(?:(?:store|shop|branch|location|filiale|magasin|t
 _WORD = re.compile(r"[^\W\d_]{2,}")
 
 
+_SMALL = re.compile("[⁰¹²³⁴-⁹]+")
+_SMALL_CENTS = re.compile(r"(?<=\d)(?<![.,]\d\d)(?<![.,]\d)([⁰¹²³⁴-⁹]{2})(?![⁰¹²³⁴-⁹])")
+
+
 def _fold(text: str) -> str:
     """Put text in the plain form the patterns expect."""
+    # "$45⁹⁹" is a price with small cents. Any other small number is a footnote.
+    text = _SMALL_CENTS.sub(lambda match: "." + unicodedata.normalize("NFKD", match[1]), text)
+    text = _SMALL.sub(" ", text)
     text = "".join(char for char in unicodedata.normalize("NFKD", text) if not unicodedata.combining(char))
     text = re.sub(r"[‘’ʼ`´]", "'", re.sub(r"[‐-―−]", "-", text.casefold()))
     return re.sub(r"[.]{2,}|_{2,}", "  ", text)
@@ -237,6 +268,9 @@ def _find_days(text: str, line: int) -> list[_Day]:
     for match in _YMD.finditer(text):
         add(match, (match[1], int(match[3]), int(match[4])))
     for match in _DAY_MONTH.finditer(text):
+        if len(match[3]) == 2 and match[2] in _MONTHS_OR_WORDS and (
+                _COUNTED.search(text, 0, match.start()) or _COUNTS.match(text, match.end())):
+            continue
         add(match, (match[3], _MONTHS[match[2]], int(match[1])))
     for match in _MONTH_DAY.finditer(text):
         add(match, (match[3].strip("'"), _MONTHS[match[1]], int(match[2])))
@@ -245,7 +279,7 @@ def _find_days(text: str, line: int) -> list[_Day]:
         readings = [(year, second, first), (year, first, second)]  # the day first, then the month first
         shown = first > 12 if match[2] != "." and (first > 12) != (second > 12) else None
         this_year = date.today().year % 100
-        if len(year) == 2 and this_year - 3 <= first <= this_year and this_year - int(year) > 3:
+        if len(year) == 2 and this_year - 3 <= first <= this_year:
             readings.append((f"20{first}", second, int(year)))  # 26/03/17 can start with the year
             shown = None
         add(match, *readings, day_first=shown)
@@ -260,21 +294,24 @@ def _day_first(days: list[_Day], text: str) -> bool | None:
     folded = _fold(text)
     day_first = _DAY_FIRST.search(folded) is not None
     month_first = (_MONTH_FIRST.search(folded) is not None or _US_ADDRESS.search(text) is not None
-                   or "$" in folded and not day_first and not _OTHER_DOLLARS.search(folded))
+                   or _DOLLARS.search(folded) is not None and not _OTHER_DOLLARS.search(folded))
     return day_first if day_first != month_first else None
 
 
 def _date_label(phrase: str) -> int:
-    """Rank what a phrase says about the date after it. Low is good, 0 says nothing, and -1 is another date."""
+    """Rank what a phrase says about the date after it. Low is good, 0 says nothing, and -1 is another date.
+
+    4 is a label that doesn't settle it, so that date counts no more than one without a label.
+    """
     issued = list(_ISSUED.finditer(phrase))
     other = list(_OTHER_DATE.finditer(phrase))
     if issued and (not other or issued[-1].end() > other[-1].end()):
         return 1
     if other:
         return -1
-    if _ORDERED.search(phrase):
-        return 3
-    return 2 if _DATED.search(phrase) else 0
+    if _DATED.search(phrase):
+        return 2
+    return 4 if _ORDERED.search(phrase) or _ANY_DATE.search(phrase) else 0
 
 
 def _columns(text: str) -> list[str]:
@@ -290,6 +327,8 @@ def _rank_days(lines: list[_Line], number: int) -> None:
         before = line.text[end:day.start]
         if index and _RANGE.fullmatch(before):
             line.days[index - 1].rank = day.rank = -1  # a period, such as the month a bill is for
+        elif _FROM.search(before):
+            day.rank = -1
         elif _WORD.search(before):
             day.rank = _date_label(_columns(before)[-1])
         elif headings and (len(columns) > 1 or len(line.days) > 1 or not line.only_value):
@@ -351,6 +390,14 @@ def _number(text: str) -> Decimal:
     return Decimal(re.sub(r"[.,]", "", text))
 
 
+def _split_number(text: str, match: re.Match) -> bool:
+    """Return whether an amount may be part of a longer one, as in "1 234.56", "1, 234.56" and "45 99"."""
+    digits = match[4]
+    more_before = re.match(r"\d{3}(?!\d)", digits) and re.search(r"(?<![\d.,])\d{1,3}[.,']? $", text[:match.start(4)])
+    more_behind = digits.isdigit() and re.match(r" \d\d\s*$", text[match.end():])
+    return bool(more_before or more_behind)
+
+
 def _find_money(text: str) -> list[tuple[int, int, Decimal, bool]]:
     # What's in brackets explains the amount: "Total (incl. 19.00 VAT) 119.00".
     text = re.sub(r"\([^()]*[^\W\d_]{2}[^()]*\)", lambda match: " " * len(match.group()), text)
@@ -364,12 +411,29 @@ def _find_money(text: str) -> list[tuple[int, int, Decimal, bool]]:
         behind = text[match.end():]
         if minus or minus_too or text[:match.start()].endswith("(") and behind.startswith(")") or re.match(r"-(?!\d)", behind):
             value = -value
+        if _split_number(text, match):
+            found.append((match.start(), match.start(), value + 1000, marked))  # two readings, so it's never certain
         found.append((match.start(), match.end(), value, marked))
     return found
 
 
+def _is_plain(phrase: str) -> bool:
+    """Return whether nothing but usual words stands next to "total", unlike in "total weight" or "last bill total"."""
+    phrase = (_columns(phrase) or [phrase])[-1]
+    near = re.split(r"\d\S*", phrase)[-1]  # "03/04/2026 total" is about the total
+    if any(pattern.search(near) for pattern in (_GRAND_TOTAL, _TOTAL, _TO_PAY)):
+        phrase = near
+    for pattern in (_ITEMS, _GRAND_TOTAL, _TO_PAY, _TOTAL, _INCLUDED, _TAX, re.compile(_CODES)):
+        phrase = pattern.sub(" ", phrase)
+    return _PLAIN.issuperset(_WORD.findall(phrase))
+
+
 def _amount_label(phrase: str) -> str:
-    """Return what the amount after a phrase is: a grand total, a total, something to pay, another amount or unknown."""
+    """Return what the amount after a phrase is.
+
+    That's a grand total, a total, something to pay, another amount, "unsure" for a total
+    of something else, or nothing when the phrase doesn't say.
+    """
     totals = [match.start() for pattern in (_GRAND_TOTAL, _TOTAL, _TO_PAY) if (match := pattern.search(phrase))]
     tax = _TAX.search(phrase)
     included = _INCLUDED.search(phrase) is not None
@@ -377,6 +441,8 @@ def _amount_label(phrase: str) -> str:
         return "other"
     if not totals:
         return ""
+    if not _is_plain(phrase):
+        return "unsure"
     if _TO_PAY.search(phrase) and not _GRAND_TOTAL.search(phrase):
         return "pay"
     return "grand" if _GRAND_TOTAL.search(phrase) or included else "total"
@@ -386,6 +452,7 @@ def _amount(lines: list[_Line]) -> Found:
     by_label: dict[str, list[Decimal]] = {}
     unclear = False
     alone = set()
+    change = set()
     tip = False
     for number, line in enumerate(lines):
         end, groups = 0, []  # amounts with no words between them share the label in front
@@ -403,6 +470,8 @@ def _amount(lines: list[_Line]) -> Found:
                 before = _label_above(lines, number, _amount_label, lambda other: bool(other.money)) or ""
             label = _amount_label(before)
             tip = tip or _TIP.search(before) is not None and any(values)
+            if _CHANGE.search(before):
+                change.update(map(abs, values))
             values = list(dict.fromkeys(values))
             if len(values) > 1 and label in ("grand", "total", "pay"):
                 largest = max(values)  # net, tax and gross next to each other
@@ -411,15 +480,24 @@ def _amount(lines: list[_Line]) -> Found:
             by_label.setdefault(label, []).extend(values)
     if by_label.get("pay"):  # "Balance due 0.00" is on every receipt that's been paid
         by_label["pay"] = [value for value in by_label["pay"] if value] or by_label["pay"]
-    chosen = next((set(by_label[label]) for label in ("grand", "total", "pay") if label in by_label), None)
-    if chosen is None:
-        if not alone:
-            return Found()
-        if len(alone) == 1 and not alone.intersection(by_label.get("other", [])):
-            return Found(alone.pop())
+    label = next((label for label in ("grand", "total", "pay") if label in by_label), None)
+    unsure = set(by_label.get("unsure", []))
+    if label is None and not alone:
+        return Found()
+    if label is None and not unsure and len(alone) == 1 and alone.issuperset(by_label.get("", [])) \
+            and not alone.intersection(by_label.get("other", [])):
+        return Found(alone.pop())
+    chosen = set(by_label.get(label, []))
+    if label is None or label == "pay" and not any(chosen) and any(unsure):
         return Found(problem="The document has no amount that's marked as the total.")
     if tip:  # the total before the tip isn't what was paid
         chosen |= set(by_label.get("pay", []))
+    if len(chosen) == 1 and label != "pay":
+        [total] = chosen
+        others = {abs(value) for values in by_label.values() for value in values}
+        paid = {value for value in by_label.get("pay", []) if value and abs(value) != abs(total)}
+        if sum(paid) != total:  # paid in parts, or less what was paid before, or with change
+            chosen |= {value for value in paid if (total - value not in others if value < total else value - total not in change)}
     if len(chosen) > 1:
         return Found(problem="The document has more than one total: " + _listed(f"{value:.2f}" for value in sorted(chosen)) + ".")
     if unclear:
