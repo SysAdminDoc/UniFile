@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -633,7 +634,14 @@ class MediaLookupPanel(QWidget):
         action_row.addStretch()
         dp_lay.addLayout(action_row)
 
-        splitter.addWidget(self.detail_panel)
+        # The poster and every field below it need more height than a 1080p screen has.
+        detail_scroll = QScrollArea()
+        detail_scroll.setWidgetResizable(True)
+        detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        detail_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        detail_scroll.setWidget(self.detail_panel)
+        detail_scroll.setMinimumWidth(self.detail_panel.minimumSizeHint().width())
+        splitter.addWidget(detail_scroll)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
 
@@ -1418,7 +1426,7 @@ class MediaLookupPanel(QWidget):
     def apply_theme(self, theme: dict | None = None):
         t = theme or get_active_theme()
         self.header.setStyleSheet(
-            f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
+            f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
         )
         self.lbl_header_kicker.setStyleSheet(
             f"color: {t['accent']}; font-size: 10px; font-weight: 700; letter-spacing: 1.6px;"
@@ -1435,10 +1443,10 @@ class MediaLookupPanel(QWidget):
         )
         for panel in (self.search_bar, self.credentials_bar, self.results_panel, self.detail_panel):
             panel.setStyleSheet(
-                f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
+                f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
             )
         self.media_tools.setStyleSheet(
-            f"QFrame {{ background: {t['header_bg']}; border: 1px solid {t['border']}; border-radius: 12px; }}"
+            f".QFrame {{ background: {t['header_bg']}; border: 1px solid {t['border']}; border-radius: 12px; }}"
         )
         self.lbl_media_tools.setStyleSheet(
             f"color: {t['fg_bright']}; font-size: 12px; font-weight: 700;"

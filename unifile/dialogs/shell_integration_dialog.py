@@ -94,7 +94,7 @@ class ShellIntegrationDialog(QDialog):
     def _context_menu_section(self, t: dict) -> QFrame:
         frame = QFrame()
         frame.setStyleSheet(
-            f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
+            f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
             f"border-radius: 10px; }}"
         )
         lay = QVBoxLayout(frame)
@@ -119,7 +119,7 @@ class ShellIntegrationDialog(QDialog):
     def _sendto_section(self, t: dict) -> QFrame:
         frame = QFrame()
         frame.setStyleSheet(
-            f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
+            f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
             f"border-radius: 10px; }}"
         )
         lay = QVBoxLayout(frame)

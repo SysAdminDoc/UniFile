@@ -339,7 +339,7 @@ class ThemePickerDialog(QDialog):
         border = palette['accent'] if selected else palette['btn_bg']
         bg = palette['bg_alt'] if selected else palette['bg']
         card.setStyleSheet(
-            f"QFrame {{ background: {bg}; border: 2px solid {border}; "
+            f".QFrame {{ background: {bg}; border: 2px solid {border}; "
             f"border-radius: 12px; }}")
 
     def _theme_subtitle(self, name: str) -> str:

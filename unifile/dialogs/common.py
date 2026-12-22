@@ -8,7 +8,7 @@ def build_dialog_header(t: dict, kicker: str, title: str, description: str) -> Q
     frame = QFrame()
     frame.setProperty("class", "card")
     frame.setStyleSheet(
-        f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
+        f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
         f"border-radius: 16px; }}"
     )
     layout = QVBoxLayout(frame)

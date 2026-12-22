@@ -1054,7 +1054,7 @@ class ModelManagerDialog(QDialog):
         # ── Progress Panel (hidden) ───────────────────────────────────────────
         self.progress_frame = QFrame()
         self.progress_frame.setStyleSheet(
-            f"QFrame {{ background: {_t['header_bg']}; border: 1px solid {_t['border']}; border-radius: 6px; padding: 8px; }}"
+            f".QFrame {{ background: {_t['header_bg']}; border: 1px solid {_t['border']}; border-radius: 6px; padding: 8px; }}"
         )
         self.progress_frame.setVisible(False)
         pf_lay = QVBoxLayout(self.progress_frame)

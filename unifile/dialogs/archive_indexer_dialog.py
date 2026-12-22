@@ -68,7 +68,7 @@ class ArchiveIndexerDialog(QDialog):
         # ── Index section ─────────────────────────────────────────────────────
         idx_frame = QFrame()
         idx_frame.setStyleSheet(
-            f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
+            f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
             f"border-radius: 10px; }}"
         )
         idx_lay = QVBoxLayout(idx_frame)
@@ -118,7 +118,7 @@ class ArchiveIndexerDialog(QDialog):
         # ── Search section ────────────────────────────────────────────────────
         srch_frame = QFrame()
         srch_frame.setStyleSheet(
-            f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
+            f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; "
             f"border-radius: 10px; }}"
         )
         srch_lay = QVBoxLayout(srch_frame)

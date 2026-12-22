@@ -461,7 +461,7 @@ class VirtualLibraryPanel(QWidget):
     def apply_theme(self, theme: dict | None = None):
         t = theme or get_active_theme()
         self.header.setStyleSheet(
-            f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
+            f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
         )
         self.lbl_header_kicker.setStyleSheet(
             f"color: {t['accent']}; font-size: 10px; font-weight: 700; letter-spacing: 1.6px;"
@@ -476,7 +476,7 @@ class VirtualLibraryPanel(QWidget):
         )
         for panel in (self.dir_card, self.actions_card, self.search_card):
             panel.setStyleSheet(
-                f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
+                f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
             )
         for label in (self.lbl_source_section, self.lbl_actions_section, self.lbl_search_section):
             label.setStyleSheet(f"color: {t['fg_bright']}; font-size: 14px; font-weight: 700;")

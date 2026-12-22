@@ -609,7 +609,7 @@ class TagLibraryPanel(QWidget):
         """Build the file preview panel shown below the entry table."""
         panel = QFrame()
         panel.setStyleSheet(
-            f"QFrame {{ background: {_t['bg_alt']}; border-top: 1px solid {_t['btn_bg']}; }}")
+            f".QFrame {{ background: {_t['bg_alt']}; border-top: 1px solid {_t['btn_bg']}; }}")
 
         lay = QHBoxLayout(panel)
         lay.setContentsMargins(12, 8, 12, 8)
@@ -843,7 +843,7 @@ class TagLibraryPanel(QWidget):
     def apply_theme(self, theme: dict | None = None):
         t = theme or get_active_theme()
         self.header.setStyleSheet(
-            f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
+            f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
         )
         self.lbl_header_kicker.setStyleSheet(
             f"color: {t['accent']}; font-size: 10px; font-weight: 700; letter-spacing: 1.6px;"
@@ -860,7 +860,7 @@ class TagLibraryPanel(QWidget):
         )
         for panel in (self.tag_panel, self.entry_panel):
             panel.setStyleSheet(
-                f"QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
+                f".QFrame {{ background: {t['bg_alt']}; border: 1px solid {t['border']}; border-radius: 18px; }}"
             )
         self.lbl_tag_section.setStyleSheet(
             f"color: {t['fg_bright']}; font-size: 15px; font-weight: 700;"
@@ -881,7 +881,7 @@ class TagLibraryPanel(QWidget):
             f"color: {t['fg_bright']}; font-size: 13px; font-weight: 700;"
         )
         self.detail_bar.setStyleSheet(
-            f"QFrame {{ background: {t['header_bg']}; border: 1px solid {t['border']}; border-radius: 14px; }}"
+            f".QFrame {{ background: {t['header_bg']}; border: 1px solid {t['border']}; border-radius: 14px; }}"
         )
         self.lbl_assign.setStyleSheet(
             f"color: {t['muted']}; font-size: 11px; font-weight: 600;"
@@ -890,7 +890,7 @@ class TagLibraryPanel(QWidget):
             f"color: {t['muted']}; font-size: 11px;"
         )
         self._preview_widget.setStyleSheet(
-            f"QFrame {{ background: {t['header_bg']}; border: 1px solid {t['border']}; border-radius: 16px; }}"
+            f".QFrame {{ background: {t['header_bg']}; border: 1px solid {t['border']}; border-radius: 16px; }}"
         )
         if self.tbl_entries.selectionModel() and self.tbl_entries.selectionModel().selectedRows():
             self._on_entry_selection_changed()
