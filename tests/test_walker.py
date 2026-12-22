@@ -6,7 +6,19 @@ from collections import Counter
 
 import pytest
 
-from unifile import cleanup, cli_scan, cli_watch, config, convert_photos, natural_rules, walker, workers
+from unifile import (
+    books,
+    cleanup,
+    cli_scan,
+    cli_watch,
+    config,
+    convert_photos,
+    inbox,
+    natural_rules,
+    virtual_library,
+    walker,
+    workers,
+)
 from unifile.dialogs.duplicates import _DupScanWorker
 from unifile.file_health import FileHealthMonitor
 from unifile.folder_rules import model, planner
@@ -71,7 +83,7 @@ def command_line(root):
 
 def watching(root):
     daemon = cli_watch.WatchDaemon(root)
-    return list(daemon._seen), command_line(root)[1]
+    return list(daemon._seen), daemon.result([])["left_alone"]["counts"]
 
 
 def pc_files(root):
@@ -110,6 +122,29 @@ def plain_words(root):
     return list(natural_rules._iter_rule_files(str(root), skipped)), skipped.counts
 
 
+def ebooks(root):
+    result = books.scan_book_library(root)
+    return [book.path for book in result.books], result.left_alone["counts"]
+
+
+def the_inbox(root):
+    skipped = Skipped()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(inbox, "get_inbox_path", lambda: str(root))
+        patch.setattr(inbox, "is_inbox_enabled", lambda: True)
+        return inbox.iter_inbox_files(skipped=skipped), skipped.counts
+
+
+def overlay(root):
+    library, skipped = virtual_library.VirtualLibrary(), Skipped()
+    library.open(str(root))
+    try:
+        library.scan_directory(skipped=skipped)
+        return [row[0] for row in library._conn.execute("SELECT rel_path FROM files")], skipped.counts
+    finally:
+        library.close()
+
+
 def cleaner(scan, **options):
     def run(root):
         skipped = Skipped()
@@ -121,13 +156,14 @@ def cleaner(scan, **options):
 
 
 SCANS = [folder_rules, command_line, watching, pc_files, duplicates, health, photos, plain_words,
+         ebooks, the_inbox, overlay,
          cleaner(cleanup.scan_empty_folders), cleaner(cleanup.scan_empty_files), cleaner(cleanup.scan_temp_files),
          cleaner(cleanup.scan_broken_files, check_archives=False) if os.name != "nt" else
          cleaner(cleanup.scan_mismatched_extensions), cleaner(cleanup.scan_big_files, min_size_mb=0),
          cleaner(cleanup.scan_sweep)]
 
 
-SORT_BY_NAME = [command_line, watching, pc_files, plain_words]  # what's in the cloud counts as well
+SORT_BY_NAME = [command_line, watching, pc_files, plain_words, overlay]  # what's in the cloud counts as well
 
 
 @pytest.mark.parametrize("scan", SCANS, ids=lambda scan: scan.__name__)
@@ -315,3 +351,184 @@ def test_a_folder_is_never_offered_next_to_its_own_contents(qtbot, tmp_path, mon
         path.write_text(name)
     worker = workers.ScanFilesWorker(str(tmp_path), "", [], scan_depth=depth, include_files=files)
     assert sorted(path.relative_to(tmp_path).as_posix() for path, _ in worker._collect(tmp_path)) == expected
+
+
+def put(root, *names):
+    for name in names:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"something")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows has names it can list but not open")
+@pytest.mark.parametrize("name", ["notes.", "notes ", "n" * 200 + ".txt"], ids=["dot", "space", "long"])
+def test_a_folder_with_a_file_windows_cannot_open_is_not_empty(tmp_path, protect, name):
+    folder = tmp_path / "Invoices 2024" / ("d" * 60 if len(name) > 100 else "papers")
+    folder.mkdir(parents=True)
+    with open(f"\\\\?\\{folder}\\{name}", "wb") as f:
+        f.write(b"tax papers")
+    for scan in (cleanup.scan_empty_folders, cleanup.scan_sweep):
+        assert [item for item in scan(str(tmp_path)) if item.category == "empty_folder"] == []
+    if name[-1] in ". ":
+        walk = Walk(tmp_path)
+        assert list(walk) == [] and walk.skipped.counts == {"unreadable": 1}
+
+
+@pytest.mark.parametrize("remove", [
+    lambda items, tmp_path: cleanup.quarantine_items(items, recovery_dir=str(tmp_path / "recovery"))[:2],
+    lambda items, _tmp_path: cleanup.delete_items(items)[:2],
+    lambda items, _tmp_path: cleanup.delete_items(items, use_trash=False)[:2],
+], ids=["quarantine", "recycle", "delete"])
+def test_an_empty_folder_that_got_a_file_since_the_scan_stays(tmp_path, protect, history, monkeypatch, remove):
+    root = tmp_path / "root"
+    (root / "a" / "b").mkdir(parents=True)
+    items = cleanup.scan_empty_folders(str(root))
+    assert len(items) == 2
+    put(root, "a/b/late.txt")
+    monkeypatch.setattr("send2trash.send2trash", lambda path: pytest.fail(f"recycled {path}"))
+    monkeypatch.setattr(cleanup, "is_protected", lambda _path: False)
+    assert remove(items, tmp_path) == (0, 2)
+    assert (root / "a" / "b" / "late.txt").exists()
+
+
+def test_files_that_were_there_before_watching_stay_when_their_project_stops_being_one(tmp_path, protect, history):
+    root = tmp_path / "in"
+    put(root, "thesis/chapter.pdf", "thesis/package.json", "loose.pdf")
+    daemon = cli_watch.WatchDaemon(root, apply_rules=True, settle_seconds=0, poll_seconds=0.05)
+    assert daemon.run_once() == []
+    os.remove(root / "thesis" / "package.json")
+    put(root, "thesis/new.pdf")
+    events = daemon.run_once()
+    assert [os.path.basename(event["path"]) for event in events] == ["new.pdf"]
+    assert (root / "thesis" / "chapter.pdf").exists() and (root / "loose.pdf").exists()
+
+
+def test_a_file_that_leaves_and_comes_back_is_new_again(tmp_path, protect):
+    root = tmp_path / "in"
+    put(root, "a.pdf")
+    daemon = cli_watch.WatchDaemon(root, settle_seconds=0, poll_seconds=0.05)
+    os.rename(root / "a.pdf", tmp_path / "a.pdf")
+    assert daemon.run_once() == []
+    os.rename(tmp_path / "a.pdf", root / "a.pdf")
+    assert len(daemon.run_once()) == 1
+
+
+def test_watching_goes_on_when_the_folder_was_away_for_a_moment(tmp_path, protect, history):
+    root = tmp_path / "in"
+    put(root, "old.pdf")
+    daemon = cli_watch.WatchDaemon(root, apply_rules=True, settle_seconds=0, poll_seconds=0.05)
+    os.rename(root, tmp_path / "away")
+    events = daemon.poll_once() + daemon.poll_once()
+    assert [event["status"] for event in events] == ["waiting"]
+    assert daemon.result(events)["detected"] == 0
+    os.rename(tmp_path / "away", root)
+    assert daemon.run_once() == []
+    assert (root / "old.pdf").exists()
+
+
+def test_a_folder_holding_something_left_alone_is_not_offered_as_a_whole(tmp_path, protect):
+    root = tmp_path / "in"
+    put(root, "work/locked/tax.pdf", "work/movie.mkv.crdownload", "suite/app1/unins000.exe", "suite/app1/run.dat",
+        "code/site/package.json", "other/desktop.ini", "deep/er/locked/x.pdf")
+    (root / "plain").mkdir()
+    protect(root / "work" / "locked", root / "deep" / "er" / "locked")
+
+    def offered(depth):
+        found = workers.ScanFilesWorker(str(root), "", [], scan_depth=depth)._collect(root)
+        return sorted(os.path.relpath(path, root) for path, is_folder in found if is_folder)
+
+    assert offered(2) == [os.path.join("code", "site"), "other", "plain"]
+    assert "work" not in offered(0) and "deep" not in offered(0)
+    named = [path.name for path in workers._collect_scan_folders(root)]
+    assert "plain" in named and "work" not in named and "deep" not in named
+
+
+@pytest.mark.parametrize("names, project", [
+    (["Uninstall Tool 3.7 Setup.exe", "taxes.pdf"], False),
+    (["setup.exe", "d3dx9.dll", "a.pdf", "b.docx", "c.jpg"], False),
+    (["Uninstall Slack.exe", "Slack.exe"], True),
+    (["uninstall_foo.exe", "foobar.exe"], True),
+    (["uninst.exe", "a.pdf"], True),
+    (["player.exe", "codec.dll", "manual.pdf"], True),
+])
+def test_a_download_folder_is_not_an_app(names, project):
+    assert (find_project(names) is not None) is project
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows attributes")
+def test_folders_that_only_look_special_are_read(tmp_path, protect):
+    put(tmp_path, "photos.cloud/a.jpg", "icons/b.jpg", "hidden/c.jpg")
+    set_attributes = ctypes.windll.kernel32.SetFileAttributesW
+    assert set_attributes(str(tmp_path / "icons"), 0x4) and set_attributes(str(tmp_path / "hidden"), 0x2)
+    walk = Walk(tmp_path)
+    assert [found.name for found in walk] == ["b.jpg", "a.jpg"]
+    assert walk.skipped.counts == {"hidden": 1}
+
+
+def test_checking_for_protection_does_not_ask_windows_about_every_file(tmp_path, protect, monkeypatch):
+    put(tmp_path, *(f"{n}.txt" for n in range(5)))
+    asked = []
+    monkeypatch.setattr(os.path, "ismount", lambda path: asked.append(path) or False)
+    assert len(list(Walk(tmp_path))) == 5
+    assert os.name != "nt" or asked == []
+    monkeypatch.undo()
+
+
+def test_a_whole_drive_is_always_protected():
+    root = os.path.abspath(os.sep)
+    assert config.is_protected(root)
+    assert os.name != "nt" or config.is_protected(root.rstrip(os.sep)) and config.is_protected("\\\\nas\\photos\\")
+
+
+def test_protected_paths_count_when_the_folder_is_named_through_a_link(tmp_path, protect):
+    put(tmp_path, "real/locked/tax.pdf", "real/a.pdf")
+    protect(tmp_path / "real" / "locked")
+    link(tmp_path / "real", tmp_path / "way in")
+    roots = [tmp_path / "way in"]
+    if os.name == "nt":
+        roots.append(f"\\\\?\\{tmp_path / 'real'}")
+    for root in roots:
+        walk = Walk(root)
+        assert [found.name for found in walk] == ["a.pdf"], root
+        assert walk.skipped.counts == {"protected": 1}
+
+
+def test_the_projects_are_reported_before_a_crowd_of_hidden_files():
+    skipped = Skipped()
+    for number in range(250):
+        skipped.add(f"/x/.{number}", "hidden")
+    skipped.add("/x/site", "project", "Node project (package.json)")
+    report = skipped.to_dict()
+    assert report["items"][0]["path"] == "/x/site"
+    assert len(report["items"]) == 200 and report["counts"] == {"project": 1, "hidden": 250}
+
+
+def test_a_folder_that_cannot_be_read_is_said_so(tmp_path, protect, monkeypatch, qtbot):
+    from unifile.dialogs.convert_photos import ConvertPhotosDialog
+
+    def refuse(_path):
+        raise PermissionError(13, "Access is denied")
+
+    put(tmp_path, "a.epub")
+    monkeypatch.setattr(walker.os, "scandir", refuse)
+    result = books.scan_book_library(tmp_path)
+    assert result.books == [] and "Access is denied" in result.errors[0]
+    dialog = ConvertPhotosDialog(str(tmp_path))
+    qtbot.addWidget(dialog)
+    dialog._find()
+    qtbot.waitUntil(lambda: "Access is denied" in dialog.lbl_status.text(), timeout=5000)
+
+
+def test_the_virtual_library_scans_in_its_own_thread(tmp_path, protect, qtbot):
+    from unifile.dialogs.virtual_library_panel import VirtualLibraryPanel
+
+    put(tmp_path, "a.pdf", "b.pdf", "site/package.json")
+    panel = VirtualLibraryPanel()
+    qtbot.addWidget(panel)
+    panel._lib.open(str(tmp_path))
+    panel._scan()
+    qtbot.waitUntil(lambda: "Scan complete" in panel.lbl_status.text(), timeout=8000)
+    assert "Indexed 2 files" in panel.lbl_status.text()
+    assert "Left alone: 1 project or app" in panel.lbl_status.text()
+    panel._worker.wait()
+    panel._lib.close()

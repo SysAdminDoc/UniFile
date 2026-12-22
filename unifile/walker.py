@@ -33,6 +33,7 @@ LABELS = {
     "unreadable": ("unreadable", "unreadable"),
 }
 _OWN_FOLDER = ".unifile"  # what UniFile keeps next to a library is nobody's business
+_LONGEST_PATH = 260 if os.name == "nt" else 4096
 _LISTED_PER_REASON = 1000  # counts stay exact, this only bounds what's kept in memory
 
 _PROJECT_NAMES = {
@@ -47,7 +48,13 @@ _PROJECT_ENDINGS = {
     ".vcxproj": "Visual Studio project", ".xcodeproj": "Xcode project", ".uproject": "Unreal project",
     ".blend": "Blender project",
 }
-_UNINSTALLER = re.compile(r"unins\d{3}|uninst(all(er)?)?([ _-].*)?")
+_UNINSTALLER = re.compile(r"unins\d{3}|uninst(all(er)?)?")
+_UNINSTALLER_OF = re.compile(r"uninst(?:all(?:er)?)?[ _-]+(.+)")  # "Uninstall Slack"
+# Programs among more of these than program files are stray downloads.
+_PERSONAL_EXTS = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".rtf", ".csv", ".epub",
+    ".jpg", ".jpeg", ".heic", ".mp4", ".mov", ".mkv", ".avi", ".mp3", ".m4a", ".flac", ".zip", ".rar", ".7z",
+}
 
 # Folders kept whole since UniFile started, with the reason, so they can be allowed one by one.
 kept_whole: dict[str, str] = {}
@@ -74,9 +81,12 @@ class Project:
 def find_project(names: Iterable[str]) -> Project | None:
     """Tell from the names in a folder whether it's a project, an app or a game."""
     lowered = {name.lower(): name for name in names}
-    for low, name in lowered.items():
-        stem, ext = os.path.splitext(low)
-        if ext == ".exe" and _UNINSTALLER.fullmatch(stem):
+    programs = {os.path.splitext(low)[0]: name for low, name in lowered.items() if low.endswith(".exe")}
+    personal = sum(os.path.splitext(low)[1] in _PERSONAL_EXTS for low in lowered)
+    for stem, name in programs.items():
+        named = _UNINSTALLER_OF.fullmatch(stem)
+        if _UNINSTALLER.fullmatch(stem) or named and (personal < len(programs) or any(
+                named[1].startswith(other) or other.startswith(named[1]) for other in programs if other != stem)):
             return Project(f"Installed app ({name})", installed=True)
     for low, name in lowered.items():
         label = _PROJECT_NAMES.get(low) or _PROJECT_ENDINGS.get(os.path.splitext(low)[1])
@@ -84,7 +94,8 @@ def find_project(names: Iterable[str]) -> Project | None:
             return Project(f"{label} ({name})")
     if {"assets", "projectsettings"} <= lowered.keys():
         return Project("Unity project (ProjectSettings)")
-    if {".exe", ".dll"} <= {os.path.splitext(low)[1] for low in lowered}:
+    libraries = sum(low.endswith(".dll") for low in lowered)
+    if programs and libraries and personal <= len(programs) + libraries:
         return Project("App (a program with its DLL files)")
     return None
 
@@ -138,9 +149,12 @@ class Skipped:
         return lines
 
     def to_dict(self, limit: int = 200) -> dict:
+        # A crowd of hidden files must not push out the few things worth reading.
+        order = {"project": 0, "protected": 1, "unreadable": 2}
+        items = sorted(self.items, key=lambda item: order.get(item.reason, 3))
         return {"counts": {reason: self.counts[reason] for reason in LABELS if self.counts[reason]},
                 "items": [{"path": item.path, "reason": item.reason, "detail": item.detail}
-                          for item in self.items[:limit]]}
+                          for item in items[:limit]]}
 
 
 @dataclass(frozen=True)
@@ -161,7 +175,7 @@ class Folder:
     depth: int  # 0 is the folder the scan started in
     files: list[Found] = field(default_factory=list)
     folders: list[str] = field(default_factory=list)
-    whole: bool = True  # False when something in it was left alone
+    left: set[str] = field(default_factory=set)  # why things right in it were left alone. Settled when the walk ends.
 
 
 class Walk:
@@ -190,6 +204,7 @@ class Walk:
         # Everything in a protected folder counts as protected. Whoever starts there wants to see what's
         # inside, so only what is protected in its own right stays out.
         self._protected = is_protected_itself if protected(self.root) else protected
+        self._real = _real_root(self.root)
         self._cancel = cancel
         self._allowed = {path_key(path) for path in load_allowed_projects()}
 
@@ -199,21 +214,21 @@ class Walk:
 
     def folders(self) -> Iterator[Folder]:
         """Yield each folder before the ones inside it. Raises OSError when the first can't be read."""
-        pending = [(self.root, 0)]
+        pending: list[tuple[str, int, Folder | None]] = [(self.root, 0, None)]
         while pending:
-            path, depth = pending.pop()
+            path, depth, parent = pending.pop()
             try:
                 with os.scandir(path) as listing:
                     entries = sorted(listing, key=lambda entry: entry.name.casefold())
             except OSError as exc:
                 if path == self.root:
                     raise
-                self.skipped.add(path, "unreadable", exc.strerror or "")
+                self._leave_alone(parent, path, "unreadable", exc.strerror or "")
                 continue
             if depth and path_key(path) not in self._allowed:
                 project = find_project(entry.name for entry in entries)
                 if project:
-                    self.skipped.add(path, "project", project.why)
+                    self._leave_alone(parent, path, "project", project.why)
                     continue
             folder = Folder(path, depth)
             downloads = [entry.name.lower() for entry in entries if entry.name.lower().endswith(".part")]
@@ -221,12 +236,17 @@ class Walk:
                 if self._cancel and self._cancel():
                     return
                 if entry.name == _OWN_FOLDER:
-                    folder.whole = False
+                    folder.left.add("own_library")
                     continue
                 self._sort_out(entry, folder, downloads)
             yield folder
             if self._depth is None or depth < self._depth:
-                pending.extend((inside, depth + 1) for inside in reversed(folder.folders))
+                pending.extend((inside, depth + 1, folder) for inside in reversed(folder.folders))
+
+    def _leave_alone(self, folder: Folder | None, path: str, reason: str, detail: str = "") -> None:
+        self.skipped.add(path, reason, detail)
+        if folder is not None:
+            folder.left.add(reason)
 
     def _sort_out(self, entry: os.DirEntry, folder: Folder, downloads: list[str]) -> None:
         path = os.path.join(folder.path, entry.name)
@@ -253,13 +273,15 @@ class Walk:
                     self.skipped.cloud_only += cloud
                     return
         except FileNotFoundError:
-            return  # gone since the folder was listed
-        except OSError as exc:
-            self.skipped.add(path, "unreadable", exc.strerror or "")
-            folder.whole = False
+            if entry.name.endswith((".", " ")) or len(path) >= _LONGEST_PATH:
+                self._leave_alone(folder, path, "unreadable", "Windows can't open this name")
+            else:
+                folder.left.add("gone")  # since the folder was listed, or so it says
             return
-        self.skipped.add(path, reason)
-        folder.whole = False
+        except OSError as exc:
+            self._leave_alone(folder, path, "unreadable", exc.strerror or "")
+            return
+        self._leave_alone(folder, path, reason)
 
     def _reason(self, path: str, name: str, info: os.stat_result, is_folder: bool) -> str | None:
         """Why *path* is left alone whatever is in it, or None."""
@@ -269,7 +291,7 @@ class Walk:
             return "unreadable"
         if not self._hidden and is_hidden(name, info, is_folder):
             return "hidden"
-        if self._protected(path):
+        if self._protected(path) or self._real and self._protected(self._real + path[len(self.root):]):
             return "protected"
         if self._ignore.has_rules and self._ignore.is_ignored(os.path.relpath(path, self.root), is_folder):
             return "ignored"
@@ -288,4 +310,44 @@ class Walk:
 def is_hidden(name: str, info: os.stat_result, is_folder: bool = False) -> bool:
     attributes = getattr(info, "st_file_attributes", 0)
     return (name.startswith(".") or is_folder and name.startswith("$")
-            or bool(attributes & (stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM)))
+            or bool(attributes & stat.FILE_ATTRIBUTE_HIDDEN))
+
+
+def _real_root(root: str) -> str:
+    """Where *root* really is when it's named through a link or a long-path prefix, else ""."""
+    real = os.path.realpath(root)
+    for prefix, start in (("\\\\?\\UNC\\", "\\\\"), ("\\\\?\\", "")):
+        if real.startswith(prefix):
+            real = start + real[len(prefix):]
+            break
+    return "" if path_key(real) == path_key(root) else real
+
+
+def every_file(root: str | os.PathLike[str]) -> dict[str, tuple[int, int]]:
+    """Size and change time of every file under *root*, also those no scan picks up.
+
+    For telling what was there before watching started from what arrives later, whatever becomes of
+    the reason it was left alone.
+    """
+    found: dict[str, tuple[int, int]] = {}
+    pending = [os.path.normpath(os.fspath(root))]
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as listing:
+                entries = list(listing)
+        except OSError:
+            continue
+        for entry in entries:
+            path = os.path.join(folder, entry.name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if leads_elsewhere(info):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            else:
+                found[path] = (info.st_size, info.st_mtime_ns)
+    return found

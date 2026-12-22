@@ -7,11 +7,26 @@ import json
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
 
-from unifile import cleanup, cli_scan, cli_watch, engine, files, metadata, natural_rules, ollama, workers
+from unifile import (
+    cleanup,
+    cli_scan,
+    cli_watch,
+    engine,
+    files,
+    metadata,
+    natural_rules,
+    ocr_indexer,
+    ollama,
+    photos,
+    project_awareness,
+    workers,
+    xmp_writer,
+)
 from unifile.color_extraction import extract_color_palette
 from unifile.dialogs.duplicates import _DupScanWorker
 from unifile.duplicates import ProgressiveDuplicateDetector
@@ -21,7 +36,9 @@ from unifile.folder_rules import model, planner
 from unifile.journal import Journal
 from unifile.media.cover_art import cover_art_status
 from unifile.photos import _compute_blur_score, _detect_faces_count_only
+from unifile.tagging.library import TagLibrary
 from unifile.thumbnail_cache import encode_thumbnail
+from unifile.virtualized_view import _ThumbnailLoader
 from unifile.widgets import ThumbnailLoader
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="only Windows shows online-only files in the file system")
@@ -135,7 +152,7 @@ def test_cleanup_duplicates_and_health_ask_for_nothing(cloud):
     metadata._extract_file_content, metadata.extract_prproj_metadata, metadata.extract_psd_metadata,
     ollama._prepare_image_base64, _compute_blur_score, _detect_faces_count_only, extract_color_palette,
     lambda path: encode_thumbnail(path, 64), lambda path: ThumbnailLoader(path).run(), cover_art_status,
-    metadata._read_zone_identifier_url,
+    metadata._read_zone_identifier_url, lambda path: _ThumbnailLoader(path, 64).run(),
 ], ids=lambda look: look.__qualname__)
 def test_looking_at_a_file_does_not_download_it(cloud, look):
     for name in NAMES:
@@ -173,3 +190,128 @@ def test_what_is_here_already_may_leave(cloud, tmp_path):
     with Journal("test", str(cloud.folder)) as journal:
         journal.move(cloud / "Mine", str(tmp_path / "Mine"))
     assert (tmp_path / "Mine/here.txt").read_text("utf-8") == "on this PC"
+
+
+class Reader:
+    """Stands in for a library that isn't installed here, and reads any file it's given."""
+    IMREAD_GRAYSCALE = COLOR_BGR2GRAY = 0
+
+    def __getattr__(self, _name):
+        return lambda path, *_a, **_kw: open(path, "rb").read()
+
+
+def test_the_optional_readers_do_not_download_either(cloud, tmp_path, monkeypatch):
+    monkeypatch.setattr(photos, "HAS_CV2", True)
+    monkeypatch.setattr(photos, "_cv2", Reader(), raising=False)
+    assert photos._compute_blur_score(cloud / NAMES[0]) == -1.0
+    for probe, answer in (("_probe_tesseract", True), ("_probe_easyocr", False)):
+        monkeypatch.setattr(ocr_indexer.OcrWorker, probe, lambda _self, answer=answer: answer)
+    monkeypatch.setitem(sys.modules, "pytesseract", Reader())
+    monkeypatch.setitem(sys.modules, "pdfminer.high_level", types.SimpleNamespace(extract_text=Reader().read))
+    library = TagLibrary(str(tmp_path / "library"))
+    library.open()
+    try:
+        ocr_indexer.OcrWorker([(1, cloud / NAMES[0]), (2, cloud / "invoice.pdf")], library).run()
+    finally:
+        library.close()
+    assert not cloud.asked_for
+
+
+def test_the_phone_page_and_the_tag_library_do_not_download(cloud, tmp_path, qtbot):
+    from unifile.dialogs.tag_library import TagLibraryPanel
+    from unifile.headless import HeadlessService, create_app
+
+    service = HeadlessService(cloud / "")
+    for name in (NAMES[0], "notes.txt"):
+        service.tag(cloud / name, "favorite")
+    app = create_app({"MOBILE_ONLY": True, "MOBILE_TOKEN": "t", "SCHEDULER_FILE": str(tmp_path / "jobs.json")},
+                     service=service)
+    client = app.test_client()
+    token = client.post("/mobile/api/session", headers={"X-Mobile-Bootstrap": "t"}).get_json()["token"]
+    for number in (1, 2):
+        assert client.get(f"/mobile/api/entries/{number}/preview", headers={"X-API-Key": token}).status_code == 404
+    panel = TagLibraryPanel()
+    qtbot.addWidget(panel)
+    panel._lib = TagLibrary(cloud / "")
+    panel._lib.open()
+    try:
+        panel._refresh_entries()
+        assert panel.tbl_entries.rowCount() == 2
+        for row in range(2):
+            panel.tbl_entries.selectRow(row)
+    finally:
+        panel._lib.close()
+    assert not cloud.asked_for
+
+
+def test_a_sidecar_in_the_cloud_is_left_there(cloud, tmp_path, monkeypatch):
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"x")
+    monkeypatch.setattr(xmp_writer, "_sidecar_path", lambda _path: cloud / "notes.txt")
+    assert xmp_writer.read_sidecar_tags(str(photo)) == []
+    assert not cloud.asked_for
+
+
+def test_the_project_audit_says_which_projects_it_could_not_read(cloud, monkeypatch):
+    monkeypatch.setitem(project_awareness.PROJECT_APPLICATIONS, ".psd", "Photoshop")
+    audit = project_awareness.build_project_audit(cloud / "")
+    assert len(audit.projects) == 1 and "only in the cloud" in audit.errors[0]
+    assert not cloud.asked_for
+
+
+def test_merging_two_folders_in_the_cloud_keeps_both_files(cloud):
+    os.makedirs(cloud / "Sorted/Album")
+    Path(cloud / "Sorted/Album/one.jpg").write_bytes(b"y" * 60000)
+    with Journal("test", str(cloud.folder)) as journal:
+        merged = journal.merge(cloud / "Album", cloud / "Sorted/Album")
+    assert (merged.moved, merged.renamed, merged.identical) == (2, 1, 0)
+    assert not cloud.asked_for
+    assert sorted(os.listdir(cloud / "Sorted/Album")) == ["one (2).jpg", "one.jpg", "two.txt"]
+
+
+def download(path: str) -> None:
+    """Put the content in place, as the sync app does. Size and date stay what they were."""
+    info = os.stat(path)
+    os.remove(path)
+    Path(path).write_bytes(b"x" * info.st_size)
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def test_the_watcher_tries_again_once_a_file_is_downloaded(cloud, tmp_path):
+    watcher = cli_watch.WatchDaemon(
+        cloud / "", destination=tmp_path / "Sorted", apply_rules=True, settle_seconds=0, include_existing=True)
+    events = watcher.run_once()
+    assert not any(event["action"] == "moved" for event in events)
+    assert watcher.result(events)["cloud_only"] == len(NAMES + INSIDE)
+    assert watcher.run_once() == []
+    download(cloud / "song.mp3")
+    assert [(event["action"], os.path.basename(event["path"])) for event in watcher.run_once()] == [
+        ("moved", "song.mp3")]
+    assert not cloud.asked_for
+
+
+def test_the_watcher_leaves_an_old_file_where_it_is_when_it_is_downloaded(cloud, tmp_path):
+    watcher = cli_watch.WatchDaemon(cloud / "", destination=tmp_path / "Sorted", apply_rules=True, settle_seconds=0)
+    download(cloud / "song.mp3")
+    assert watcher.run_once() == []
+
+
+def test_the_counts_are_about_the_files_that_were_listed(cloud):
+    assert cli_scan.scan_directory(cloud / "", limit=1)["cloud_only"] == 1
+    log = []
+    worker = workers.ScanFilesWorker(cloud / "", "", [], scan_depth=3, include_folders=False, ext_filter={".mp3"})
+    worker.log.connect(log.append)
+    assert len(worker._collect(Path(cloud / ""))) == 1
+    assert "  Cloud only: 1 sorted by name and date, without downloading" in log
+
+
+def test_a_stopped_scan_does_not_keep_what_it_got_from_the_name(cloud):
+    kept = []
+    tracker = types.SimpleNamespace(
+        enabled=True, scan_id="s", _pending=0, _log=print,
+        cache=types.SimpleNamespace(checkpoint_store=lambda _s, key, *_rest: kept.append(key), commit=lambda: None))
+    here = Path(cloud / "here.txt")
+    here.write_text("on this PC", "utf-8")
+    for path in (cloud / "notes.txt", str(here)):
+        workers._ScanCheckpointTracker.record(tracker, os.path.basename(path), 0, {"full_src": path})
+    assert kept == ["here.txt"]

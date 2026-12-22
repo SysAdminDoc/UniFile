@@ -32,7 +32,7 @@ _PATH = Qt.ItemDataRole.UserRole
 
 
 class _FindWorker(QThread):
-    found = pyqtSignal(list, str)  # (path, size), what was left alone
+    found = pyqtSignal(list, str, str)  # (path, size), what was left alone, why the folder can't be read
 
     def __init__(self, folder, deep, parent=None):
         super().__init__(parent)
@@ -41,14 +41,18 @@ class _FindWorker(QThread):
     def run(self):
         photos = []
         skipped = Skipped()
-        for path in find_photos(self.folder, self.deep, skipped):
-            if self.isInterruptionRequested():
-                return
-            try:
-                photos.append((path, os.path.getsize(path)))
-            except OSError:
-                continue  # gone since the folder was read
-        self.found.emit(photos, skipped.summary())
+        try:
+            for path in find_photos(self.folder, self.deep, skipped):
+                if self.isInterruptionRequested():
+                    return
+                try:
+                    photos.append((path, os.path.getsize(path)))
+                except OSError:
+                    continue  # gone since the folder was read
+        except OSError as exc:
+            self.found.emit([], "", exc.strerror or str(exc))
+            return
+        self.found.emit(photos, skipped.summary(), "")
 
 
 class _ConvertWorker(QThread):
@@ -168,7 +172,7 @@ class ConvertPhotosDialog(QDialog):
         worker.found.connect(self._show)
         self._start(worker, self._end)
 
-    def _show(self, photos, left_alone):
+    def _show(self, photos, left_alone, problem):
         folder = self.txt_folder.text().strip()
         self.tree.blockSignals(True)
         for path, size in photos:
@@ -181,6 +185,8 @@ class ConvertPhotosDialog(QDialog):
         self.tree.blockSignals(False)
         self.lbl_status.setText(f"{len(photos)} photo{'' if len(photos) == 1 else 's'} found." if photos
                                 else "There are no HEIC or WebP photos in this folder.")
+        if problem:
+            self.lbl_status.setText(f"UniFile can't read this folder: {problem}")
         if left_alone:
             self.lbl_status.setText(f"{self.lbl_status.text()} Left alone: {left_alone}.")
 

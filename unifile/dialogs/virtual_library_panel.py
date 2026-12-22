@@ -1,5 +1,6 @@
 """UniFile -- Virtual Library panel (non-destructive overlay organization)."""
 import os
+import sqlite3
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor
@@ -22,6 +23,7 @@ from PyQt6.QtWidgets import (
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.config import get_active_theme
 from unifile.virtual_library import VirtualLibrary
+from unifile.walker import Skipped
 from unifile.widgets import KeyboardTreeWidget
 
 
@@ -29,16 +31,24 @@ class _VLibScanWorker(QThread):
     """Background worker for scanning + optional AI classification."""
     log = pyqtSignal(str)
     progress = pyqtSignal(int, int)
-    finished = pyqtSignal(int)
+    finished = pyqtSignal(int, str, str)  # files added, what was left alone, what went wrong
 
-    def __init__(self, library: VirtualLibrary):
+    def __init__(self, root: str):
         super().__init__()
-        self._lib = library
+        self._root = root
 
     def run(self):
-        count = self._lib.scan_directory(
-            callback=lambda c, t: self.progress.emit(c, t))
-        self.finished.emit(count)
+        library = VirtualLibrary()  # SQLite lets a connection be used only in the thread that made it
+        skipped = Skipped()
+        count, problem = 0, ""
+        try:
+            library.open(self._root)
+            count = library.scan_directory(callback=self.progress.emit, skipped=skipped)
+        except (OSError, sqlite3.Error) as exc:
+            problem = str(exc)
+        finally:
+            library.close()
+        self.finished.emit(count, skipped.summary(), problem)
 
 
 class VirtualLibraryPanel(QWidget):
@@ -239,18 +249,21 @@ class VirtualLibraryPanel(QWidget):
         self.pbar.setVisible(True)
         self.pbar.setValue(0)
         self.lbl_status.setText("Scanning source directory and updating the virtual overlay…")
-        self._worker = _VLibScanWorker(self._lib)
+        self._worker = _VLibScanWorker(self._lib.root_dir)
         self._worker.progress.connect(lambda c, t: (
             self.pbar.setMaximum(t), self.pbar.setValue(c)))
         self._worker.finished.connect(self._on_scan_done)
         self._worker.start()
 
-    def _on_scan_done(self, count):
+    def _on_scan_done(self, count, left_alone, problem):
         self.pbar.setVisible(False)
         self._set_library_actions(True)
         self._update_stats()
         self._refresh_tree()
-        self.lbl_status.setText(f"Scan complete. Indexed {count} file{'s' if count != 1 else ''} in the virtual library.")
+        text = f"Scan complete. Indexed {count} file{'s' if count != 1 else ''} in the virtual library."
+        if problem:
+            text = f"The scan stopped: {problem}"
+        self.lbl_status.setText(f"{text} Left alone: {left_alone}." if left_alone else text)
 
     def _ai_classify(self):
         """Classify uncategorized files using the AI provider chain."""

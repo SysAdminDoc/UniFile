@@ -242,6 +242,7 @@ def scan_directory(
     items: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     reserved: set[str] = set()
+    cloud_only = 0
 
     walk = _walk(source_path, destination_roots)
     for found in walk:
@@ -263,6 +264,7 @@ def scan_directory(
             errors.append({"src": str(filepath), "error": str(exc)})
             continue
         items.append(item)
+        cloud_only += found.cloud
 
     moved = 0
     would_move = sum(1 for item in items if item["selected"])
@@ -285,7 +287,7 @@ def scan_directory(
         "failed": failed,
         "errors": errors,
         "left_alone": walk.skipped.to_dict(),
-        "cloud_only": walk.skipped.cloud_only,
+        "cloud_only": cloud_only,
     }
     if apply_rules:
         if dry_run:

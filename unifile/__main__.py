@@ -170,7 +170,6 @@ def _cmd_classify(args) -> int:
 def _cmd_scan(args) -> int:
     """Build or apply a Qt-free PC file organization plan."""
     from unifile.cli_scan import scan_directory
-    from unifile.walker import describe
 
     try:
         result = scan_directory(
@@ -199,14 +198,7 @@ def _cmd_scan(args) -> int:
         print(f"Scan: {result['source']}")
         print(f"  files:       {result['count']}")
         print(f"  candidates:  {result['selected_count']}")
-        counts = result["left_alone"]["counts"]
-        if counts:
-            print(f"  left alone:  {describe(counts)}")
-        if result["cloud_only"]:
-            print(f"  cloud only:  {result['cloud_only']} (sorted by name and date, not downloaded)")
-        for item in result["left_alone"]["items"]:
-            if item["reason"] == "project":
-                print(f"  kept whole:  {item['path']} ({item['detail']})")
+        _print_left_alone(result)
         if result["apply_rules"]:
             action = "would move" if result["dry_run"] else "moved"
             print(f"  {action}:      {result['would_move'] if result['dry_run'] else result['moved']}")
@@ -217,6 +209,19 @@ def _cmd_scan(args) -> int:
         for item in result["errors"]:
             print(f"  error:       {item['src']}: {item['error']}", file=sys.stderr)
     return 1 if result["failed"] or result["errors"] else 0
+
+
+def _print_left_alone(result: dict) -> None:
+    from unifile.walker import describe
+
+    counts = result["left_alone"]["counts"]
+    if counts:
+        print(f"  left alone:  {describe(counts)}")
+    if result.get("cloud_only"):
+        print(f"  cloud only:  {result['cloud_only']} (sorted by name and date, not downloaded)")
+    for item in result["left_alone"]["items"]:
+        if item["reason"] == "project":
+            print(f"  kept whole:  {item['path']} ({item['detail']})")
 
 
 def _cmd_watch(args) -> int:
@@ -257,6 +262,7 @@ def _cmd_watch(args) -> int:
         print(f"  moved:        {result['moved']}")
         print(f"  errors:       {result['errors']}")
         print(f"  deferred:     {result['deferred']}")
+        _print_left_alone(result)
         if args.output_json:
             print(f"  report:       {args.output_json}")
         for event in result["events"]:
@@ -595,6 +601,7 @@ def _cmd_collab_tag(args) -> int:
 def _cmd_verify(args) -> int:
     """Verify or establish a persistent SHA-256 ledger for a file tree."""
     from unifile.file_health import FileHealthError, FileHealthMonitor, export_health_log
+    from unifile.walker import describe
 
     target = Path(args.path).expanduser().resolve()
     if not target.exists() or not (target.is_file() or target.is_dir()):
@@ -624,6 +631,8 @@ def _cmd_verify(args) -> int:
         print(f"  expected changes:      {report.get('expected_changes', 0)}")
         print(f"  missing:               {report.get('missing', 0)}")
         print(f"  errors:                {report.get('errors', 0)}")
+        if report.get("left_alone"):
+            print(f"  left alone:            {describe(report['left_alone'])}")
         for item in report.get("diff", []):
             print(f"  {item.get('change', 'change')}: {item.get('path', '')}")
         if report.get("log_path"):
@@ -693,6 +702,7 @@ def _print_books_result(result, as_json: bool) -> None:
         print(f"  looked up:         {result.looked_up}")
         print(f"  applied:           {result.applied}")
         print(f"  covers downloaded: {result.covers_downloaded}")
+        _print_left_alone({"left_alone": result.left_alone})
     else:
         print(f"Calibre OPF export: {result.output}")
         print(f"  exported:      {result.exported}")

@@ -426,6 +426,7 @@ def build_natural_rule_plan(
             "actions": len(actions),
             "skipped": skipped_count,
             "left_alone": left_alone.summary(),
+            "cloud_only": left_alone.cloud_only,
         },
         rule=rule,
     )

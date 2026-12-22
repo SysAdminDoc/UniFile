@@ -15,10 +15,11 @@ from PyQt6.QtWidgets import (
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
 from unifile.inbox import (
-    get_inbox_count,
     get_inbox_path,
+    iter_inbox_files,
     save_inbox_config,
 )
+from unifile.walker import Skipped
 
 
 class InboxDialog(QDialog):
@@ -103,13 +104,16 @@ class InboxDialog(QDialog):
         self._refresh_count()
 
     def _refresh_count(self):
-        count = get_inbox_count()
+        skipped = Skipped()
+        count = len(iter_inbox_files(skipped=skipped))
         if count == 0:
             self.lbl_count.setText("Inbox is empty." if get_inbox_path() else "No inbox folder configured.")
         elif count == 1:
             self.lbl_count.setText("1 file in inbox.")
         else:
             self.lbl_count.setText(f"{count} files in inbox.")
+        if skipped.counts:
+            self.lbl_count.setText(f"{self.lbl_count.text()} Left alone: {skipped.summary()}.")
 
     def _browse(self):
         start = self.txt_path.text() or ""

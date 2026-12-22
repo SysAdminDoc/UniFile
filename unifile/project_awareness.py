@@ -24,6 +24,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 from xml.etree import ElementTree as ET
 
+from unifile.cloud_storage import is_placeholder_file
+from unifile.fileops import _holds_cloud_only
 from unifile.sqlite_policy import connect_sqlite
 
 PROJECT_APPLICATIONS = {
@@ -471,6 +473,9 @@ def build_project_audit(source: str | Path) -> ProjectAudit:
     for project_path in project_paths:
         descriptor = _project_descriptor(project_path)
         audit.projects.append(descriptor)
+        if is_placeholder_file(project_path) or project_path.is_dir() and _holds_cloud_only(str(project_path)):
+            audit.errors.append(f"{project_path}: it's only in the cloud, so UniFile can't tell which files it uses")
+            continue
         try:
             raw_references = extract_project_references(project_path)
         except (OSError, ValueError) as exc:

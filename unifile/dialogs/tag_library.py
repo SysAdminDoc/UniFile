@@ -771,7 +771,7 @@ class TagLibraryPanel(QWidget):
             self.btn_inbox.setChecked(entry.is_inbox if entry.is_inbox is not None else True)
 
         # Thumbnail
-        suffix = entry.suffix.lower()
+        suffix = os.path.splitext(full_path)[1].lower()
         if suffix in self._IMAGE_EXTS and os.path.exists(full_path):
             pixmap = load_thumbnail_pixmap(full_path, 136)
             if pixmap is not None and not pixmap.isNull():
@@ -781,7 +781,7 @@ class TagLibraryPanel(QWidget):
                     Qt.TransformationMode.SmoothTransformation)
                 self._preview_thumb.setPixmap(scaled)
             else:
-                self._preview_thumb.setText(suffix.upper())
+                self._preview_thumb.setText(suffix.upper().lstrip('.'))
         elif suffix in self._TEXT_EXTS and os.path.exists(full_path) and not is_placeholder_file(full_path):
             try:
                 with open(full_path, encoding='utf-8', errors='replace') as f:
@@ -796,7 +796,7 @@ class TagLibraryPanel(QWidget):
                     f"background: {_t['bg']}; border: 1px solid {_t['border']}; border-radius: 6px; "
                     f"color: {_t['muted']}; font-size: 9px; padding: 6px;")
             except Exception:
-                self._preview_thumb.setText(suffix.upper())
+                self._preview_thumb.setText(suffix.upper().lstrip('.'))
         else:
             self._preview_thumb.setPixmap(QPixmap())
             self._preview_thumb.setText(suffix.upper().lstrip('.') if suffix else "FILE")

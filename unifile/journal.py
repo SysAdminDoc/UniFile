@@ -345,6 +345,8 @@ class Journal:
         if is_link(source) or is_link(target) or not os.path.isfile(target) or not os.access(source, os.W_OK):
             return None  # a write-protected copy isn't ours to remove, so it's kept as well
         try:
+            if any(fileops._in_cloud(os.lstat(path)) for path in (source, target)):
+                return None  # comparing them would download them
             seen = fileops.stamp(source), fileops.stamp(target)
             return seen if fileops.same_content(source, target) else None
         except OSError:

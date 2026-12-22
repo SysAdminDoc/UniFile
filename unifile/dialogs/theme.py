@@ -179,10 +179,11 @@ class ProtectedPathsDialog(QDialog):
     def _load_projects(self, allowed: list[str]):
         """List the allowed folders ticked, then what the scans kept whole since UniFile started."""
         shown = {walker.path_key(path) for path in allowed}
-        found = sorted(path for path in walker.kept_whole if walker.path_key(path) not in shown)
+        kept_whole = walker.kept_whole.copy()  # a scan may be adding to it right now
+        found = sorted(path for path in kept_whole if walker.path_key(path) not in shown)
         self.list_projects.clear()
         for path in [*allowed, *found]:
-            why = walker.kept_whole.get(path)
+            why = kept_whole.get(path)
             item = QListWidgetItem(f"{path}  ({why})" if why else path)
             item.setToolTip(path)
             item.setData(Qt.ItemDataRole.UserRole, path)

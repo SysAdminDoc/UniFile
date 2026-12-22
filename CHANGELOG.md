@@ -17,7 +17,7 @@ All notable changes to UniFile will be documented in this file.
 - Tools > Convert Photos to JPG turns HEIC and WebP photos into JPGs when you ask for it. It never replaces a file, leaves animated and transparent pictures alone, sends the originals to the Recycle Bin and can be undone.
 - Projects and installed apps stay in one piece. A folder with a Git repository, a `package.json`, a Visual Studio, Python, Unity, Unreal, Godot or Blender project, or an uninstaller in it is never sorted file by file. Allow any of them one by one in Tools > Protected Paths > Projects and Apps.
 - Every scan says what it left alone and why: links, protected folders, unfinished downloads, Office lock files, projects and apps. `unifile scan` prints it and has it in its `--json` output.
-- Files that are only in the cloud (OneDrive, Dropbox, iCloud Drive and others) are sorted by name and date, and scans say how many there were. They stay online only. Moving one out of its sync folder is refused, with the reason.
+- Files that are only in the cloud (OneDrive, Dropbox, iCloud Drive and others) are sorted by name and date, and scans say how many there were. They stay online only. Moving one out of its sync folder is refused, with the reason. `unifile watch` tries such a file again once it's downloaded.
 - `--tray` starts UniFile in the system tray, and Folder Rules has a switch to start it there when you sign in to Windows.
 
 ### Changed
@@ -40,7 +40,7 @@ All notable changes to UniFile will be documented in this file.
 - When a Natural Language Rules plan failed and some files couldn't go back, their holding folder was deleted with the files in it. It stays now, and the window has a button that opens it.
 - Read-only files can be moved to another drive.
 - Undo no longer moves a file that you changed after the move. It leaves that file where it is, lists the reason and undoes the rest. History from older versions opens and undoes too.
-- Scans, duplicate checks and previews no longer download files that are only in the cloud just to look at them.
+- Scans, duplicate checks, folder merges and previews no longer download files that are only in the cloud just to look at them.
 - Moving a folder out of OneDrive or another sync folder could leave online-only files behind as empty shells that never open again. UniFile stops and tells you to make them available offline first.
 - Every tool goes through folders the same way now. Unfinished downloads and Office lock files are never sorted, junctions and links to other folders are never followed, and protected folders are left out. Some tools used to miss one or more of these.
 - PC Files listed a folder and also the files inside it when the scan depth was 1 or more. Applying moved the folder first and then failed on each file. A folder is only listed when nothing inside it is.
@@ -62,6 +62,14 @@ All notable changes to UniFile will be documented in this file.
 - Place names for photos and movie and show details from file names work in the portable app. Their data files were missing.
 - Cleanup finds broken shortcuts after a normal install. It needed a package that was never installed.
 - Files with an unknown extension are recognized by their content after a normal install on Python 3.12 or newer. That used to need a package nobody was told to install.
+- Scanning in the Virtual Library always failed. It works now.
+- The preview in the Tag Library shows a thumbnail of a picture and the start of a text file. It only ever showed the file type.
+- One damaged PDF no longer stops the whole book scan.
+- `unifile watch` keeps running when its folder goes away for a moment, such as a drive that's asleep. Everything in it used to count as new once it was back.
+- Convert Photos and the book scan say so when a folder can't be read, instead of finding nothing.
+- PC Files no longer offers to move a folder that has a protected folder or an installed app in it.
+- Protected folders are also left alone when you get to them through a junction or another name for the same place.
+- An empty folder that got a file after the scan isn't removed by Cleanup.
 
 ## [v9.3.34] - Roadmap Drain
 

@@ -955,6 +955,7 @@ class CleanupPanel(QWidget):
             kind = self._TAB_LABELS.get(tab_idx, "matching items")
             self.lbl_summary.setText("")
             self.lbl_progress.setText(
+                f"No {kind} found in the part that could be read." if self._worker.skipped.counts["unreadable"] else
                 f"No {kind} found. The scanned directory appears clean for this category."
             )
         if self._worker.skipped.counts:

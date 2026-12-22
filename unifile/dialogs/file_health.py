@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
 from unifile.file_health import FileHealthError, FileHealthMonitor, export_health_log
+from unifile.walker import describe
 
 
 class _HealthVerifyWorker(QThread):
@@ -127,6 +128,8 @@ class FileHealthDialog(QDialog):
                 f"{self._report.get('missing', 0)} missing · "
                 f"{self._report.get('errors', 0)} errors"
             )
+            if self._report.get("left_alone"):
+                self.lbl_summary.setText(f"{self.lbl_summary.text()} · left alone: {describe(self._report['left_alone'])}")
             if self._report.get("error"):
                 self.lbl_summary.setText(f"ERROR · {self._report['error']}")
         self.table.setRowCount(0)

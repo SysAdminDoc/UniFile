@@ -3,6 +3,7 @@ import atexit
 import json
 import os
 import shutil
+import stat
 import sys
 import weakref
 from datetime import datetime
@@ -743,6 +744,26 @@ def is_protected_itself(path: str) -> bool:
     names, paths = _protection_rules(prot)
     return norm in paths or os.path.basename(norm) in names
 
+def _is_drive(path: str) -> bool:
+    """Like os.path.ismount, which takes milliseconds on Windows and is asked for every file of a scan."""
+    if os.name != 'nt':
+        return os.path.ismount(path)
+    if os.path.splitdrive(path)[1] in ('', os.sep):
+        return True
+    try:
+        mounted = os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    except (OSError, ValueError):
+        return False
+    return bool(mounted) and os.path.ismount(path)
+
+def holds_protected(path: str) -> bool:
+    """Whether a path on the protected list is somewhere inside this folder."""
+    prot = load_protected_paths()
+    if not path or not prot['enabled']:
+        return False
+    inside = os.path.normcase(os.path.normpath(path)) + os.sep
+    return any(entry.startswith(inside) for entry in _protection_rules(prot)[1])
+
 def is_protected(path: str) -> bool:
     """Check if a path (file or folder) is protected from operations.
     Matches by exact path, basename, or if the path is inside a protected directory.
@@ -756,7 +777,7 @@ def is_protected(path: str) -> bool:
         norm = os.path.normcase(os.path.normpath(path))
     except (ValueError, TypeError):
         return False
-    if os.path.ismount(norm):
+    if _is_drive(norm):
         return True
     names, paths = _protection_rules(prot)
     # Any segment counts, so ".git/config" is protected by the entry ".git".

@@ -12,7 +12,7 @@ import json
 import os
 
 from unifile.config import _APP_DATA_DIR
-from unifile.walker import Walk
+from unifile.walker import Skipped, Walk
 
 _INBOX_FILE = os.path.join(_APP_DATA_DIR, 'inbox.json')
 
@@ -61,7 +61,7 @@ def get_inbox_count() -> int:
     return len(iter_inbox_files())
 
 
-def iter_inbox_files(*, recursive: bool = True) -> list[str]:
+def iter_inbox_files(*, recursive: bool = True, skipped: Skipped | None = None) -> list[str]:
     """Return configured inbox files without following directory symlinks."""
     path = get_inbox_path()
     if not is_inbox_enabled() or not os.path.isdir(path):
@@ -74,7 +74,7 @@ def iter_inbox_files(*, recursive: bool = True) -> list[str]:
         return path.casefold().endswith('.xmp') and os.path.isfile(path[:-4])
 
     try:
-        files = [found.path for found in Walk(path, depth=None if recursive else 0)
+        files = [found.path for found in Walk(path, depth=None if recursive else 0, skipped=skipped)
                  if not _is_metadata_sidecar(found.path)]
     except OSError:
         return []

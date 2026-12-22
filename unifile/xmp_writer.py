@@ -16,6 +16,8 @@ import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
+from unifile.cloud_storage import is_placeholder_file
+
 # ── Namespace registry ────────────────────────────────────────────────────────
 _NS = {
     'x':       'adobe:ns:meta/',
@@ -305,7 +307,7 @@ def read_sidecar_tags(file_path: str) -> list[str]:
     and UniFile tags coexist.
     """
     sidecar = _sidecar_path(file_path)
-    if not os.path.isfile(sidecar):
+    if not os.path.isfile(sidecar) or is_placeholder_file(sidecar):
         return []
     try:
         raw = _strip_xpacket(open(sidecar, 'rb').read())

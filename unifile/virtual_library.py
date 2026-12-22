@@ -9,7 +9,7 @@ import shutil
 from datetime import datetime
 
 from unifile.sqlite_policy import connect_sqlite
-from unifile.walker import Walk
+from unifile.walker import Skipped, Walk
 
 
 class VirtualLibrary:
@@ -92,14 +92,14 @@ class VirtualLibrary:
         ''')
         self._conn.commit()
 
-    def scan_directory(self, callback=None) -> int:
+    def scan_directory(self, callback=None, skipped: Skipped | None = None) -> int:
         """Scan the root directory and add new files to the library.
 
-        Returns the number of newly added files.
+        Returns the number of newly added files. What was left alone, and why, goes into *skipped*.
         """
         count = 0
         all_files = []
-        for found in Walk(self._root, cloud=True):  # only names, sizes and dates are kept
+        for found in Walk(self._root, cloud=True, skipped=skipped):  # only names, sizes and dates are kept
             all_files.append((found.path, os.path.relpath(found.path, self._root), found.name))
 
         for i, (full, rel, name) in enumerate(all_files):

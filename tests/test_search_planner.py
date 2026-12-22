@@ -136,3 +136,26 @@ def test_tag_library_panel_rejects_stale_search_generation(qtbot):
 
     panel._on_search_results(2, "new query", [], [])
     assert panel.lbl_selection_info.text() == "No matching files found"
+
+
+def test_the_preview_shows_a_thumbnail_and_the_start_of_a_text(tmp_path, qtbot):
+    from PIL import Image
+
+    from unifile.dialogs.tag_library import TagLibraryPanel
+
+    Image.new("RGB", (300, 200), "red").save(tmp_path / "a.png")
+    (tmp_path / "b.txt").write_text("Dear Ann,\nthe keys are under the mat.", encoding="utf-8")
+    panel = TagLibraryPanel()
+    qtbot.addWidget(panel)
+    panel._lib = _open_library(tmp_path)
+    try:
+        assert panel._lib.add_entries_bulk([str(tmp_path / "a.png"), str(tmp_path / "b.txt")]) == 2
+        panel._refresh_entries()
+        shown = {}
+        for row in range(2):
+            panel.tbl_entries.selectRow(row)
+            shown[panel._preview_filename.text()] = (
+                panel._preview_thumb.text(), panel._preview_thumb.pixmap().isNull())
+        assert shown == {"a.png": ("", False), "b.txt": ("Dear Ann, the keys are under the mat.", True)}
+    finally:
+        panel._lib.close()

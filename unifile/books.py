@@ -27,7 +27,7 @@ from typing import Any
 from unifile import __version__
 from unifile.network import request_bytes, request_json
 from unifile.tagging.library import TagLibrary
-from unifile.walker import Walk
+from unifile.walker import Skipped, Walk
 
 BOOK_EXTENSIONS = frozenset({".epub", ".pdf", ".mobi", ".azw3"})
 BOOK_TAG = "book"
@@ -115,6 +115,7 @@ class BookScanResult:
     applied: int = 0
     looked_up: int = 0
     covers_downloaded: int = 0
+    left_alone: dict[str, Any] = field(default_factory=lambda: Skipped().to_dict())
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +127,7 @@ class BookScanResult:
             "applied": self.applied,
             "looked_up": self.looked_up,
             "covers_downloaded": self.covers_downloaded,
+            "left_alone": self.left_alone,
         }
 
 
@@ -301,11 +303,14 @@ def _extract_epub(path: Path, metadata: BookMetadata) -> BookMetadata:
 def _extract_pdf(path: Path, metadata: BookMetadata) -> BookMetadata:
     try:
         from pypdf import PdfReader
+        from pypdf.errors import DependencyError, PyPdfError
     except ImportError:
         metadata.warnings.append("pypdf is not installed; using filename metadata")
         return metadata
-    reader = PdfReader(str(path))
-    info = reader.metadata or {}
+    try:
+        info = PdfReader(str(path)).metadata or {}
+    except (DependencyError, PyPdfError) as exc:
+        raise BookMetadataError(f"the PDF can't be read ({exc})") from exc
     metadata.title = _clean(info.get("/Title")) or metadata.title
     metadata.authors = _as_list(info.get("/Author")) or metadata.authors
     subject = _clean(info.get("/Subject"))
@@ -336,7 +341,7 @@ def extract_book_metadata(path: str | os.PathLike[str]) -> BookMetadata:
     return metadata
 
 
-def iter_book_files(source: str | os.PathLike[str]) -> Iterable[Path]:
+def iter_book_files(source: str | os.PathLike[str], skipped: Skipped | None = None) -> Iterable[Path]:
     """Yield supported ebook files recursively in deterministic order."""
     root = Path(source).expanduser()
     if root.is_file():
@@ -345,7 +350,7 @@ def iter_book_files(source: str | os.PathLike[str]) -> Iterable[Path]:
         return
     if not root.is_dir():
         return
-    for found in Walk(root):
+    for found in Walk(root, skipped=skipped):
         path = Path(found.path)
         if path.suffix.casefold() in BOOK_EXTENSIONS:
             yield path
@@ -650,13 +655,14 @@ def scan_book_library(
     if lookup and client is None:
         cache_root = target_path or (source_path if source_path.is_dir() else source_path.parent)
         client = BookMetadataClient(cache_root / ".unifile" / BOOK_CACHE_NAME)
+    skipped = Skipped()
     library = TagLibrary(str(target_path)) if target_path else None
     if library and not library.open():
         result.errors.append(f"could not open UniFile library: {target_path}")
         return result
     try:
         cover_root = (target_path or (source_path if source_path.is_dir() else source_path.parent)) / ".unifile" / BOOK_COVER_DIR
-        for path in iter_book_files(source_path):
+        for path in iter_book_files(source_path, skipped):
             try:
                 metadata = extract_book_metadata(path)
                 if lookup and client:
@@ -673,9 +679,12 @@ def scan_book_library(
                     result.applied += 1
             except (OSError, ValueError, BookMetadataError) as exc:
                 result.errors.append(f"{path}: {exc}")
+    except OSError as exc:
+        result.errors.append(f"could not read {source_path}: {exc.strerror or exc}")
     finally:
         if library:
             library.close()
+    result.left_alone = skipped.to_dict()
     return result
 
 

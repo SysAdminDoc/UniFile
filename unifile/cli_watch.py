@@ -23,6 +23,7 @@ from unifile.cli_scan import (
 from unifile.config import is_protected
 from unifile.fileops import StepError
 from unifile.journal import Journal
+from unifile.walker import Skipped, every_file
 
 WATCH_SCHEMA_VERSION = "1"
 DEFAULT_SETTLE_SECONDS = 0.5
@@ -32,6 +33,16 @@ DEFAULT_POLL_SECONDS = 0.25
 def _signature(path: Path) -> tuple[int, int]:
     stat = path.stat()
     return stat.st_size, stat.st_mtime_ns
+
+
+def _is_gone(path: str) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass  # in a folder that can't be read right now
+    return False
 
 
 class WatchDaemon:
@@ -82,16 +93,28 @@ class WatchDaemon:
             )
             for category in self.categories
         ]
+        self._left_alone = Skipped()
+        self._online: set[str] = set()  # only in the cloud right now
+        self._once_downloaded: set[str] = set()  # couldn't be sorted without their content, so they get another go
+        self._away = False
         initial = self._snapshot()
         self._seen: dict[str, tuple[int, int]] = {} if include_existing else initial
+        # What was there all along stays old, also when the reason it was left alone goes away.
+        self._before: dict[str, tuple[int, int]] = {} if include_existing else every_file(source_path)
         self._pending: dict[str, dict[str, Any]] = {}
         self._journal = Journal("watch", str(source_path))  # everything one run moves is undone together
         self._stop_event = threading.Event()
         self._stop_requested = False
 
     def _snapshot(self) -> dict[str, tuple[int, int]]:
-        return {found.path: (found.info.st_size, found.info.st_mtime_ns)
-                for found in _walk(self.source_path, self.destination_roots)}
+        walk = _walk(self.source_path, self.destination_roots)
+        files, online = {}, set()
+        for found in walk:
+            files[found.path] = (found.info.st_size, found.info.st_mtime_ns)
+            if found.cloud:
+                online.add(found.path)
+        self._left_alone, self._online = walk.skipped, online
+        return files
 
     def request_stop(self, *_signal_args) -> None:
         """Request a graceful stop; the run loop flushes settled work."""
@@ -105,13 +128,31 @@ class WatchDaemon:
     def poll_once(self, now: float | None = None) -> list[dict[str, Any]]:
         """Detect arrivals and process files that have settled."""
         current_time = time.monotonic() if now is None else float(now)
-        current = self._snapshot()
+        try:
+            current = self._snapshot()
+        except OSError as exc:  # a drive that went to sleep or a network that dropped comes back
+            told, self._away = self._away, True
+            return [] if told else [{
+                "version": WATCH_SCHEMA_VERSION, "timestamp": datetime.now().isoformat(),
+                "path": str(self.source_path), "status": "waiting", "action": "waiting",
+                "reason": f"The folder can't be read right now: {exc.strerror or exc}",
+            }]
+        self._away = False
 
         for path in set(self._seen) - set(current) - set(self._pending):
+            signature = self._seen.pop(path)
+            if _is_gone(path):
+                self._before.pop(path, None)
+            else:
+                self._before[path] = signature
+
+        downloaded = self._once_downloaded - self._online
+        self._once_downloaded -= downloaded
+        for path in downloaded:
             self._seen.pop(path, None)
 
         for path, file_signature in current.items():
-            previous = self._seen.get(path)
+            previous = self._seen.get(path, self._before.get(path))
             pending = self._pending.get(path)
             if previous != file_signature:
                 self._seen[path] = file_signature
@@ -133,7 +174,12 @@ class WatchDaemon:
             pending = self._pending.pop(path, None)
             if pending is None:
                 continue
-            events.append(self._process(Path(path), tuple(pending["signature"])))
+            event = self._process(Path(path), tuple(pending["signature"]))
+            if path in self._online:
+                event["cloud_only"] = True
+                if event["action"] == "error" or event["action"] == "classified" and not event["item"]["selected"]:
+                    self._once_downloaded.add(path)
+            events.append(event)
         return events
 
     def _process(self, path: Path, file_signature: tuple[int, int]) -> dict[str, Any]:
@@ -268,7 +314,9 @@ class WatchDaemon:
             "poll_seconds": self.poll_seconds,
             "stopped": self._stop_requested,
             "events": events,
-            "detected": len(events),
+            "left_alone": self._left_alone.to_dict(),
+            "cloud_only": sum(1 for event in events if event.get("cloud_only")),
+            "detected": sum(1 for event in events if event.get("status") != "waiting"),
             "moved": sum(1 for event in events if event.get("action") == "moved"),
             "errors": sum(1 for event in events if event.get("status") == "error"),
             "deferred": sum(1 for event in events if event.get("status") == "deferred"),

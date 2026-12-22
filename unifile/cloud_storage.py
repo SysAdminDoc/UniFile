@@ -388,7 +388,7 @@ def is_cloud_only(name: str, attributes: int, is_folder: bool = False) -> bool:
         # Every sync app has to set this on a file it hasn't downloaded. On a folder it only means that
         # the names in it are fetched when it's listed, and the files themselves may all be here.
         flags |= _FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-    return name.lower().endswith(_PLACEHOLDER_SUFFIXES) or bool(attributes & flags)
+    return not is_folder and name.lower().endswith(_PLACEHOLDER_SUFFIXES) or bool(attributes & flags)
 
 
 def is_placeholder_file(path: str | os.PathLike[str]) -> bool:

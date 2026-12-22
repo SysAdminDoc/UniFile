@@ -45,7 +45,7 @@ from unifile.categories import (
 )
 from unifile.classifier import tiered_classify
 from unifile.cloud_storage import is_placeholder_file
-from unifile.config import is_protected
+from unifile.config import holds_protected, is_protected
 from unifile.csv_rules import check_csv_rules, preload_csv_rules
 from unifile.duplicates import _PHASH_IMAGE_EXTS, ProgressiveDuplicateDetector
 from unifile.engine import RenameTemplateEngine, RuleEngine, apply_rule_delta
@@ -267,6 +267,9 @@ class _ScanCheckpointTracker:
         """Stage one result and commit every 500 newly emitted items."""
         if not self.enabled:
             return
+        path = result.get('full_src')
+        if path and not result.get('is_folder') and is_placeholder_file(path):
+            return  # sorted by its name. Once it's downloaded there's more to go by.
         self.cache.checkpoint_store(
             self.scan_id, item_key, position, dict(result)
         )
@@ -373,6 +376,8 @@ def _whole_folders(paths: list[str], skipped: Skipped) -> list[Path]:
         project = project_at(path)
         if project and project.installed:
             skipped.add(path, "project", project.why)
+        elif holds_protected(path):
+            skipped.add(path, "protected", "There's a protected folder in it")
         else:
             movable.append(Path(path))
     return movable
@@ -1893,22 +1898,30 @@ class ScanFilesWorker(QThread):
             self.log.emit(f"  Loaded .unifile_ignore ({len(ignore.patterns)} patterns)")
         walk = Walk(src, depth=self.scan_depth, cloud=True, ignore=ignore, leave=self._is_junk,
                     protected=is_protected, cancel=lambda: self._cancelled)
+        folders, cloud_only = [], 0
         try:
             for folder in walk.folders():
+                folders.append(folder)
                 if self.include_files:
-                    result.extend((Path(found.path), False) for found in folder.files
-                                  if not self.ext_filter
-                                  or os.path.splitext(found.name)[1].lower() in self.ext_filter)
+                    listed = [found for found in folder.files if not self.ext_filter
+                              or os.path.splitext(found.name)[1].lower() in self.ext_filter]
+                    result.extend((Path(found.path), False) for found in listed)
+                    cloud_only += sum(found.cloud for found in listed)
                 if self.include_folders and not self.ext_filter and folder.depth <= max(0, self.scan_depth - 1):
                     # The walk reports the projects and apps it would have gone into itself.
                     noted = walk.skipped if folder.depth == self.scan_depth else Skipped()
                     result.extend((path, True) for path in _whole_folders(folder.folders, noted))
         except OSError as e:
             self.log.emit(f"  ERROR: {e}")
+        walk.skipped.cloud_only = cloud_only
         for line in walk.skipped.lines():
             self.log.emit(f"  {line}")
         # A folder isn't offered next to its own contents: moving it would pull them out from under their own rows.
         opened = {parent for path, _ in result for parent in path.parents}
+        # Nor is one with something in it that the scan just said it left alone.
+        for folder in folders:
+            if folder.left - {"hidden", "junk"}:
+                opened.update((Path(folder.path), *Path(folder.path).parents))
         result = [(path, is_folder) for path, is_folder in result if not is_folder or path not in opened]
         collapsed, self._raw_families = collapse_raw_photo_pairs(result)
         return collapsed

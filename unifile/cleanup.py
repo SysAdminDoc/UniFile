@@ -63,7 +63,7 @@ def scan_empty_folders(root: str, *, ignore_hidden: bool = True,
     walk = _walk(root, hidden=not ignore_hidden, ignore_system=ignore_system, skipped=skipped)
     # Each folder comes before the ones inside it, so going backwards settles those first.
     for folder in reversed(list(walk.folders())):
-        if not folder.depth or folder.files or not folder.whole or not empty.issuperset(folder.folders):
+        if not folder.depth or folder.files or folder.left or not empty.issuperset(folder.folders):
             continue
         empty.add(folder.path)
         try:
@@ -486,14 +486,27 @@ def scan_orphaned_shortcuts(root: str, *, depth: int = 99,
     if sys.platform != 'win32':
         return []
 
-    results = []
     try:
+        import pythoncom
         import win32com.client
-        shell = win32com.client.Dispatch("WScript.Shell")
     except ImportError:
-        # Fallback: just check if .lnk files exist but can't resolve targets
-        return results
+        return []
+    pythoncom.CoInitialize()  # every thread that uses COM needs its own
+    try:
+        shell = win32com.client.Dispatch("WScript.Shell")
+        return _orphaned_shortcuts(root, shell, depth, progress_cb, item_cb, skipped)
+    except pythoncom.com_error as exc:  # Windows Script Host can be turned off
+        if progress_cb:
+            progress_cb(f"Shortcuts couldn't be checked: {exc.strerror}")
+        return []
+    finally:
+        shell = None
+        pythoncom.CoUninitialize()
 
+
+def _orphaned_shortcuts(root: str, shell, depth: int, progress_cb: Callable | None, item_cb: Callable | None,
+                        skipped: Skipped | None) -> list[CleanupItem]:
+    results = []
     for found in _walk(root, depth=depth, skipped=skipped):
         if not found.name.lower().endswith('.lnk'):
             continue
@@ -612,6 +625,18 @@ def _fmt_size(size_bytes: int) -> str:
     return f"{size_bytes:.1f} PB"
 
 
+def _still_empty(folder: str) -> bool:
+    """Whether there's really no file anywhere in *folder*, by the plain list of names in it."""
+    pending = [folder]
+    while pending:
+        with os.scandir(pending.pop()) as listing:
+            for entry in listing:
+                if not entry.is_dir(follow_symlinks=False) or entry.is_junction():
+                    return False
+                pending.append(entry.path)
+    return True
+
+
 def delete_items(items: list[CleanupItem], *, use_trash: bool = True,
                  progress_cb: Callable = None) -> tuple:
     """Delete selected cleanup items.
@@ -659,6 +684,8 @@ def delete_items(items: list[CleanupItem], *, use_trash: bool = True,
             continue
         try:
             if item.category == "empty_folder":
+                if not _still_empty(item.path):
+                    raise StepError("There's something in it now.")
                 if _send2trash:
                     _send2trash(item.path)
                 else:
@@ -722,6 +749,8 @@ def quarantine_items(items: list[CleanupItem], *, recovery_dir: str = None,
             try:
                 if not os.path.lexists(source):
                     raise StepError("It isn't there any more.")
+                if item.category == "empty_folder" and not _still_empty(source):
+                    raise StepError("There's something in it now.")
                 journal.move(source, destination, category=item.category,
                              cleanup_recovery=True, reason=item.reason)
             except StepError as exc:
