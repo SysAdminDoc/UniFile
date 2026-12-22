@@ -44,7 +44,7 @@ from unifile.ollama import (
     normalize_vision_batch_size,
     save_ollama_settings,
 )
-from unifile.photos import _PHOTO_FOLDER_PRESETS, FaceDB, load_photo_settings, save_photo_settings
+from unifile.photos import _PHOTO_FOLDER_PRESETS, FaceDB, load_photo_settings, save_photo_settings, sface_file
 from unifile.profiles import get_active_profile_name, get_confidence_tiers, get_profile_names
 from unifile.workers import (
     ModelDeleteWorker,
@@ -627,12 +627,14 @@ class PhotoSettingsDialog(QDialog):
 
         self.chk_face = QCheckBox("Face recognition (detect and organize by person)")
         self.chk_face.setChecked(self.settings.get('face_recognition_enabled', False))
-        if not HAS_FACE_RECOGNITION and not HAS_CV2:
-            self.chk_face.setToolTip("Requires face_recognition or opencv-python-headless")
+        if not HAS_FACE_RECOGNITION:
+            self.chk_face.setToolTip("Needs OpenCV and Pillow: pip install opencv-python-headless Pillow")
             self.chk_face.setEnabled(False)
             self.chk_face.setChecked(False)
-        elif not HAS_FACE_RECOGNITION:
-            self.chk_face.setToolTip("face_recognition not installed - will use OpenCV face count only (no identity matching)")
+        elif not sface_file():
+            self.chk_face.setText("Face recognition (the first scan downloads an 11 MB model from OpenCV)")
+            self.chk_face.setToolTip("Photos are only looked at on this computer. The model is downloaded once from "
+                                     "OpenCV's GitHub page and nothing is sent.")
         layout.addWidget(self.chk_face)
 
         row_face = QHBoxLayout()
@@ -641,7 +643,7 @@ class PhotoSettingsDialog(QDialog):
         self.btn_face_mgr.setProperty("class", "toolbar")
         self.btn_face_mgr.setEnabled(HAS_FACE_RECOGNITION)
         if not HAS_FACE_RECOGNITION:
-            self.btn_face_mgr.setToolTip("Requires face_recognition library for identity management")
+            self.btn_face_mgr.setToolTip("Needs OpenCV and Pillow")
         self.btn_face_mgr.clicked.connect(self._open_face_manager)
         row_face.addWidget(self.btn_face_mgr)
         row_face.addStretch()
@@ -659,8 +661,6 @@ class PhotoSettingsDialog(QDialog):
             deps.append("reverse_geocoder")
         if HAS_CV2:
             deps.append("OpenCV")
-        if HAS_FACE_RECOGNITION:
-            deps.append("face_recognition")
         dep_text = f"Available: {', '.join(deps)}" if deps else "No optional photo packages installed"
         lbl_deps = QLabel(dep_text)
         lbl_deps.setStyleSheet(f"color: {_t['disabled']}; font-size: 10px;")
@@ -702,9 +702,8 @@ class PhotoSettingsDialog(QDialog):
         if not HAS_CV2:
             self.chk_blur.setEnabled(False)
             self.spn_blur.setEnabled(False)
-        if not HAS_FACE_RECOGNITION and not HAS_CV2:
-            self.chk_face.setEnabled(False)
         if not HAS_FACE_RECOGNITION:
+            self.chk_face.setEnabled(False)
             self.btn_face_mgr.setEnabled(False)
 
     def _on_preset_changed(self, idx):
@@ -784,8 +783,8 @@ class FaceManagerDialog(QDialog):
         ))
 
         if not HAS_FACE_RECOGNITION:
-            warn = QLabel("face_recognition library not installed - face identity management unavailable.\n"
-                          "Install with: pip install cmake dlib face_recognition")
+            warn = QLabel("People can't be shown because OpenCV or Pillow isn't installed.\n"
+                          "Install with: pip install opencv-python-headless Pillow")
             warn.setStyleSheet("color: #f38ba8; font-size: 11px; padding: 8px;")  # semantic: error
             warn.setWordWrap(True)
             layout.addWidget(warn)
@@ -800,7 +799,9 @@ class FaceManagerDialog(QDialog):
         row_tol.addWidget(QLabel("Match Tolerance"))
         self.sld_tolerance = QSlider(Qt.Orientation.Horizontal)
         self.sld_tolerance.setRange(30, 90)
-        tol_val = int((self._face_db.tolerance if self._face_db else 0.6) * 100)
+        self.sld_tolerance.setAccessibleName("Match tolerance")
+        self.sld_tolerance.setAccessibleDescription("Lower is stricter, higher is more lenient")
+        tol_val = round((self._face_db.tolerance if self._face_db else 0.55) * 100)
         self.sld_tolerance.setValue(tol_val)
         self.sld_tolerance.valueChanged.connect(self._on_tolerance_changed)
         row_tol.addWidget(self.sld_tolerance, 1)
@@ -816,10 +817,10 @@ class FaceManagerDialog(QDialog):
         # ── Face list ───────────────────────────────────────────────────────
         self.lst_faces = QListWidget()
         self.lst_faces.setIconSize(QSize(64, 64))
+        self.lst_faces.setAccessibleName("Saved people")
+        self.lst_faces.setAccessibleDescription("Pick someone to rename or delete")
         self.lst_faces.itemSelectionChanged.connect(self._update_actions)
         layout.addWidget(self.lst_faces, 1)
-
-        self._refresh_list()
 
         # ── Buttons ─────────────────────────────────────────────────────────
         row_btns = QHBoxLayout()
@@ -836,7 +837,8 @@ class FaceManagerDialog(QDialog):
         btn_close.clicked.connect(self._close_and_save)
         row_btns.addWidget(btn_close)
         layout.addLayout(row_btns)
-        self._update_actions()
+        self._refresh_list()
+        ensure_accessible_metadata(self, "Face Library")
 
     def _refresh_list(self):
         self.lst_faces.clear()
@@ -846,6 +848,10 @@ class FaceManagerDialog(QDialog):
             return
         for face in self._face_db.get_all_summaries():
             text = f"{face['label']}  ({face['sample_count']} samples)"
+            if face['relearn']:
+                text += "\nLearned again in the next photo scan"
+            elif not face['matchable']:
+                text += "\nCan't be recognized: no face found in the saved picture"
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, face['id'])
             if face.get('thumbnail'):
@@ -863,6 +869,11 @@ class FaceManagerDialog(QDialog):
             if count else
             "No saved face clusters yet."
         )
+        if any(not face['matchable'] and not face['relearn'] for face in self._face_db.get_all_summaries()):
+            self.lbl_face_summary.setText(
+                self.lbl_face_summary.text() + " Someone who can't be recognized shows up in the next scan as a new "
+                "person. Give that new person the same name and the two become one."
+            )
         self._update_actions()
 
     def _on_tolerance_changed(self, val):

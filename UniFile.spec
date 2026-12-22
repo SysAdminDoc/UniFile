@@ -16,6 +16,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ('unifile/translations', 'unifile/translations'),
+        ('unifile/models', 'unifile/models'),
         ('icon.ico', '.'),
         ('icon.png', '.'),
         # Packages PyInstaller has no hook for.

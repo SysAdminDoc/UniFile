@@ -292,7 +292,7 @@ require the dialog's review button.
 - HEIC and WebP photos become JPGs only when you ask, under Tools > Convert Photos to JPG. The originals go to the Recycle Bin and undo brings them back.
 - Photo map view with geotagged markers (Leaflet)
 - AI event grouping, which clusters photos by what a vision model sees in them
-- Face detection and person-based organization (optional)
+- Face recognition that groups photos by person, once you turn it on in the photo settings. It runs on your PC with OpenCV and two small models, [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) and [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface). Both come with the packaged app. If you run UniFile from source, the first photo scan downloads SFace (11 MB) from OpenCV's GitHub page.
 - Virtualized thumbnail grid with fixed-size item delegates and visible-item loading; large PC result tables use a lazy `QAbstractTableModel`/`QTableView` surface instead of one widget per result
 - Shared thumbnail cache stores encoded previews in a bounded SQLite-indexed filesystem cache with read-only `mmap` reads and LRU eviction; configure or clear it at Settings → All Settings → System → Thumbnail Cache
 
@@ -389,6 +389,7 @@ unifile/
 │   └── library.py       # TagLibrary CRUD API
 ├── media/
 │   └── providers.py     # Video, book, audiobook, and audio APIs + guessit parser
+├── models/              # YuNet face detector and the licenses of both face models
 └── dialogs/
     ├── tag_library.py   # Tag Library browser panel
     ├── media_lookup.py  # Media Lookup panel (video/book/audio search)
@@ -647,7 +648,7 @@ approval queue / a CI job):
 - **Python 3.11+** (the portable ZIP brings its own)
 - **8 GB RAM** minimum (for Ollama LLM models)
 - **~5 GB disk space** for the default `qwen2.5:7b` model
-- **Internet connection** only when you choose to install dependencies or download AI models
+- **Internet connection** only when you choose to install dependencies, download AI models or, from source, turn on face recognition
 - Works without Ollama by falling back to the rule-based engine
 
 Install optional dependencies with `pip install -e ".[full]"`. Missing optional packages disable their related feature instead of triggering runtime installs. `pyproject.toml` is the dependency source of truth; parser-heavy optional packages use audited lower bounds and `requirements.txt` delegates to the runtime/dev extras.

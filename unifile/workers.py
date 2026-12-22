@@ -14,16 +14,11 @@ from pathlib import Path
 
 from PyQt6.QtCore import QMutex, QObject, QRunnable, QThread, pyqtSignal
 
-# Optional image library — imported here so the face-recognition /
-# _detect_faces_full code path can reference _cv2 / _face_recognition directly.
+# Optional image library for the blur check in VisionRunnable.
 try:
     import cv2 as _cv2
 except ImportError:
     _cv2 = None
-try:
-    import face_recognition as _face_recognition
-except (ImportError, SystemExit):
-    _face_recognition = None
 
 from unifile.bootstrap import (
     HAS_CV2,
@@ -106,12 +101,12 @@ from unifile.ollama import (
 )
 from unifile.photos import (
     _PHOTO_SCENES,
-    FaceDB,
     _compute_blur_score,
     _detect_faces_count_only,
     _detect_faces_full,
     _reverse_geocode,
     load_photo_settings,
+    open_face_db,
 )
 from unifile.plugins import PluginManager
 from unifile.raw_photos import (
@@ -1941,28 +1936,16 @@ class VisionRunnable(QRunnable):
                     pass
 
             # ── Face detection ───────────────────────────────────────────────
-            if HAS_FACE_RECOGNITION and self.photo_settings.get('face_recognition', False):
+            if HAS_FACE_RECOGNITION and self.face_db and self.photo_settings.get('face_recognition_enabled', False):
+                if self.face_mutex:
+                    self.face_mutex.lock()
                 try:
-                    image = _face_recognition.load_image_file(self.filepath)
-                    locations = _face_recognition.face_locations(image)
-                    result['face_count'] = len(locations)
-                    if locations and self.face_db is not None:
-                        encodings = _face_recognition.face_encodings(image, locations)
-                        persons = []
-                        if self.face_mutex:
-                            self.face_mutex.lock()
-                        try:
-                            for enc in encodings:
-                                name = self.face_db.identify(enc)
-                                persons.append(name)
-                        finally:
-                            if self.face_mutex:
-                                self.face_mutex.unlock()
-                        result['persons'] = persons
-                        result['primary_person'] = persons[0] if persons else ''
-                    self.signals.log.emit(f"    [FACE] {fname}: {len(locations)} face(s)")
-                except Exception as e:
-                    self.signals.log.emit(f"    [FACE] {fname}: {e}")
+                    faces = _detect_faces_full(self.filepath, self.face_db)
+                finally:
+                    if self.face_mutex:
+                        self.face_mutex.unlock()
+                result.update(faces)
+                self.signals.log.emit(f"    [FACE] {fname}: {faces.get('error') or str(faces['face_count']) + ' face(s)'}")
 
         except Exception as e:
             self.signals.log.emit(f"    [VISION_RUNNABLE] {fname}: {e}")
@@ -2438,20 +2421,22 @@ class ScanFilesLLMWorker(QThread):
                             self.log.emit(f"    [BLUR] {blur:.1f} ({label})")
 
                     # Face recognition
-                    if _photo_s_ext.get('face_recognition_enabled'):
-                        if HAS_FACE_RECOGNITION:
-                            if not hasattr(_extract_and_emit, '_face_db'):
-                                _extract_and_emit._face_db = FaceDB()
+                    if _photo_s_ext.get('face_recognition_enabled') and HAS_FACE_RECOGNITION:
+                        if not hasattr(_extract_and_emit, '_face_db'):
+                            _extract_and_emit._face_db = open_face_db(self.log.emit, lambda: self._cancelled)
+                        if _extract_and_emit._face_db:
                             fr = _detect_faces_full(str(bd['item_path']), _extract_and_emit._face_db)
-                            if fr.get('face_count', 0) > 0:
+                            if fr['face_count'] > 0:
                                 item_meta['_photo_face_count'] = fr['face_count']
                                 item_meta['_photo_face_primary'] = fr['primary_person']
                                 item_meta['_photo_face_persons'] = fr['persons']
                                 names = ', '.join(fr['persons'][:5])
                                 self.log.emit(f"    [FACE] {fr['face_count']} face(s): {names}")
-                            else:
+                            elif fr['face_count'] == 0:
                                 item_meta['_photo_face_count'] = 0
-                        elif HAS_CV2:
+                            else:
+                                self.log.emit(f"    [FACE] {bd['name']}: {fr['error']}")
+                        else:
                             fc = _detect_faces_count_only(str(bd['item_path']))
                             if fc > 0:
                                 item_meta['_photo_face_count'] = fc
@@ -2967,14 +2952,12 @@ class ScanFilesLLMWorker(QThread):
                 f"  [CHECKPOINT] {checkpoint.resumed} items resumed without reclassification"
             )
         cache.close()
-        if hasattr(_extract_and_emit, '_face_db'):
-            try:
-                _extract_and_emit._face_db.save()
-                fc = _extract_and_emit._face_db.face_count()
-                self.log.emit(f"  [FACE] Database saved ({fc} known face(s))")
-            except Exception:
-                pass
-            del _extract_and_emit._face_db
+        face_db = getattr(_extract_and_emit, '_face_db', None)
+        if face_db:
+            if face_db.save():
+                self.log.emit(f"  [FACE] Database saved ({face_db.face_count()} known face(s))")
+            else:
+                self.log.emit("  [FACE] The people found in this scan couldn't be saved")
         self.finished.emit()
 
 

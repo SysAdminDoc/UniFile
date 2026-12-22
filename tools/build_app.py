@@ -37,6 +37,7 @@ def build(work: Path, dist: Path) -> Path:
         [uv, "venv", "--python", PYTHON_VERSION, "--python-preference", "system", str(venv)],
         [uv, "pip", "sync", "--python", str(python), "--require-hashes",
          "--build-constraints", str(LOCK_FILE), str(LOCK_FILE)],
+        [str(python), "-c", "from unifile import photos; photos.download_sface(photos._MODELS_DIR)"],
         [str(python), "-m", "PyInstaller", "--clean", "--noconfirm",
          "--workpath", str(work / "pyinstaller"), "--distpath", str(dist), str(ROOT / "UniFile.spec")],
         [str(python), str(ROOT / "tools" / "smoke_pyinstaller_build.py"), "--exe", str(executable),

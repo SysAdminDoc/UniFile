@@ -80,6 +80,9 @@ def frozen_app(tmp_path):
     (app / "_internal" / "cv2" / "cv2.pyd").write_bytes(b"MZ")
     (app / "_internal" / "winrt" / "windows" / "media" / "ocr").mkdir(parents=True)
     (app / "_internal" / "winrt" / "windows" / "media" / "ocr" / "_table.pywinrt").write_bytes(b"table")
+    (app / "_internal" / "unifile" / "models").mkdir(parents=True)
+    for name in ("face_detection_yunet_2026may.onnx", "face_recognition_sface_2021dec_int8bq.onnx"):
+        (app / "_internal" / "unifile" / "models" / name).write_bytes(b"model")
     (app / "licenses").mkdir()
     (app / "licenses" / "GPL-3.0.txt").write_text("GPL", encoding="utf-8")
     return app
@@ -99,6 +102,8 @@ def test_bundle_check_accepts_a_clean_app(frozen_app):
     (lambda app: (app / "licenses" / "GPL-3.0.txt").unlink(), "licenses folder is missing"),
     (lambda app: (app / "_internal" / "torch").mkdir(), "torch should not be bundled"),
     (lambda app: (app / "_internal/winrt/windows/media/ocr/_table.pywinrt").unlink(), "scans can't be read"),
+    (lambda app: (app / "_internal" / "face_recognition_models").mkdir(), "face_recognition_models should not be"),
+    (lambda app: next(app.rglob("face_recognition_sface*")).unlink(), "sface_2021dec_int8bq.onnx is missing"),
 ])
 def test_bundle_check_refuses(frozen_app, spoil, message):
     module = _load_module(ROOT / "tools" / "smoke_pyinstaller_build.py", "smoke_contents_refuse_test")

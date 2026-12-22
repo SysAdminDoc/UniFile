@@ -13,6 +13,9 @@ htmlcov/
 venv/
 *.egg-info/
 
+# make build downloads it
+unifile/models/face_recognition_sface_*.onnx
+
 # AI artifacts
 .ai/
 PROJECT_CONTEXT.md

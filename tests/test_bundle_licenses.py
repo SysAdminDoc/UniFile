@@ -54,6 +54,10 @@ def test_writes_the_license_of_every_bundled_package(bundler, tmp_path):
     assert "Some license" in (folder / "Some-Package-1.0.txt").read_text(encoding="utf-8")
     readme = (folder / "README.txt").read_text(encoding="utf-8")
     assert "Some-Package 1.0 (MIT)" in readme
+    assert "YuNet (face detection model, 2026may, MIT)" in readme
+    assert "SFace (face recognition model, 2021dec, Apache-2.0)" in readme
+    assert "Shiqi Yu" in (folder / "YuNet.txt").read_text(encoding="utf-8")
+    assert "Apache License" in (folder / "SFace.txt").read_text(encoding="utf-8")
     assert "Build-Tool" not in readme
 
 

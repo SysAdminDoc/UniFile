@@ -28,9 +28,8 @@ def _run(args, cwd=None):
 def _extract_json(stdout: str):
     """Extract the JSON object/array from stdout, tolerating non-JSON preamble.
 
-    The `face_recognition` package prints an install reminder to stdout at
-    import time (we can't suppress it without patching the library). Scan
-    for the first `{` or `[` that starts a parseable JSON value.
+    Optional packages may print to stdout at import time. Scan for the first
+    `{` or `[` that starts a parseable JSON value.
     """
     for i, ch in enumerate(stdout):
         if ch in "{[":

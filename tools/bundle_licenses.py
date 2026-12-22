@@ -1,4 +1,4 @@
-"""Put the license text of every bundled package next to the packaged app."""
+"""Put the license text of every bundled package and model next to the packaged app."""
 from __future__ import annotations
 
 import fnmatch
@@ -32,6 +32,11 @@ PARTS = [
      "position of each place by reverse_geocoder. It's under the Creative Commons Attribution 4.0 license:\n"
      "https://creativecommons.org/licenses/by/4.0/\n"),
 ]
+# The two networks behind face recognition, with the name of the license file in unifile/models.
+MODELS = (
+    ("YuNet", "face detection model, 2026may", "MIT", "face_detection_yunet"),
+    ("SFace", "face recognition model, 2021dec", "Apache-2.0", "face_recognition_sface"),
+)
 README = """UniFile {version}: licenses
 
 UniFile's own source code is under the MIT license. See UniFile-{version}.txt.
@@ -119,6 +124,14 @@ def write_licenses(
         link = SOURCE_CODE.get(key, "https://pypi.org/project/{name}/{version}/").format(
             name=name, version=package_version, minor=package_version.rpartition(".")[0])
         lines.append(f"{name} {package_version} ({_license_name(distribution)})\n    {link}\n")
+
+    for name, description, license_name, folder in MODELS:
+        text = (ROOT / "unifile" / "models" / f"{name}-LICENSE.txt").read_text(encoding="utf-8")
+        (target / f"{name}.txt").write_text(text, encoding="utf-8", newline="\n")
+        lines.append(
+            f"{name} ({description}, {license_name})\n"
+            f"    https://github.com/opencv/opencv_zoo/tree/main/models/{folder}\n"
+        )
 
     python_version = platform.python_version()
     python_license = Path(sys.base_prefix) / "LICENSE.txt"

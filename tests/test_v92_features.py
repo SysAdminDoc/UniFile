@@ -169,7 +169,7 @@ def test_workers_module_has_all_missing_imports():
         'subprocess', 'sys', 'MetadataExtractor', 'ArchivePeeker',
         '_JUNK_SUFFIXES', '_PHASH_IMAGE_EXTS', 'ModelRouter',
         '_ollama_generate', '_ollama_pull_model', '_llm_cache_get',
-        '_llm_cache_set', 'HAS_PILLOW', '_cv2', '_face_recognition',
+        '_llm_cache_set', 'HAS_PILLOW', '_cv2',
         'check_corrections', '_CategoryIndex', '_is_id_only_folder',
         '_extract_name_hints', 'ollama_test_connection',
         '_EVIDENCE_CONFIDENCE_THRESHOLD', '_escalate_classification',

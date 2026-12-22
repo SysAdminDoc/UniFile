@@ -36,7 +36,7 @@ from unifile.fileops import StepError
 from unifile.folder_rules import model, planner
 from unifile.journal import Journal
 from unifile.media.cover_art import cover_art_status
-from unifile.photos import _compute_blur_score, _detect_faces_count_only
+from unifile.photos import _compute_blur_score, _detect_faces_count_only, _detect_faces_full
 from unifile.tagging.library import TagLibrary
 from unifile.thumbnail_cache import encode_thumbnail
 from unifile.virtualized_view import _ThumbnailLoader
@@ -154,6 +154,7 @@ def test_cleanup_duplicates_and_health_ask_for_nothing(cloud):
     ollama._prepare_image_base64, _compute_blur_score, _detect_faces_count_only, extract_color_palette,
     lambda path: encode_thumbnail(path, 64), lambda path: ThumbnailLoader(path).run(), cover_art_status,
     metadata._read_zone_identifier_url, lambda path: _ThumbnailLoader(path, 64).run(),
+    lambda path: _detect_faces_full(path, None),
 ], ids=lambda look: look.__qualname__)
 def test_looking_at_a_file_does_not_download_it(cloud, look):
     for name in NAMES:

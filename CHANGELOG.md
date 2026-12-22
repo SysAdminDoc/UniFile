@@ -31,6 +31,8 @@ All notable changes to UniFile will be documented in this file.
 - UniFile needs Python 3.11 or newer when you run it from source. The Windows app brings its own.
 - The libraries that open photos, PDFs, archives and Photoshop files start at newer, fixed versions.
 - The portable ZIP is about half the size, 325 MB instead of 627 MB.
+- Face recognition uses two new models, YuNet and SFace, that anyone may use for anything. It mixes up far fewer people, takes about a quarter of the time and no longer needs dlib.
+- People you've already named keep their names. The next photo scan learns their faces again, and the Face Library shows anyone it couldn't read.
 - The packaged Windows app is under GPL v3 because it contains PyQt6. The source code is still MIT. The ZIP has a `licenses` folder with the license of everything inside it.
 - The ZIP's checksum file has the same name as the ZIP, with `.sha256` at the end.
 - The Ollama status is checked every 30 seconds while the window is open, also for Ollama in Docker or on another PC. Setting up Ollama and downloading a model only happen when you ask for it.
@@ -66,6 +68,8 @@ All notable changes to UniFile will be documented in this file.
 - Undo gets the right file back from the Recycle Bin when several files with the same name went there.
 - Undo no longer moves a different folder that has since taken the same name.
 - The first start after a crash no longer fails when one of the files is open in another program. It tries again at the next start.
+- The Face Library opens again. It used to crash.
+- Close-ups, small faces in group photos and photos lying on their side are recognized.
 - Tools > OCR Indexer reads the files in your library, and you can search for the text it finds with `field:file_text=invoice`. Its button did nothing before.
 - "Date taken" for JPEG photos now comes from the moment the photo was taken. It used to be the date the file was last edited.
 - The "Auto-apply" box in Watch Mode now works. It had no effect before. It only moves high-confidence results.

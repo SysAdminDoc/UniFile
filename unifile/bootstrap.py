@@ -8,7 +8,6 @@ import csv
 import gzip
 import hashlib
 import importlib.util
-import io
 import json
 import math
 import os
@@ -21,7 +20,6 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
-from contextlib import redirect_stdout
 from functools import lru_cache
 from importlib import metadata as importlib_metadata
 
@@ -84,7 +82,7 @@ def _bootstrap():
         'PyYAML>=6.0.3', 'tomli-w>=1.2.0',
         'pyacoustid>=1.3.1', 'musicbrainzngs>=0.7.1',
         'pdfminer.six>=20260107', 'pypdfium2>=5.12.1',
-        'cmake', 'dlib', 'face_recognition', 'isbnlib2>=3.11.7',
+        'isbnlib2>=3.11.7',
     ]
     if sys.platform == 'win32':
         optional += [
@@ -294,16 +292,8 @@ try:
 except ImportError:
     HAS_CV2 = False
 
-try:
-    # face_recognition prints a missing-model installation hint to stdout
-    # before raising SystemExit.  Keep headless JSON stdout machine-readable.
-    with redirect_stdout(io.StringIO()):
-        import face_recognition as _face_recognition
-        import numpy as _np
-    HAS_FACE_RECOGNITION = True
-except (ImportError, SystemExit):
-    # face_recognition calls quit() (SystemExit) when face_recognition_models is not installed
-    HAS_FACE_RECOGNITION = False
+# Faces are found and told apart by two small networks that OpenCV runs (see photos.py).
+HAS_FACE_RECOGNITION = HAS_CV2 and HAS_PILLOW
 
 try:
     import rarfile as _rarfile

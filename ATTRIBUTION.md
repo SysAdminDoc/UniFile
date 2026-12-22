@@ -30,6 +30,17 @@ was followed and no source was copied.
   UniFile does not ship shared fallback keys.
 - If you believe attribution is missing or incorrect, please open an issue.
 
+## Face recognition models
+
+Both come from [OpenCV Zoo](https://github.com/opencv/opencv_zoo) and are used
+unchanged. Their licenses are in `unifile/models/`, and both allow commercial
+use.
+
+| Model | License | Where it comes from |
+|-------|---------|---------------------|
+| [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), by Shiqi Yu and others | MIT | `face_detection_yunet_2026may.onnx`, kept in this repository. |
+| [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface), contributed by Yaoyao Zhong | Apache-2.0 | `face_recognition_sface_2021dec_int8bq.onnx`, put into the packaged app by `make build` and downloaded on first use everywhere else. |
+
 ## Third-party runtime dependencies
 
 Core + optional dependencies are listed in `requirements.txt` and
@@ -40,6 +51,7 @@ Core + optional dependencies are listed in `requirements.txt` and
 | PyQt6   | GPL-3.0 / commercial |
 | SQLAlchemy | MIT |
 | Pillow  | MIT-CMU |
+| OpenCV (opencv-python-headless) | Apache-2.0 |
 | rapidfuzz | MIT |
 | send2trash | BSD-3 |
 | mutagen | GPL-2.0-or-later |
