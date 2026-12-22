@@ -2,6 +2,29 @@
 
 All notable changes to UniFile will be documented in this file.
 
+## Unreleased
+
+### Added
+- Folder Rules (Settings > Folder Rules). Give a folder its own ordered rules and UniFile sorts it on request or whenever new files arrive. Conditions cover names, kinds, sizes, dates, text inside files, download sites and media details. Actions include move, copy, rename, category folders, Recycle Bin, shortcuts, open, print, run a program and notify. The idea comes from [RoboBasket](https://www.robobasket.com/) and [FolderFresh](https://github.com/Trihedron1240/FolderFresh).
+- A live list beside each folder rule of the files it catches, plus a preview of the whole folder where you can untick files before running it.
+- An activity log for Folder Rules with search, CSV export, and undo for a whole run or only the files you select.
+- Your own tags for Folder Rules, made from part of a file name, with a live example.
+- Saved folder layouts, so you can put every file back where it was.
+- Seven sets of starter rules, plus import and export. Imported rules never start watching by themselves.
+- The `folder-rules` command to preview, run, watch, undo, export and import the same rules without the window.
+- `--tray` starts UniFile in the system tray, and Folder Rules has a switch to start it there when you sign in to Windows.
+
+### Fixed
+- "Date taken" for JPEG photos now comes from the moment the photo was taken. It used to be the date the file was last edited.
+- The "Auto-apply" box in Watch Mode now works. It had no effect before. It only moves high-confidence results.
+- Watch Mode no longer cancels a scan that's already running, and it handles several changed folders one after another.
+- Conditions in the classification rule editor can be changed after you add them, and four size and age comparisons and two list comparisons are now offered. Closing the editor keeps the rule you were editing.
+- Seven command palette entries that never showed up are back: Tag Library, Media Lookup, Virtual Library, Statistics, Duplicates, Cleanup and Undo History.
+- Media Lookup made the main window taller than a 1080p screen. Its details pane scrolls now.
+- Labels inside cards no longer have a box drawn around each of them.
+- Reading video details and adding the Send To shortcut no longer flash a console window.
+- Exit in the tray menu always closes the app.
+
 ## [v9.3.34] - Roadmap Drain
 
 ### Added

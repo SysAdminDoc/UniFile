@@ -76,7 +76,7 @@ normalization.
 ## Code style
 
 - **Ruff** is the source of truth: `ruff check unifile/`. Line length 110.
-- **No comments that explain WHAT** — good names do that. Comments explain
+- **No comments that explain WHAT.** Good names do that. Comments explain
   WHY only (hidden constraint, workaround for a bug, subtle invariant).
 - **Error handling**: prefer narrow `except (SpecificErr, ...)` over bare
   `except Exception: pass`. Silent swallowing in scan/apply paths masks real
@@ -116,8 +116,8 @@ gh release create vX.Y.Z --title "vX.Y.Z" --notes "<changelog>"
 gh release upload vX.Y.Z dist/UniFile/UniFile.exe
 ```
 
-Tag, build, verify the artifact locally, then upload. No CI workflows
-involved — all builds happen on the maintainer's machine.
+Tag, build, verify the artifact locally, then upload. All builds happen on
+the maintainer's machine, without CI workflows.
 
 ## Reporting bugs
 

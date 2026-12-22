@@ -1,5 +1,5 @@
 ## Summary
-<!-- 1–3 bullets describing what changed and why. -->
+<!-- 1 to 3 bullets describing what changed and why. -->
 
 ## Related issue
 <!-- Fixes #123 / Related to #456 -->

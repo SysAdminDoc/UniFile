@@ -18,21 +18,22 @@
   <sub><em>If this project helps you, a coffee helps me keep working on it.</em></sub>
 </p>
 
-> Unified AI-powered file organization platform — combining tag-based library management, 7-level classification, LLM intelligence, cleanup tools, duplicate detection, and media metadata into a single premium dark-themed desktop app.
+> A dark-themed desktop app for getting files in order. It sorts them by your own rules or with local AI, keeps a tag library, finds duplicates and junk, and looks up details for movies, books and music.
 
 ![Screenshot](screenshot.png)
 
 ## Overview
 
-UniFile merges the best ideas from five file organization projects into one cohesive tool:
+UniFile builds on ideas from these projects. [ATTRIBUTION.md](ATTRIBUTION.md) has the details.
 
-| Source Project | Stars | What UniFile Takes From It |
-|----------------|-------|----------------------------|
-| [TagStudio](https://github.com/TagStudioDev/TagStudio) | 42k | Tag-based file library with hierarchical tags, aliases, color coding, field system |
-| [FileOrganizer](https://github.com/SysAdminDoc/FileOrganizer) | — | Foundation: 7-level classification, Ollama LLM, PyQt6 GUI, 384+ categories |
-| [Local-File-Organizer](https://github.com/QiuYannworworworworworworworwor/Local-File-Organizer) | 3.1k | AI file analysis with vision models (planned: Nexa SDK backend) |
-| [classifier](https://github.com/bhrigu123/classifier) | 1.1k | Rule-based file sorting by extension (planned: category preset merge) |
-| [mnamer](https://github.com/jkwill87/mnamer) | 1k | Media metadata lookup patterns via TMDb, OMDb, TVMaze, and `guessit` |
+| Source | What UniFile takes from it |
+|--------|----------------------------|
+| [TagStudio](https://github.com/TagStudioDev/TagStudio) | A tag library with nested tags, aliases, colors and fields |
+| [FileOrganizer](https://github.com/SysAdminDoc/FileOrganizer) | The foundation, with its 7-level classification, Ollama support, PyQt6 interface and 384+ categories |
+| [RoboBasket](https://www.robobasket.com/) and [FolderFresh](https://github.com/Trihedron1240/FolderFresh) | Folders with their own rules that stay sorted by themselves |
+| [Local-File-Organizer](https://github.com/QiuYannnn/Local-File-Organizer) | File analysis with local vision models |
+| [classifier](https://github.com/bhrigu123/classifier) | Sorting by extension, with importable presets |
+| [mnamer](https://github.com/jkwill87/mnamer) | Media lookup patterns for TMDb, OMDb, TVMaze and `guessit` |
 
 ## Quick Start
 
@@ -54,7 +55,38 @@ Ollama is optional. Install it from [ollama.com](https://ollama.com), start it w
 
 ## Features
 
-### Tag Library (NEW in v8.0)
+### Folder Rules
+
+Give a folder its own rules and UniFile keeps it sorted. Open **Settings > Folder Rules**, add a folder, then write a rule or start from one of the ready-made sets (tidy downloads, receipts by month, photos by date taken, music by artist and a few more).
+
+A rule reads like a sentence. When all, any or none of its conditions match, and no exception does, it runs its actions in order. The first rule that matches a file wins, unless you tell it to keep checking the ones below.
+
+| Part | What you can use |
+|------|------------------|
+| Conditions | Name, extension, kind, size, dates, text inside the file, the site it was downloaded from, its folder, and details such as artist, camera, author, pages or image size |
+| Actions | Move, copy, rename, sort into category folders, send to the Recycle Bin, create a shortcut, open, print, run a program, show a notification, or leave the file alone |
+| Tags | Build folders and names from the file, as in `Invoices\{created:yyyy}` or `{taken:yyyy-MM-dd} {name}`. You can also make your own tags from part of a file name |
+
+While you edit, the window lists the files in the folder that the rule would catch and what would happen to each. The Preview tab does the same for the whole folder and lets you untick files before you press Organize now.
+
+Tick **Watch this folder** and new files are sorted once they've finished arriving. UniFile can sit in the tray for that, and start there when you sign in to Windows. Rules about age ("older than 30 days") are checked on a schedule you pick.
+
+- Nothing is overwritten. A name that's already taken gets a number, or the file stays put. If you choose to replace, the old file goes to the Recycle Bin.
+- Every run is in the Activity tab, where you can undo all of it or only the files you select.
+- You can save a folder's layout before a big change and put every file back later.
+- If one of a folder's active rules has a mistake in it, the whole folder waits until you fix it.
+- Rules can be exported and shared. Imported rules never start watching by themselves, and any that run a program arrive switched off.
+
+The same rules work without the window:
+
+```bash
+python -m unifile folder-rules preview Downloads   # show what would happen
+python -m unifile folder-rules run Downloads       # do it
+python -m unifile folder-rules watch               # keep sorting until Ctrl+C
+python -m unifile folder-rules undo                # take back the last run
+```
+
+### Tag Library
 
 Full tag-based file management adapted from TagStudio's SQLAlchemy models:
 
@@ -71,7 +103,7 @@ Full tag-based file management adapted from TagStudio's SQLAlchemy models:
 | Bulk Operations | Scan directories, bulk-add files, batch tag assignment |
 | Tag Search | Real-time search across tags and entries |
 
-The tag library stores data in `.unifile/unifile_tags.sqlite` within your library directory — non-destructive, no files are modified.
+The tag library stores data in `.unifile/unifile_tags.sqlite` within your library directory. Your files aren't modified.
 When an adjacent `<filename>.<extension>.xmp` exists, its standard `dc:subject`
 keywords are imported additively when an entry is opened. Tag assignments also
 write the current UniFile tags back to that XMP sidecar without touching the
@@ -119,9 +151,9 @@ python -m unifile projects audit /path/to/projects --library /path/to/unifile-li
 
 `--apply` is explicit: resolved assets receive `project:*` and `project-reference` tags plus project names, project modified timestamps, and reference counts in the tag library. Binary project formats use bounded string extraction, while Final Cut bundles also inspect FCPXML/SQLite content and managed media.
 
-### Media Lookup (NEW in v8.0)
+### Media Lookup
 
-Unified movie, TV, book, audiobook, and audio metadata lookup powered by TMDb, TVDB, TVMaze, OMDb, OpenLibrary, Google Books, and MusicBrainz (adapted from mnamer):
+Look up movies, TV shows, books, audiobooks and music on TMDb, TVDB, TVMaze, OMDb, OpenLibrary, Google Books and MusicBrainz.
 TMDb, TVDB, OMDb, and OpenSubtitles use your own API keys via the Media Lookup panel or `API_KEY_TMDB`, `API_KEY_TVDB`, `API_KEY_OMDB`, and `API_KEY_OPENSUBTITLES`; TVDB can also use `API_KEY_TVDB_PIN`. TVMaze, OpenLibrary, Google Books, and MusicBrainz work without a key. OpenSubtitles downloads additionally require the user account credentials accepted by its API.
 
 Saved media, AI-provider, Envato, AcoustID, and OpenSubtitles credentials are stored in the operating-system keyring; environment variables take precedence. UniFile migrates supported legacy plaintext credential files into the keyring and removes the plaintext source without creating a backup copy. If the keyring is unavailable, UniFile does not read or persist plaintext secrets and reports that saving is unavailable.
@@ -144,9 +176,9 @@ Saved media, AI-provider, Envato, AcoustID, and OpenSubtitles credentials are st
 
 For format-level metadata work, select a file, open **Tools → Batch Metadata Editor**, and choose **Inspect Raw Metadata**. The inspector enumerates EXIF, XMP sidecar, ID3, mutagen audio, and PDF fields, lets you edit writable values in a proposed-value column, and requires an explicit preview before applying. JPEG/TIFF EXIF, ID3, mutagen, and PDF writes are atomic and backed up for undo; XMP changes remain non-destructive adjacent `.xmp` sidecars.
 
-### Nexa SDK Backend (NEW in v8.0)
+### Nexa SDK Backend
 
-Alternative local AI backend using Nexa SDK (adapted from Local-File-Organizer):
+A second local AI backend you can use instead of Ollama:
 
 | Feature | Description |
 |---------|-------------|
@@ -267,14 +299,15 @@ require the dialog's review button.
 
 - EXIF metadata extraction (date, camera, GPS)
 - Photo map view with geotagged markers (Leaflet)
-- AI event grouping — cluster photos by vision descriptions
+- AI event grouping, which clusters photos by what a vision model sees in them
 - Face detection and person-based organization (optional)
 - Virtualized thumbnail grid with fixed-size item delegates and visible-item loading; large PC result tables use a lazy `QAbstractTableModel`/`QTableView` surface instead of one widget per result
 - Shared thumbnail cache stores encoded previews in a bounded SQLite-indexed filesystem cache with read-only `mmap` reads and LRU eviction; configure or clear it at Settings → All Settings → System → Thumbnail Cache
 
 ### Watch Mode
 
-- Monitor folders and auto-organize new files
+- Scan folders with the PC File Organizer whenever new files arrive, and optionally move the high-confidence results without asking
+- Folders that have their own watched [Folder Rules](#folder-rules) are left to those rules
 - System tray integration with minimize-to-tray
 - Watch history log with timestamps
 
@@ -288,13 +321,9 @@ require the dialog's review button.
 | Feature | Description |
 |---------|-------------|
 | 7 Color Themes | Steam Dark, Catppuccin Mocha, OLED Black, GitHub Dark, Nord, Dracula, and WCAG AA High Contrast |
-| Accessibility Font Size | Settings → Accessibility adjusts the base UI size from 8–20 px with a live preview |
+| Accessibility Font Size | Settings → Accessibility adjusts the base UI size from 8 to 20 px with a live preview |
 | Screen Reader Support | Major controls expose Qt accessible names and descriptions for NVDA, JAWS, and Windows Narrator |
 | RTL Layout Support | Settings → Layout Direction supports automatic locale detection plus explicit left-to-right and right-to-left Qt BiDi layouts |
-| Review-First Workspace | Stronger hierarchy, calmer action layout, richer empty states, and clearer trust/status messaging across the main shell |
-| Premium Secondary Panels | Tag Library, Media Lookup, and Virtual Library now use clearer section hierarchy, calmer states, and theme-aware premium surfaces |
-| Refined Editor Workflows | Category and rule editors now use better summaries, calmer action emphasis, and clearer preview-oriented guidance for power users |
-| Guided Helper Dialogs | Before/After, Event Grouping, and rename-source picking now surface stronger summaries and more intentional review-first guidance |
 | Live Theme Preview | See themes applied instantly before committing |
 | Customizable Sidebar | Drag section headers to reorder Organize, Tools, Library, Smart Views, and Profile; click a header to collapse it; state persists in QSettings |
 | Before/After Preview | Visual directory tree comparison |
@@ -306,20 +335,20 @@ require the dialog's review button.
 
 ### Safety
 
-- **Preview before apply** — full destination tree preview before any files move
-- **Protected paths** — system folders guarded at scan, apply, and delete layers
-- **Safe merge-move** — merging into existing folders preserves all files
-- **Progressive hash dedup** — SHA-256 + perceptual hash prevents overwrites
-- **Full undo log** — every operation recorded with one-click rollback
-- **SQLite transaction replay** — apply operations are journaled in WAL mode and can be replayed newest-first by batch or by a configurable last-N count from Undo Timeline
-- **Disk space protection** — bulk moves and renames stop before execution when the destination would fall below the configurable free-space floor (500 MB by default); configure it in Settings → All Settings → System
-- **Checkpointed scans** — PC scans persist completed results to SQLite in 500-item batches and resume interrupted work without reclassifying unchanged items
-- **Background scan throttle** — scans yield between items and pause on known battery power by default; configure pacing and battery behavior in Settings → All Settings → System
-- **CSV audit trail** — every classification logged with timestamp, method, confidence
-- **Confidence tiers** — Auto-apply (90%+), Suggest (70–89%), and Skip (<70%) labels; scheduled applies use only the high-confidence tier, with per-profile overrides in Settings → All Settings → Confidence Tiers
-- **Crash handler** — unhandled exceptions saved to crash log with MessageBox notification
-- **Redacted diagnostics export** — Settings > Tools creates a support ZIP with paths, emails, and API keys removed
-- **Plugin trust gate** — local Python plugins are fingerprinted and must be explicitly trusted before execution
+- You see the full destination tree before any file moves.
+- System folders are protected when scanning, applying and deleting.
+- Merging into a folder that already exists keeps every file.
+- Duplicates are found by SHA-256 and perceptual hash, so nothing is overwritten by accident.
+- Every operation is recorded and can be rolled back with one click.
+- Apply operations are journaled in SQLite. Undo Timeline can replay them newest first, by batch or for the last few you choose.
+- Bulk moves and renames stop before they start if the destination would drop below the free space floor (500 MB by default). Change it in Settings → All Settings → System.
+- PC scans save finished results in batches of 500 and pick up where they stopped, without reclassifying files that haven't changed.
+- Scans yield between items and pause on battery power by default. Pacing and battery behavior are in Settings → All Settings → System.
+- Every classification is logged to CSV with its time, method and confidence.
+- Results are labeled Auto-apply (90% and up), Suggest (70 to 89%) or Skip (under 70%). Scheduled applies only use the first group. Each profile can have its own limits in Settings → All Settings → Confidence Tiers.
+- Unhandled errors go to a crash log, with a message box to tell you.
+- Settings > Tools can export a support ZIP with paths, emails and API keys removed.
+- Local Python plugins are fingerprinted and don't run until you trust them.
 
 ## Architecture
 
@@ -332,6 +361,9 @@ unifile/
 ├── categories.py        # 384+ category definitions
 ├── classifier.py        # 7-level classification engine
 ├── engine.py            # Rule engine, scheduler, templates
+├── folder_rules/        # Folder Rules engine: conditions, tags, planner, runner, undo, watcher
+├── cli_folder_rules.py  # The folder-rules command
+├── folder_rules_mixin.py # Folder Rules in the main window and tray
 ├── naming.py            # Smart rename logic
 ├── metadata.py          # File metadata extraction
 ├── thumbnail_cache.py   # Shared mmap-backed thumbnail cache with LRU eviction
@@ -364,6 +396,8 @@ unifile/
     ├── cleanup.py       # Cleanup results dialog
     ├── duplicates.py    # Duplicate comparison dialog
     ├── editors.py       # Rules/category editors
+    ├── folder_rules.py  # Folder Rules window
+    ├── folder_rule_editor.py # Editor for one folder rule
     ├── settings.py      # Settings dialog
     ├── theme.py         # Theme preview dialog
     └── tools.py         # Tool dialogs
@@ -399,7 +433,7 @@ priority-based fallback chain.
 
 ### Confidence Tiers
 
-Classification results are labeled by confidence: **Auto-apply** (90% or higher), **Suggest** (70–89%), or **Skip** (below 70%). Scheduled `--auto-apply` jobs select only Auto-apply rows; interactive scans keep Suggest rows available for review. Open **Settings → All Settings → Confidence Tiers** to override the thresholds for each built-in scan profile.
+Each result gets a label from its confidence, which is **Auto-apply** (90% or higher), **Suggest** (70 to 89%) or **Skip** (below 70%). Scheduled `--auto-apply` jobs select only Auto-apply rows; interactive scans keep Suggest rows available for review. Open **Settings → All Settings → Confidence Tiers** to override the thresholds for each built-in scan profile.
 
 Manual category corrections are retained as local few-shot examples and the 10 most recent examples are supplied to later AI classifications as quoted hints. They are included in rules-bundle export/import and never require a remote learning service.
 
@@ -414,12 +448,13 @@ Manual category corrections are retained as local few-shot examples and the 10 m
 
 ### Themes
 
-6 dark themes with live preview: **Steam Dark** (default), **Catppuccin Mocha**, **OLED Black**, **GitHub Dark**, **Nord**, **Dracula**.
+Seven themes with live preview: **Steam Dark** (default), **Catppuccin Mocha**, **OLED Black**, **GitHub Dark**, **Nord**, **Dracula** and **High Contrast**.
 
 ## CLI Usage
 
 ```bash
 python run.py                                          # Launch GUI
+python run.py --tray                                   # Start in the system tray
 python run.py --install-deps                           # Opt in to dependency bootstrap
 python run.py --source "C:/Users/You/Downloads"        # Auto-scan a folder
 python run.py --profile MyProfile --auto-apply         # Automated profile scan
@@ -463,8 +498,8 @@ curl http://127.0.0.1:8787/health
 Loopback is the default. Binding `serve` to a LAN or wildcard address requires
 `--allow-remote` and TLS termination at a trusted reverse proxy.
 
-The `classify` subcommand is safe to use in cron jobs and CI — it loads
-**zero Qt modules** and runs purely against the rule-based classifier.
+The `classify` subcommand is safe to use in cron jobs and CI. It loads no Qt
+modules and uses only the rule-based classifier.
 `scan` is also Qt-free and review-first: it prints or exports a versioned move
 plan, and only `--apply-rules` performs collision-safe moves. Use
 `--destination` to place category folders beneath an explicit root; without it,
@@ -607,7 +642,7 @@ approval queue / a CI job):
 - **8 GB RAM** minimum (for Ollama LLM models)
 - **~5 GB disk space** for the default `qwen2.5:7b` model
 - **Internet connection** only when you choose to install dependencies or download AI models
-- Works without Ollama — falls back to rule-based engine automatically
+- Works without Ollama by falling back to the rule-based engine
 
 Install optional dependencies with `pip install -e ".[full]"`. Missing optional packages disable their related feature instead of triggering runtime installs. `pyproject.toml` is the dependency source of truth; parser-heavy optional packages use audited lower bounds and `requirements.txt` delegates to the runtime/dev extras.
 
@@ -635,7 +670,7 @@ make dev         # install runtime + dev extras
 make deps-check  # verify pyproject/requirements/bootstrap alignment
 make test        # deps-check + isolated full pytest; cleans its owned temp tree
 python tools/run_tests.py  # direct Windows-safe pytest run (forces Qt offscreen)
-python -m pytest tests/test_ui_matrix.py -q  # 190-case pointer-free Qt theme/font/RTL matrix
+python -m pytest tests/test_ui_matrix.py -q  # 206-case pointer-free Qt theme/font/RTL matrix
 make cov         # pytest-cov gate: >=60% in classifier, engine, learning, and tag library
 make lint        # Ruff
 make typecheck   # strict mypy check for public SDK/core engine contracts
@@ -693,21 +728,8 @@ desktop UI modules are not part of its public surface.
 
 ## Related Tools
 
-| Tool | Best For |
-|------|----------|
-| **UniFile** (this repo) | Everything — AI classification, tag library, media lookup, vision AI, cleanup, duplicates, photo organization |
-| [FileOrganizer](https://github.com/SysAdminDoc/FileOrganizer) | Focused file organization without the tag library overhead — lighter, simpler, same core classification engine |
-
-UniFile is built directly on FileOrganizer's foundation. If you only need folder sorting and cleanup without tag-based library management or media metadata, [FileOrganizer](https://github.com/SysAdminDoc/FileOrganizer) is the lighter option.
-
-## Roadmap
-
-- [x] **Media Lookup** — TMDb/OMDb/TVMaze metadata panel (from mnamer's provider system)
-- [x] **Nexa SDK Backend** — Alternative AI backend with Llama 3.2 + LLaVA vision (from Local-File-Organizer)
-- [x] **Category Presets** — Per-directory config, import/export, extension-based presets (from classifier)
-- [x] **Search Query Language** — Advanced tag search with boolean operators (tag:, ext:, field:, AND/OR/NOT)
-- [x] **Preview Panel** — Rich file preview with tag overlay, image thumbnails, metadata, and field display
+[FileOrganizer](https://github.com/SysAdminDoc/FileOrganizer) is the lighter option if you only need folder sorting and cleanup. UniFile is built on it and adds the tag library, folder rules, media lookup and the rest.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE) for details.
+MIT License. See [LICENSE](LICENSE) for details.
