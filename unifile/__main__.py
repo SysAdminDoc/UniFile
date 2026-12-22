@@ -170,6 +170,7 @@ def _cmd_classify(args) -> int:
 def _cmd_scan(args) -> int:
     """Build or apply a Qt-free PC file organization plan."""
     from unifile.cli_scan import scan_directory
+    from unifile.walker import describe
 
     try:
         result = scan_directory(
@@ -198,6 +199,12 @@ def _cmd_scan(args) -> int:
         print(f"Scan: {result['source']}")
         print(f"  files:       {result['count']}")
         print(f"  candidates:  {result['selected_count']}")
+        counts = result["left_alone"]["counts"]
+        if counts:
+            print(f"  left alone:  {describe(counts)}")
+        for item in result["left_alone"]["items"]:
+            if item["reason"] == "project":
+                print(f"  kept whole:  {item['path']} ({item['detail']})")
         if result["apply_rules"]:
             action = "would move" if result["dry_run"] else "moved"
             print(f"  {action}:      {result['would_move'] if result['dry_run'] else result['moved']}")

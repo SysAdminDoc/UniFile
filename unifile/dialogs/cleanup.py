@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
+from unifile.walker import Skipped
 
 
 def _log_cleanup(undo_ops: list) -> bool:
@@ -48,11 +49,12 @@ class _CleanupScanWorker(QThread):
         super().__init__()
         self._fn = scanner_fn
         self._kwargs = kwargs
+        self.skipped = Skipped()
 
     def run(self):
         try:
             results = self._fn(progress_cb=self.progress.emit,
-                              item_cb=self.item_found.emit, **self._kwargs)
+                              item_cb=self.item_found.emit, skipped=self.skipped, **self._kwargs)
             self.finished.emit(results)
         except Exception as e:
             self.progress.emit(f"Error: {e}")
@@ -947,7 +949,7 @@ class CleanupPanel(QWidget):
         count = len(self._results)
         if count:
             self.lbl_summary.setText(f"Found {count} item{'s' if count != 1 else ''} ({_fmt_size(total_size)})")
-            self.lbl_progress.setText(f"Scan complete — {count} result{'s' if count != 1 else ''}")
+            self.lbl_progress.setText(f"Scan complete. {count} result{'s' if count != 1 else ''}.")
         else:
             tab_idx = self.tabs.currentIndex()
             kind = self._TAB_LABELS.get(tab_idx, "matching items")
@@ -955,6 +957,8 @@ class CleanupPanel(QWidget):
             self.lbl_progress.setText(
                 f"No {kind} found. The scanned directory appears clean for this category."
             )
+        if self._worker.skipped.counts:
+            self.lbl_progress.setText(f"{self.lbl_progress.text()} Left alone: {self._worker.skipped.summary()}.")
         self.btn_delete.setEnabled(count > 0)
 
     def _on_check(self, row, state):

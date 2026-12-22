@@ -17,7 +17,7 @@ from unifile.cli_scan import (
     _effective_categories,
     _effective_rules,
     _inside,
-    _walk_files,
+    _walk,
     plan_file_action,
 )
 from unifile.config import is_protected
@@ -90,13 +90,8 @@ class WatchDaemon:
         self._stop_requested = False
 
     def _snapshot(self) -> dict[str, tuple[int, int]]:
-        snapshot: dict[str, tuple[int, int]] = {}
-        for path in _walk_files(self.source_path, self.destination_roots):
-            try:
-                snapshot[str(path)] = _signature(path)
-            except OSError:
-                continue
-        return snapshot
+        return {found.path: (found.info.st_size, found.info.st_mtime_ns)
+                for found in _walk(self.source_path, self.destination_roots)}
 
     def request_stop(self, *_signal_args) -> None:
         """Request a graceful stop; the run loop flushes settled work."""

@@ -32,6 +32,7 @@ from unifile.config import get_active_theme
 from unifile.tagging.library import SearchCancelled, TagLibrary
 from unifile.tagging.models import TAG_COLORS
 from unifile.thumbnail_cache import load_thumbnail_pixmap
+from unifile.walker import Walk
 from unifile.widgets import KeyboardTreeWidget
 
 
@@ -1655,20 +1656,21 @@ class TagLibraryPanel(QWidget):
         path = QFileDialog.getExistingDirectory(self, "Scan Directory")
         if not path:
             return
-        file_paths = []
-        for root, dirs, files in os.walk(path):
-            # Skip hidden dirs
-            dirs[:] = [d for d in dirs if not d.startswith('.')]
-            for f in files:
-                if not f.startswith('.'):
-                    file_paths.append(os.path.join(root, f))
+        walk = Walk(path)
+        try:
+            file_paths = [found.path for found in walk]
+        except OSError as exc:
+            self.lbl_selection_info.setText(f"Couldn't read {path}: {exc.strerror}")
+            return
+        count = self._lib.add_entries_bulk(file_paths) if file_paths else 0
         if file_paths:
-            count = self._lib.add_entries_bulk(file_paths)
             self._refresh_entries()
             self._update_stats()
-            self.lbl_selection_info.setText(
-                f"Scanned {count} file{'s' if count != 1 else ''} from {os.path.basename(path) or path}"
-            )
+        left_alone = walk.skipped.summary()
+        self.lbl_selection_info.setText(
+            f"Scanned {count} file{'s' if count != 1 else ''} from {os.path.basename(path) or path}"
+            + (f". Left alone: {left_alone}" if left_alone else "")
+        )
 
     def _on_entry_context_menu(self, pos):
         rows = set(idx.row() for idx in self.tbl_entries.selectedIndexes())

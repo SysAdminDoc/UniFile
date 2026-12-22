@@ -2,29 +2,25 @@
 from __future__ import annotations
 
 import os
-import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from unifile.cloud_storage import is_placeholder_file
 from unifile.config import is_protected
 from unifile.folder_rules.activity import Activity, born, path_key
 from unifile.folder_rules.conditions import rule_matches
-from unifile.folder_rules.facts import FileFacts, is_hidden
+from unifile.folder_rules.facts import FileFacts
 from unifile.folder_rules.fileops import split_arguments
 from unifile.folder_rules.model import Problem, folder_problem, rule_fingerprint, set_problems, tag_problems
 from unifile.folder_rules.tokens import Expander, MissingValue, fill_counter, has_counter
 from unifile.ignore import IgnoreFilter
-from unifile.walker import is_unfinished
+from unifile.walker import Skipped, Walk
 
 MAX_PATH = 259
 _CONTENT_FIELDS = {"content", "taken", "artist", "album", "title", "genre", "camera", "author", "width", "height",
                    "duration", "pages"}
-_LINK_TAGS = {getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-              getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)}
 
 FileEntry = tuple[str, os.stat_result]
 
@@ -70,53 +66,18 @@ class _Blocked(Exception):
     """This file can't be handled as the rule asks, and nothing may happen to it."""
 
 
-def _is_link(info: os.stat_result) -> bool:
-    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) in _LINK_TAGS
-
-
 def scan_files(ruleset: dict[str, Any], *, other_roots: Iterable[str] = (),
-               cancel: Callable[[], bool] | None = None) -> list[FileEntry]:
-    """List the files a rule set may touch.
-
-    Hidden, system, protected and online-only files are left out, along with links,
-    unfinished downloads, code checkouts and folders that have their own rules.
-    """
+               cancel: Callable[[], bool] | None = None, skipped: Skipped | None = None) -> list[FileEntry]:
+    """List the files a rule set may touch. What was left alone, and why, goes into *skipped*."""
     root = os.path.normpath(ruleset["folder"])
     ignored = IgnoreFilter.from_directory(root)
     for pattern in ruleset["skip"]:
         ignored.add_pattern(pattern)
     own_rules = {path_key(path) for path in other_roots} - {path_key(root)}
-    found: list[FileEntry] = []
-    pending = [root]
-    while pending:
-        folder = pending.pop()
-        try:
-            names = sorted(os.listdir(folder), key=str.casefold)
-        except OSError:
-            if folder == root:
-                raise
-            continue
-        subfolders = []
-        for name in names:
-            if cancel and cancel():
-                return found
-            path = os.path.join(folder, name)
-            try:
-                info = os.lstat(path)
-            except OSError:
-                continue
-            is_dir = stat.S_ISDIR(info.st_mode)
-            if (_is_link(info) or is_hidden(name, info) or is_protected(path)
-                    or ignored.is_ignored(os.path.relpath(path, root), is_dir)):
-                continue
-            if is_dir:
-                if (ruleset["subfolders"] and path_key(path) not in own_rules
-                        and not os.path.lexists(os.path.join(path, ".git"))):
-                    subfolders.append(path)
-            elif stat.S_ISREG(info.st_mode) and not is_unfinished(name, info) and not is_placeholder_file(path):
-                found.append((path, info))
-        pending.extend(reversed(subfolders))
-    return found
+    walk = Walk(root, depth=None if ruleset["subfolders"] else 0, ignore=ignored, protected=is_protected,
+                cancel=cancel, skipped=skipped,
+                leave=lambda path, _name, is_folder: "own_rules" if is_folder and path_key(path) in own_rules else None)
+    return [(found.path, found.info) for found in walk]
 
 
 class Planner:

@@ -27,6 +27,7 @@ from typing import Any
 from unifile import __version__
 from unifile.network import request_bytes, request_json
 from unifile.tagging.library import TagLibrary
+from unifile.walker import Walk
 
 BOOK_EXTENSIONS = frozenset({".epub", ".pdf", ".mobi", ".azw3"})
 BOOK_TAG = "book"
@@ -344,16 +345,10 @@ def iter_book_files(source: str | os.PathLike[str]) -> Iterable[Path]:
         return
     if not root.is_dir():
         return
-    for current, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = sorted(
-            directory
-            for directory in dirs
-            if not directory.startswith(".") and directory.casefold() != ".unifile"
-        )
-        for filename in sorted(files, key=str.casefold):
-            path = Path(current) / filename
-            if path.suffix.casefold() in BOOK_EXTENSIONS:
-                yield path
+    for found in Walk(root):
+        path = Path(found.path)
+        if path.suffix.casefold() in BOOK_EXTENSIONS:
+            yield path
 
 
 def _url_with_params(endpoint: str, params: dict[str, Any]) -> str:

@@ -9,6 +9,7 @@ import shutil
 from datetime import datetime
 
 from unifile.sqlite_policy import connect_sqlite
+from unifile.walker import Walk
 
 
 class VirtualLibrary:
@@ -98,13 +99,8 @@ class VirtualLibrary:
         """
         count = 0
         all_files = []
-        for root, dirs, files in os.walk(self._root):
-            # Skip .unifile directory
-            dirs[:] = [d for d in dirs if d != '.unifile']
-            for name in files:
-                full = os.path.join(root, name)
-                rel = os.path.relpath(full, self._root)
-                all_files.append((full, rel, name))
+        for found in Walk(self._root, cloud=True):  # only names, sizes and dates are kept
+            all_files.append((found.path, os.path.relpath(found.path, self._root), found.name))
 
         for i, (full, rel, name) in enumerate(all_files):
             existing = self._conn.execute(

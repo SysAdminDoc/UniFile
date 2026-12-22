@@ -29,6 +29,8 @@ _EXTENSION_RE = re.compile(r"^[a-z0-9][a-z0-9+_-]*$")
 _PLACEHOLDER_SUFFIXES = (".cloud", ".placeholder", ".online")
 _FILE_ATTRIBUTE_OFFLINE = 0x00001000
 _FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x00040000
+_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
+_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
 
 
 class RcloneError(RuntimeError):
@@ -379,20 +381,28 @@ def list_configured_rclone_remotes(
     return [line.strip().rstrip(":") for line in (getattr(result, "stdout", "") or "").splitlines() if line.strip()]
 
 
+def is_cloud_only(name: str, attributes: int, is_folder: bool = False) -> bool:
+    """Tell from a folder listing whether opening something would download it."""
+    flags = _FILE_ATTRIBUTE_OFFLINE | _FILE_ATTRIBUTE_RECALL_ON_OPEN
+    if not is_folder:
+        # Every sync app has to set this on a file it hasn't downloaded. On a folder it only means that
+        # the names in it are fetched when it's listed, and the files themselves may all be here.
+        flags |= _FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+    return name.lower().endswith(_PLACEHOLDER_SUFFIXES) or bool(attributes & flags)
+
+
 def is_placeholder_file(path: str | os.PathLike[str]) -> bool:
     """Detect common cloud placeholders without opening or hydrating a file."""
     candidate = Path(path)
-    if candidate.name.lower().endswith(_PLACEHOLDER_SUFFIXES):
-        return True
-    if os.name != "nt":
-        return False
-    try:
-        attributes = ctypes.windll.kernel32.GetFileAttributesW(str(candidate))
-    except (AttributeError, OSError):
-        return False
-    if attributes == 0xFFFFFFFF:
-        return False
-    return bool(attributes & (_FILE_ATTRIBUTE_OFFLINE | _FILE_ATTRIBUTE_RECALL_ON_OPEN))
+    attributes = 0
+    if os.name == "nt":
+        try:
+            attributes = ctypes.windll.kernel32.GetFileAttributesW(str(candidate)) & 0xFFFFFFFF
+        except (AttributeError, OSError):
+            pass
+        if attributes == 0xFFFFFFFF:
+            attributes = 0
+    return is_cloud_only(candidate.name, attributes, bool(attributes & _FILE_ATTRIBUTE_DIRECTORY))
 
 
 def local_cloud_status(path: str | os.PathLike[str], sample_limit: int = 256) -> dict[str, Any]:

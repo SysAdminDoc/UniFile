@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from unifile.config import load_json_safe, save_json_safe
+from unifile.config import is_protected, load_json_safe, save_json_safe
+from unifile.walker import Skipped, Walk
 
 FILE_HEALTH_SCHEMA_VERSION = 1
 FILE_HEALTH_FILENAME = "file_health.json"
@@ -113,25 +114,13 @@ class FileHealthMonitor:
             raise FileHealthError(f"verification path is not a file or directory: {candidate}")
         return candidate
 
-    def _iter_files(self, scope: Path):
+    def _iter_files(self, scope: Path, skipped: Skipped):
         if scope.is_file():
             if not scope.is_symlink() and scope.name not in {FILE_HEALTH_FILENAME}:
                 yield scope
             return
-        for root, dirs, files in os.walk(scope, topdown=True, followlinks=False):
-            dirs[:] = [
-                name for name in dirs
-                if name != ".unifile"
-                and not name.startswith((".", "$"))
-                and not (Path(root) / name).is_symlink()
-            ]
-            for name in sorted(files, key=str.casefold):
-                if name.startswith((".", "$")):
-                    continue
-                candidate = Path(root) / name
-                if candidate.is_symlink() or not candidate.is_file():
-                    continue
-                yield candidate
+        for found in Walk(scope, protected=is_protected, skipped=skipped):
+            yield Path(found.path)
 
     @staticmethod
     def _diff(path: str, change: str, old: dict | None, new: dict | None) -> dict[str, Any]:
@@ -210,7 +199,8 @@ class FileHealthMonitor:
             "error_details": [],
         }
         seen: set[str] = set()
-        for candidate in self._iter_files(scope):
+        skipped = Skipped()
+        for candidate in self._iter_files(scope, skipped):
             try:
                 relative = self._relative(candidate)
                 before = candidate.stat()
@@ -263,6 +253,8 @@ class FileHealthMonitor:
             in_scope = relative == file_scope if file_scope else relative.startswith(prefix)
             if not in_scope or relative in seen:
                 continue
+            if os.path.lexists(self.library_root / relative):
+                continue  # still there, only left alone this time
             record = dict(old)
             record["status"] = "missing"
             record["last_verified"] = now
@@ -272,6 +264,7 @@ class FileHealthMonitor:
                 run["diff"].append(self._diff(relative, "missing", old, None))
 
         state["expected_changes"] = expected_changes
+        run["left_alone"] = skipped.to_dict()["counts"]
         run["status"] = "alert" if (
             run["changed_unexpectedly"] or run["missing"] or run["errors"]
         ) else "ok"

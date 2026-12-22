@@ -7,14 +7,14 @@ import pytest
 from unifile import cache, fileops
 from unifile.dialogs import duplicates as module
 from unifile.dialogs.duplicates import DuplicatePanel
-from unifile.duplicates import ProgressiveDuplicateDetector
+from unifile.duplicates import ProgressiveDuplicateDetector, ScanCancelled
 
 RECYCLE, DELETE, LINK, MOVE = range(4)
 
 
 @pytest.fixture
 def home(history, tmp_path, monkeypatch):
-    monkeypatch.setattr(module, "is_protected", lambda path: path.endswith("protected.txt"))
+    monkeypatch.setattr(module, "is_protected", lambda _path: False)
     monkeypatch.setattr(module.QMessageBox, "question",
                         lambda *_args: module.QMessageBox.StandardButton.Yes)
     folder = tmp_path / "home"
@@ -190,6 +190,7 @@ def test_protected_files_and_refusing_drives_stay_in_the_list(home, panel, qtbot
         (home / folder).mkdir()
         (home / folder / f"{folder}.txt").write_text("text")
     scan(panel, qtbot, home)
+    monkeypatch.setattr(module, "is_protected", lambda path: path.endswith("protected.txt"))
     tick(panel, "protected.txt")
     apply(panel, qtbot, DELETE)
     assert "protected folder" in rows(panel)["protected.txt"].text(4)
@@ -237,3 +238,32 @@ def test_a_file_that_grew_since_the_folder_was_read_is_not_a_copy(home):
     with log.open("a") as file:
         file.write("one more line\n")
     assert ProgressiveDuplicateDetector(enable_perceptual=False, enable_audio=False).detect(listed) == {}
+
+
+def test_closing_ends_a_scan_in_the_middle_of_a_big_file(home):
+    for name in ("a.bin", "b.bin"):
+        (home / name).write_bytes(b"x" * 1_000_000)
+    checks = []
+
+    def closed():
+        checks.append(1)
+        return len(checks) > 6  # two files, first and last part each, then a few blocks of the first one
+
+    with pytest.raises(ScanCancelled):
+        ProgressiveDuplicateDetector().detect([(str(home / name), 1_000_000) for name in ("a.bin", "b.bin")],
+                                              cancel=closed)
+    assert len(checks) == 7
+
+
+def test_a_scan_that_fails_says_so_instead_of_no_duplicates(qtbot, home, monkeypatch):
+    def broken(self, *args, **kwargs):
+        raise RuntimeError("the drive went away")
+
+    monkeypatch.setattr("unifile.duplicates.ProgressiveDuplicateDetector.detect", broken)
+    (home / "a.bin").write_bytes(b"a" * 100)
+    panel = DuplicatePanel()
+    qtbot.addWidget(panel)
+    panel.txt_path.setText(str(home))
+    panel._start_scan()
+    qtbot.waitUntil(panel.btn_scan.isEnabled, timeout=5000)
+    assert panel.lbl_status.text() == "The scan failed: the drive went away"

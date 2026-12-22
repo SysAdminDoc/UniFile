@@ -1,10 +1,12 @@
 """Scans leave photos alone, and converting them is an action that can be undone."""
+import ctypes
 import hashlib
 import json
 import os
+import stat
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 from PyQt6.QtCore import Qt
 
 from unifile import cache, fileops
@@ -121,10 +123,10 @@ def test_undo_keeps_an_edited_jpg_and_the_jpg_whose_original_is_gone(photos, mon
         file.write(b"edited")
     real = fileops.restore_recycled
 
-    def emptied(path, size=None):
+    def emptied(path, *which):
         if path.endswith("opaque.webp"):
             raise StepError("it isn't in the Recycle Bin any more.")
-        real(path, size)
+        real(path, *which)
 
     monkeypatch.setattr(fileops, "restore_recycled", emptied)
     result = cache.replay_operation_log()
@@ -138,6 +140,106 @@ def test_undo_keeps_an_edited_jpg_and_the_jpg_whose_original_is_gone(photos, mon
         file.write(content)
     os.utime(made, (1_700_000_000, 1_700_000_000))
     assert cache.replay_operation_log()["restored"] == 2, "nothing of this is left in the real Recycle Bin"
+
+
+@pytest.mark.parametrize("name", ["turned.webp", "turned.heic"])
+def test_the_camera_details_survive(photos, monkeypatch, name):
+    monkeypatch.setattr(fileops, "recycle", os.remove)
+    details = Image.Exif()
+    details[0x0110] = "Pixel 9"
+    details[0x0112] = 6
+    Image.new("RGB", (60, 40), "red").save(photos / name, exif=details.tobytes())
+    with Journal("convert-photos") as journal:
+        made = convert_photo(journal, str(photos / name))
+    with Image.open(made) as picture:
+        assert picture.getexif()[0x0110] == "Pixel 9"
+        upright = ImageOps.exif_transpose(picture)
+        assert upright.size == (40, 60)
+
+
+def test_one_picture_that_is_too_big_does_not_stop_the_others(photos, monkeypatch):
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1000)
+    before = hashes(photos)
+    with Journal("convert-photos") as journal, pytest.raises(StepError, match="too big"):
+        convert_photo(journal, str(photos / "web.webp"))
+    assert hashes(photos) == before
+
+
+def test_a_half_made_jpg_from_a_run_that_was_cut_off_is_cleared(photos, monkeypatch):
+    monkeypatch.setattr(fileops, "recycle", os.remove)
+    left = photos / os.path.basename(fileops.temp_name("x"))
+    left.write_bytes(b"half")
+    with Journal("convert-photos") as journal:
+        convert_photo(journal, str(photos / "web.webp"))
+    assert not left.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows can set a creation date")
+def test_the_jpg_keeps_the_creation_date(photos, monkeypatch):
+    monkeypatch.setattr(fileops, "recycle", os.remove)
+    made_long_ago = photos / "old.jpg"
+    (photos / "IMG_1.jpg").rename(made_long_ago)
+    fileops.copy_creation_date(os.environ["SYSTEMROOT"], str(photos / "web.webp"))
+    wanted = os.stat(photos / "web.webp").st_ctime
+    assert wanted == pytest.approx(os.stat(os.environ["SYSTEMROOT"]).st_ctime)
+    with Journal("convert-photos") as journal:
+        made = convert_photo(journal, str(photos / "web.webp"))
+    assert os.stat(made).st_ctime == pytest.approx(wanted)
+
+
+@real_bin
+def test_undoing_a_conversion_works_with_a_read_only_jpg_and_after_a_cut_off_undo(photos, monkeypatch):
+    before = hashes(photos)
+    with Journal("convert-photos") as journal:
+        locked = convert_photo(journal, str(photos / "web.webp"))
+        convert_photo(journal, str(photos / "opaque.webp"))
+    os.chmod(locked, stat.S_IREAD)
+    real = fileops.delete_file
+
+    def cut_off(path):
+        raise StepError("cut off")
+
+    monkeypatch.setattr(fileops, "delete_file", cut_off)
+    assert cache.replay_operation_log()["restored"] == 0
+    assert (photos / "web.webp").exists(), "the original is back but its JPG is still there"
+    monkeypatch.setattr(fileops, "delete_file", real)
+    result = cache.replay_operation_log()
+    assert (result["restored"], result["problems"]) == (2, [])
+    assert hashes(photos) == before
+
+
+@real_bin
+def test_undo_brings_back_the_file_that_run_recycled(photos):
+    path, runs = photos / "setup.txt", []
+    for text, date in (("one", 1_600_000_000), ("two", 1_650_000_000), ("own", 1_700_000_000)):
+        path.write_text(text)
+        os.utime(path, (date, date))
+        if text == "own":
+            fileops.recycle(str(path))  # deleted by hand
+            continue
+        with Journal("duplicates") as journal:
+            journal.recycle(str(path))
+        runs.append(journal.batch_id)
+    for run, text in zip(runs, ("one", "two"), strict=True):
+        assert cache.replay_operation_log(batch_ids=[run])["problems"] == []
+        assert path.read_text() == text
+        path.unlink()
+    fileops.restore_recycled(str(path))
+    assert path.read_text() == "own"
+
+
+@real_bin
+def test_a_file_recycled_under_its_short_name_comes_back(photos):
+    path = photos / "a photo with a long name.txt"
+    path.write_text("text")
+    short = ctypes.create_unicode_buffer(1024)
+    ctypes.windll.kernel32.GetShortPathNameW(str(path), short, 1024)
+    if "~" not in os.path.basename(short.value):
+        pytest.skip("this drive makes no short names")
+    with Journal("duplicates") as journal:
+        journal.recycle(short.value)
+    assert cache.replay_operation_log()["problems"] == []
+    assert path.read_text() == "text"
 
 
 @real_bin
@@ -160,8 +262,8 @@ def test_the_search_stays_out_of_links_and_protected_folders(photos, monkeypatch
     (photos / "system").mkdir()
     Image.new("RGB", (4, 4)).save(photos / "system" / "c.webp")
     monkeypatch.setattr(module, "is_protected", lambda path: path.endswith("system"))
-    names = [os.path.basename(path) for path in find_photos(str(photos))]
-    assert names == ["IMG_1.heic", "broken.webp", "moving.webp", "opaque.webp", "see-through.webp", "web.webp", "b.webp"]
+    names = sorted(os.path.basename(path) for path in find_photos(str(photos)))
+    assert names == ["IMG_1.heic", "b.webp", "broken.webp", "moving.webp", "opaque.webp", "see-through.webp", "web.webp"]
     assert "b.webp" not in [os.path.basename(path) for path in find_photos(str(photos), deep=False)]
 
 

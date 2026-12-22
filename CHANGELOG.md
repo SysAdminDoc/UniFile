@@ -15,6 +15,8 @@ All notable changes to UniFile will be documented in this file.
 - `unifile undo` lists recent runs, and `unifile undo --last` puts the files of the newest one back. Moves made by `unifile scan` and `unifile watch` are in the undo history now, next to the ones from the window.
 - If UniFile or the PC stops in the middle of a run, the next start says so, and everything that was already moved can be undone.
 - Tools > Convert Photos to JPG turns HEIC and WebP photos into JPGs when you ask for it. It never replaces a file, leaves animated and transparent pictures alone, sends the originals to the Recycle Bin and can be undone.
+- Projects and installed apps stay in one piece. A folder with a Git repository, a `package.json`, a Visual Studio, Python, Unity, Unreal, Godot or Blender project, or an uninstaller in it is never sorted file by file. Allow any of them one by one in Tools > Protected Paths > Projects and Apps.
+- Every scan says what it left alone and why: links, protected folders, unfinished downloads, Office lock files, projects and apps. `unifile scan` prints it and has it in its `--json` output.
 - `--tray` starts UniFile in the system tray, and Folder Rules has a switch to start it there when you sign in to Windows.
 
 ### Fixed
@@ -29,7 +31,14 @@ All notable changes to UniFile will be documented in this file.
 - When a Natural Language Rules plan failed and some files couldn't go back, their holding folder was deleted with the files in it. It stays now, and the window has a button that opens it.
 - Read-only files can be moved to another drive.
 - Undo no longer moves a file that you changed after the move. It leaves that file where it is, lists the reason and undoes the rest. History from older versions opens and undoes too.
-- Unfinished downloads and Office lock files are skipped by `unifile scan` and `unifile watch`.
+- Every tool goes through folders the same way now. Unfinished downloads and Office lock files are never sorted, junctions and links to other folders are never followed, and protected folders are left out. Some tools used to miss one or more of these.
+- PC Files listed a folder and also the files inside it when the scan depth was 1 or more. Applying moved the folder first and then failed on each file. A folder is only listed when nothing inside it is.
+- A duplicate scan that failed said "No duplicates found". It shows the error now.
+- The camera details and the rotation of a WebP photo survive the conversion to JPG, and so does the date the file was created. A picture that's too big no longer stops the rest.
+- Saving a file at the very moment it's being moved to another drive no longer loses what you saved.
+- Undo gets the right file back from the Recycle Bin when several files with the same name went there.
+- Undo no longer moves a different folder that has since taken the same name.
+- The first start after a crash no longer fails when one of the files is open in another program. It tries again at the next start.
 - "Date taken" for JPEG photos now comes from the moment the photo was taken. It used to be the date the file was last edited.
 - The "Auto-apply" box in Watch Mode now works. It had no effect before. It only moves high-confidence results.
 - Watch Mode no longer cancels a scan that's already running, and it handles several changed folders one after another.

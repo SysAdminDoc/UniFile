@@ -22,6 +22,7 @@ from unifile.action_plan import (
 )
 from unifile.ai_providers import ProviderChain
 from unifile.engine import RenameTemplateEngine, RuleEngine
+from unifile.walker import Skipped, Walk
 
 NATURAL_FIELDS = (
     "name",
@@ -313,18 +314,10 @@ def expand_destination_template(template: str, path: str, root: str) -> str:
     return relative
 
 
-def _iter_rule_files(root: str):
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-        dirnames[:] = sorted(
-            name for name in dirnames
-            if not os.path.islink(os.path.join(dirpath, name))
-        )
-        for name in sorted(filenames):
-            path = os.path.join(dirpath, name)
-            if os.path.islink(path) or not os.path.isfile(path):
-                continue
-            if _real_path_within(path, root):
-                yield os.path.abspath(path)
+def _iter_rule_files(root: str, skipped: Skipped):
+    for found in Walk(root, skipped=skipped):
+        if _real_path_within(found.path, root):
+            yield os.path.abspath(found.path)
 
 
 def _collision_free_path(path: str, reserved: set[str] | None = None) -> str:
@@ -362,7 +355,8 @@ def build_natural_rule_plan(
         rule, provider_key = parse_natural_rule(prompt)
     else:
         rule = normalize_natural_rule(parsed_rule, prompt=prompt)
-    files = list(_iter_rule_files(root))
+    left_alone = Skipped()
+    files = list(_iter_rule_files(root, left_alone))
     actions = []
     reserved = set()
     matched_count = 0
@@ -431,6 +425,7 @@ def build_natural_rule_plan(
             "matched": matched_count,
             "actions": len(actions),
             "skipped": skipped_count,
+            "left_alone": left_alone.summary(),
         },
         rule=rule,
     )

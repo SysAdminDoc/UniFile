@@ -294,6 +294,10 @@ def physical_files(file_entries: list) -> tuple[list, dict, dict]:
     return entries, links, stamps
 
 
+class ScanCancelled(Exception):
+    """The scan was told to stop."""
+
+
 class ProgressiveDuplicateDetector:
     """Multi-stage duplicate detection pipeline for files.
 
@@ -342,18 +346,24 @@ class ProgressiveDuplicateDetector:
         self.semantic_batch_size = max(1, int(semantic_batch_size))
         self.dup_map = {}        # filepath → DupInfo
         self._group_counter = 0
+        self._cancel = None
+
+    def _keep_going(self) -> None:
+        if self._cancel is not None and self._cancel():
+            raise ScanCancelled
 
     def _next_group(self) -> int:
         self._group_counter += 1
         return self._group_counter
 
-    def detect(self, file_entries: list, log_cb=None, progress_cb=None) -> dict:
+    def detect(self, file_entries: list, log_cb=None, progress_cb=None, cancel=None) -> dict:
         """Run the full progressive pipeline on a list of (Path, size) tuples.
 
         Args:
             file_entries: list of (filepath_str, file_size) for files only (no folders)
             log_cb:       optional logging callback
             progress_cb:  optional (current, total) progress callback
+            cancel:       optional check. ScanCancelled is raised soon after it returns True
 
         Returns:
             dict mapping filepath → DupInfo for ALL duplicates found.
@@ -361,6 +371,7 @@ class ProgressiveDuplicateDetector:
         """
         self.dup_map.clear()
         self._group_counter = 0
+        self._cancel = cancel
         entries, links, stamps = physical_files(file_entries)
         hidden = len(file_entries) - len(entries) - sum(len(names) for names in links.values())
         if log_cb and hidden:
@@ -526,6 +537,7 @@ class ProgressiveDuplicateDetector:
         # Compute dHash for each image
         phashes = {}
         for fpath, _ in images:
+            self._keep_going()
             ph = _compute_phash(fpath)
             if ph:
                 phashes[fpath] = ph
@@ -613,7 +625,13 @@ class ProgressiveDuplicateDetector:
                 f"(threshold {self.semantic_threshold:.2f})…"
             )
         try:
-            embeddings = embedder.embed_paths([fp for fp, _ in images])
+            embeddings = {}
+            for start in range(0, len(images), self.semantic_batch_size):
+                self._keep_going()
+                embeddings.update(embedder.embed_paths(
+                    [fp for fp, _ in images[start:start + self.semantic_batch_size]]) or {})
+        except ScanCancelled:
+            raise
         except Exception as exc:
             if log_cb:
                 log_cb(f"  [DEDUP] Stage 6: Skipped ({exc})")
@@ -674,6 +692,7 @@ class ProgressiveDuplicateDetector:
         # Compute fingerprints
         fingerprints = {}
         for fpath, _ in audio_files:
+            self._keep_going()
             dur, fp = _audio_fingerprint(fpath)
             if fp and dur > 5:  # skip very short clips
                 fingerprints[fpath] = (dur, fp)
@@ -730,9 +749,9 @@ class ProgressiveDuplicateDetector:
         if log_cb and n_audio_dups > 0:
             log_cb(f"  [DEDUP] Stage 6: {n_audio_dups} similar audio pairs found")
 
-    @staticmethod
-    def _hash_partial(filepath: str, offset: int, size: int) -> str:
+    def _hash_partial(self, filepath: str, offset: int, size: int) -> str:
         """Hash a portion of a file. Returns hex digest or None."""
+        self._keep_going()
         try:
             h = hashlib.sha256()
             with open(filepath, 'rb') as f:
@@ -748,13 +767,13 @@ class ProgressiveDuplicateDetector:
         except (PermissionError, OSError):
             return None
 
-    @staticmethod
-    def _hash_full(filepath: str) -> str:
+    def _hash_full(self, filepath: str) -> str:
         """Full SHA-256 hash of a file. Returns hex digest or None."""
         try:
             h = hashlib.sha256()
             with open(filepath, 'rb') as f:
                 while True:
+                    self._keep_going()
                     chunk = f.read(65536)
                     if not chunk:
                         break

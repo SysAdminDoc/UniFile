@@ -256,6 +256,7 @@ class NaturalLanguageRulesDialog(QDialog):
             f"Scanned {stats.get('scanned', 0):,} file(s) · "
             f"matched {stats.get('matched', 0):,} · "
             f"proposed {len(actions):,} move(s) · provider: {provider}."
+            + (f" Left alone: {stats['left_alone']}." if stats.get("left_alone") else "")
         )
         self.lbl_status.setText(
             "Review the action diff carefully. Apply remains disabled until this preview is explicitly approved."

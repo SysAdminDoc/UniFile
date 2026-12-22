@@ -655,6 +655,7 @@ def save_font_size(size: int) -> None:
 
 _PROTECTED_PATHS_FILE = os.path.join(_APP_DATA_DIR, 'protected_paths.json')
 _cached_protected_paths: dict | None = None
+_protection_cache: tuple = (None, set(), set())
 
 def _default_protected_paths() -> list:
     """Platform-aware default protected system paths."""
@@ -687,7 +688,7 @@ def _default_protected_paths() -> list:
     return paths
 
 def load_protected_paths() -> dict:
-    """Returns {'system': [...], 'custom': [...], 'enabled': bool}."""
+    """Returns {'system': [...], 'custom': [...], 'enabled': bool, 'allowed_projects': [...]}."""
     global _cached_protected_paths
     if _cached_protected_paths is not None:
         return _cached_protected_paths
@@ -699,19 +700,48 @@ def load_protected_paths() -> dict:
             'system': system,
             'custom': data.get('custom', []),
             'enabled': data.get('enabled', True),
+            'allowed_projects': data.get('allowed_projects', []),
         }
     except (FileNotFoundError, json.JSONDecodeError, OSError):
-        _cached_protected_paths = {'system': system, 'custom': [], 'enabled': True}
+        _cached_protected_paths = {'system': system, 'custom': [], 'enabled': True, 'allowed_projects': []}
     return _cached_protected_paths
 
-def save_protected_paths(custom: list, enabled: bool = True):
+def load_allowed_projects() -> list[str]:
+    """Return the project and app folders the user lets UniFile work inside."""
+    return list(load_protected_paths().get('allowed_projects', []))
+
+def save_protected_paths(custom: list, enabled: bool = True, allowed_projects: list | None = None):
+    """Save the user's list. The allowed projects stay as they are unless given."""
     global _cached_protected_paths
-    _cached_protected_paths = {
-        'system': _default_protected_paths(),
-        'custom': custom,
-        'enabled': enabled,
-    }
-    save_json_safe(_PROTECTED_PATHS_FILE, {'custom': custom, 'enabled': enabled})
+    if allowed_projects is None:
+        allowed_projects = load_allowed_projects()
+    saved = {'custom': custom, 'enabled': enabled, 'allowed_projects': allowed_projects}
+    _cached_protected_paths = {'system': _default_protected_paths(), **saved}
+    save_json_safe(_PROTECTED_PATHS_FILE, saved)
+
+def _protection_rules(prot: dict) -> tuple[set, set]:
+    """Return the protected names and the protected full paths, normalized."""
+    global _protection_cache
+    if _protection_cache[0] is not prot:
+        names, paths = set(), set()
+        for entry in prot['system'] + prot['custom']:
+            try:
+                if entry:
+                    is_path = os.sep in entry or '/' in entry or '\\' in entry
+                    (paths if is_path else names).add(os.path.normcase(os.path.normpath(entry)))
+            except (ValueError, TypeError):
+                continue
+        _protection_cache = (prot, names, paths)
+    return _protection_cache[1], _protection_cache[2]
+
+def is_protected_itself(path: str) -> bool:
+    """Like is_protected, but not for something that is only inside a protected folder."""
+    prot = load_protected_paths()
+    if not path or not prot['enabled']:
+        return False
+    norm = os.path.normcase(os.path.normpath(path))
+    names, paths = _protection_rules(prot)
+    return norm in paths or os.path.basename(norm) in names
 
 def is_protected(path: str) -> bool:
     """Check if a path (file or folder) is protected from operations.
@@ -728,34 +758,11 @@ def is_protected(path: str) -> bool:
         return False
     if os.path.ismount(norm):
         return True
-    basename = os.path.basename(norm)
-    # Also check any parent directory's basename to catch cases like
-    # ".git/config" where the protected entry is just ".git".
-    parts = [p for p in norm.replace('\\', '/').split('/') if p]
-    all_protected = prot['system'] + prot['custom']
-    for p in all_protected:
-        if not p:
-            continue
-        try:
-            p_norm = os.path.normcase(os.path.normpath(p))
-        except (ValueError, TypeError):
-            continue
-        # Exact match
-        if norm == p_norm:
-            return True
-        # Basename-only protection entries (e.g. 'desktop.ini', '.git', 'node_modules')
-        if os.sep not in p and '/' not in p and '\\' not in p:
-            p_case = os.path.normcase(p)
-            if basename == p_case:
-                return True
-            # Any parent path segment matches — e.g. ".git" inside "foo/.git/config"
-            if p_case in parts:
-                return True
-            continue
-        # Path-is-inside check
-        if norm == p_norm or norm.startswith(p_norm + os.sep):
-            return True
-    return False
+    names, paths = _protection_rules(prot)
+    # Any segment counts, so ".git/config" is protected by the entry ".git".
+    if not names.isdisjoint(norm.replace('\\', '/').split('/')):
+        return True
+    return norm in paths or any(norm.startswith(entry + os.sep) for entry in paths)
 
 
 # ── File path constants ────────────────────────────────────────────────────────

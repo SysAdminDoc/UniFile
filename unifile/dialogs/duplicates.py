@@ -32,6 +32,7 @@ from unifile.config import get_active_stylesheet, get_active_theme, is_protected
 from unifile.fileops import StepError
 from unifile.journal import Journal
 from unifile.thumbnail_cache import load_thumbnail_pixmap
+from unifile.walker import Skipped, Walk
 from unifile.workers import format_size
 
 _RECYCLE, _DELETE, _LINK, _MOVE = range(4)  # the order of the entries in the Action box
@@ -290,47 +291,30 @@ class _DupScanWorker(QThread):
         self.opts = opts
         self._cancelled = False
         self.total_scanned = 0
-        self.total_skipped = 0
+        self.too_small = 0
+        self.skipped = Skipped()
+        self.stopped = ""  # why there is no result, when the scan didn't get to the end
 
     def cancel(self):
         self._cancelled = True
 
     def run(self):
-        from unifile.duplicates import ProgressiveDuplicateDetector
+        from unifile.duplicates import ProgressiveDuplicateDetector, ScanCancelled
         try:
             self.progress.emit("Collecting files...")
-            entries = []
-            skipped = 0
-            depth = self.opts.get('depth', 99)
-            root_depth = self.root.rstrip(os.sep).count(os.sep)
             min_size = self.opts.get('min_size', 1)
-
-            for dirpath, dirnames, filenames in os.walk(self.root):
-                if self._cancelled:
-                    self.finished.emit({})
-                    return
-                current_depth = dirpath.rstrip(os.sep).count(os.sep) - root_depth
-                if current_depth > depth:
-                    dirnames.clear()
-                    continue
-                # A link or a mounted drive leads to files that are counted where they really are.
-                dirnames[:] = [name for name in dirnames if not fileops.is_link(os.path.join(dirpath, name))]
-                for fname in filenames:
-                    fpath = os.path.join(dirpath, fname)
-                    if fileops.is_link(fpath):
-                        skipped += 1
-                        continue
-                    try:
-                        sz = os.path.getsize(fpath)
-                        if sz >= min_size:
-                            entries.append((fpath, sz))
-                        else:
-                            skipped += 1
-                    except OSError:
-                        skipped += 1
+            walk = Walk(self.root, depth=self.opts.get('depth', 99), hidden=True, protected=is_protected,
+                        cancel=lambda: self._cancelled, skipped=self.skipped)
+            entries = []
+            for found in walk:
+                if found.info.st_size >= min_size:
+                    entries.append((found.path, found.info.st_size))
+                else:
+                    self.too_small += 1
+            if self._cancelled:
+                raise ScanCancelled
 
             self.total_scanned = len(entries)
-            self.total_skipped = skipped
             self.progress.emit(f"Scanning {len(entries)} files for duplicates...")
             det = ProgressiveDuplicateDetector(
                 enable_perceptual=self.opts.get('perceptual', True),
@@ -346,11 +330,13 @@ class _DupScanWorker(QThread):
                 self.stage.emit(cur, total)
 
             result = det.detect(entries, log_cb=self.progress.emit,
-                                progress_cb=_prog)
+                                progress_cb=_prog, cancel=lambda: self._cancelled)
             self.finished.emit(result)
-
+        except ScanCancelled:
+            self.stopped = "The scan was stopped."
+            self.finished.emit({})
         except Exception as e:
-            self.progress.emit(f"Error: {e}")
+            self.stopped = f"The scan failed: {e}"
             self.finished.emit({})
 
 
@@ -709,7 +695,7 @@ class DuplicatePanel(QWidget):
         self.btn_scan.setEnabled(True)
         self.progress.setVisible(False)
         if not dup_map:
-            self.lbl_status.setText(self._nothing_found_text())
+            self.lbl_status.setText(self._worker.stopped or self._nothing_found_text())
             self.lbl_summary.setText("")
             return
         self._groups = {}
@@ -726,7 +712,7 @@ class DuplicatePanel(QWidget):
         _populate_duplicate_tree(self.tree, hash_groups)
         _populate_duplicate_tree(self.semantic_tree, semantic_groups)
         self._update_summary()
-        self.lbl_status.setText("Scan complete")
+        self.lbl_status.setText(f"Scan complete.{self._left_alone_text()}")
         self._set_actions_enabled(True)
         self.cmb_type_filter.blockSignals(True)
         self.cmb_type_filter.setCurrentIndex(0)
@@ -736,7 +722,6 @@ class DuplicatePanel(QWidget):
     def _nothing_found_text(self) -> str:
         """Say how many files were looked at and how, so an empty result can be trusted."""
         scanned = getattr(self._worker, 'total_scanned', 0)
-        skipped = getattr(self._worker, 'total_skipped', 0)
         criteria = ["SHA-256 content hash"]
         if self.chk_perceptual.isChecked():
             criteria.append("perceptual image hash")
@@ -745,9 +730,13 @@ class DuplicatePanel(QWidget):
         if self.chk_audio.isChecked() and self.chk_audio.isEnabled():
             criteria.append("audio fingerprint")
         text = f"No duplicates found among {scanned} file{'' if scanned == 1 else 's'}."
-        if skipped:
-            text += f" {skipped} skipped (links, unreadable or below the minimum size)."
-        return f"{text} Criteria used: {', '.join(criteria)}."
+        return f"{text}{self._left_alone_text()} Criteria used: {', '.join(criteria)}."
+
+    def _left_alone_text(self) -> str:
+        parts = [self._worker.skipped.summary()] if self._worker.skipped.counts else []
+        if self._worker.too_small:
+            parts.append(f"{self._worker.too_small:,} below the minimum size")
+        return f" Left alone: {', '.join(parts)}." if parts else ""
 
     def _update_summary(self):
         members = [member for group in self._groups.values() for member in group]

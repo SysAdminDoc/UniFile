@@ -12,6 +12,7 @@ import json
 import os
 
 from unifile.config import _APP_DATA_DIR
+from unifile.walker import Walk
 
 _INBOX_FILE = os.path.join(_APP_DATA_DIR, 'inbox.json')
 
@@ -65,29 +66,18 @@ def iter_inbox_files(*, recursive: bool = True) -> list[str]:
     path = get_inbox_path()
     if not is_inbox_enabled() or not os.path.isdir(path):
         return []
-    files = []
+
     def _is_metadata_sidecar(path: str) -> bool:
         # UniFile writes ``<filename>.<extension>.xmp`` beside the source.
         # Treat that companion as metadata, not as a second inbox asset;
         # standalone XMP preset files remain eligible when no source exists.
         return path.casefold().endswith('.xmp') and os.path.isfile(path[:-4])
 
-    if recursive:
-        for root, dirs, names in os.walk(path, followlinks=False):
-            dirs[:] = [name for name in dirs if not name.startswith('.')]
-            files.extend(
-                os.path.join(root, name) for name in names
-                if not name.startswith('.')
-                and os.path.isfile(os.path.join(root, name))
-                and not _is_metadata_sidecar(os.path.join(root, name))
-            )
-    else:
-        try:
-            files = [entry.path for entry in os.scandir(path)
-                     if entry.is_file(follow_symlinks=False)
-                     and not _is_metadata_sidecar(entry.path)]
-        except OSError:
-            return []
+    try:
+        files = [found.path for found in Walk(path, depth=None if recursive else 0)
+                 if not _is_metadata_sidecar(found.path)]
+    except OSError:
+        return []
     return sorted(files, key=os.path.normcase)
 
 

@@ -13,9 +13,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import uuid4
 
-from unifile.config import _APP_DATA_DIR, is_protected
+from unifile.config import _APP_DATA_DIR, is_protected, is_protected_itself
 from unifile.fileops import StepError
 from unifile.journal import Journal
+from unifile.walker import Skipped, Walk
 
 _SWEEP_SYSTEM_DIRS = frozenset({
     ".git", ".svn", ".hg", "__pycache__", "node_modules",
@@ -36,103 +37,67 @@ class CleanupItem:
     selected: bool = True     # pre-selected for action
 
 
+def _walk(root: str, *, depth: int | None = None, hidden: bool = True, clutter: bool = False,
+          ignore_system: bool = True, skipped: Skipped | None = None) -> Walk:
+    """List what a cleanup may look at. Hidden files are part of the job here."""
+    def protected(path: str) -> bool:
+        if os.path.basename(path) in _SWEEP_SYSTEM_DIRS:
+            return ignore_system
+        return is_protected(path) if ignore_system else is_protected_itself(path)
+
+    return Walk(root, depth=depth, hidden=hidden, clutter=clutter, protected=protected, skipped=skipped)
+
+
 # ── Empty Folder Scanner ─────────────────────────────────────────────────────
 
 def scan_empty_folders(root: str, *, ignore_hidden: bool = True,
                        ignore_system: bool = True,
                        progress_cb: Callable = None,
-                       item_cb: Callable = None) -> list[CleanupItem]:
+                       item_cb: Callable = None, skipped: Skipped | None = None) -> list[CleanupItem]:
     """Find all empty directories (recursively) under root.
     A folder is 'empty' if it contains no files — only other empty folders.
     Returns deepest-first order so deletion is safe top-down."""
 
-    _SYSTEM_DIRS = frozenset({
-        '.git', '.svn', '.hg', '__pycache__', 'node_modules',
-        '.Spotlight-V100', '.Trashes', '.fseventsd', 'System Volume Information',
-        '$RECYCLE.BIN', 'Recovery',
-    })
-
     results = []
-    empty_paths = set()  # set of normalized paths known to be empty (O(1) membership)
-    # Walk bottom-up so we can detect recursively-empty trees
-    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
-        if dirpath == root:
-            continue  # never flag the root itself
-
-        basename = os.path.basename(dirpath)
-
-        if ignore_hidden and basename.startswith('.'):
+    empty = set()
+    walk = _walk(root, hidden=not ignore_hidden, ignore_system=ignore_system, skipped=skipped)
+    # Each folder comes before the ones inside it, so going backwards settles those first.
+    for folder in reversed(list(walk.folders())):
+        if not folder.depth or folder.files or not folder.whole or not empty.issuperset(folder.folders):
             continue
-        if ignore_system and basename in _SYSTEM_DIRS:
-            continue
-
-        # Check if directory is empty (no files, and all subdirs were already removed/flagged)
-        has_files = False
-        has_non_empty_subdirs = False
+        empty.add(folder.path)
         try:
-            for entry in os.scandir(dirpath):
-                if entry.is_file(follow_symlinks=False) or entry.is_symlink():
-                    has_files = True
-                    break
-                elif entry.is_dir(follow_symlinks=False):
-                    sub_norm = os.path.normcase(os.path.normpath(entry.path))
-                    if sub_norm not in empty_paths:
-                        has_non_empty_subdirs = True
-                        break
-        except (PermissionError, OSError):
-            continue
-
-        if not has_files and not has_non_empty_subdirs:
-            try:
-                st = os.stat(dirpath)
-                mtime = st.st_mtime
-            except OSError:
-                mtime = 0
-            item = CleanupItem(
-                path=dirpath, size=0, reason="Empty directory",
-                category="empty_folder", modified=mtime
-            )
-            results.append(item)
-            empty_paths.add(os.path.normcase(os.path.normpath(dirpath)))
-            if progress_cb:
-                progress_cb(f"Empty: {dirpath}")
-            if item_cb:
-                item_cb(item)
+            modified = os.stat(folder.path).st_mtime
+        except OSError:
+            modified = 0
+        item = CleanupItem(path=folder.path, size=0, reason="Empty directory",
+                           category="empty_folder", modified=modified)
+        results.append(item)
+        if progress_cb:
+            progress_cb(f"Empty: {folder.path}")
+        if item_cb:
+            item_cb(item)
 
     return results
 
 
 # ── Empty / Zero-Byte File Scanner ───────────────────────────────────────────
 
-def scan_empty_files(root: str, *, depth: int = 99,
+def scan_empty_files(root: str, *, depth: int = 99, ignore_system: bool = True,
                      progress_cb: Callable = None,
-                     item_cb: Callable = None) -> list[CleanupItem]:
+                     item_cb: Callable = None, skipped: Skipped | None = None) -> list[CleanupItem]:
     """Find all zero-byte files under root."""
     results = []
-    root_depth = root.rstrip(os.sep).count(os.sep)
-
-    for dirpath, dirnames, filenames in os.walk(root):
-        current_depth = dirpath.rstrip(os.sep).count(os.sep) - root_depth
-        if current_depth > depth:
-            dirnames.clear()
+    for found in _walk(root, depth=depth, ignore_system=ignore_system, skipped=skipped):
+        if found.info.st_size:
             continue
-
-        for fname in filenames:
-            fpath = os.path.join(dirpath, fname)
-            try:
-                st = os.stat(fpath)
-                if st.st_size == 0:
-                    item = CleanupItem(
-                        path=fpath, size=0, reason="Zero-byte file",
-                        category="empty_file", modified=st.st_mtime
-                    )
-                    results.append(item)
-                    if progress_cb:
-                        progress_cb(f"Empty file: {fpath}")
-                    if item_cb:
-                        item_cb(item)
-            except (OSError, PermissionError):
-                continue
+        item = CleanupItem(path=found.path, size=0, reason="Zero-byte file",
+                           category="empty_file", modified=found.info.st_mtime)
+        results.append(item)
+        if progress_cb:
+            progress_cb(f"Empty file: {found.path}")
+        if item_cb:
+            item_cb(item)
 
     return results
 
@@ -185,10 +150,9 @@ _TEMP_PATTERNS = [
 def scan_temp_files(root: str, *, depth: int = 99, include_logs: bool = False,
                     min_age_days: int = 0,
                     progress_cb: Callable = None,
-                    item_cb: Callable = None) -> list[CleanupItem]:
-    """Find temporary, junk, and incomplete download files under root."""
+                    item_cb: Callable = None, skipped: Skipped | None = None) -> list[CleanupItem]:
+    """Find temporary, junk, and abandoned download files under root."""
     results = []
-    root_depth = root.rstrip(os.sep).count(os.sep)
     now = time.time()
     min_age_secs = min_age_days * 86400
 
@@ -196,32 +160,17 @@ def scan_temp_files(root: str, *, depth: int = 99, include_logs: bool = False,
     patterns = [(p, reason) for p, reason in _TEMP_PATTERNS
                 if include_logs or "Log file" not in reason]
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        current_depth = dirpath.rstrip(os.sep).count(os.sep) - root_depth
-        if current_depth > depth:
-            dirnames.clear()
+    for found in _walk(root, depth=depth, clutter=True, skipped=skipped):
+        reason = next((reason for pattern, reason in patterns if pattern.search(found.name)), None)
+        if reason is None or min_age_secs and now - found.info.st_mtime < min_age_secs:
             continue
-
-        for fname in filenames:
-            for pattern, reason in patterns:
-                if pattern.search(fname):
-                    fpath = os.path.join(dirpath, fname)
-                    try:
-                        st = os.stat(fpath)
-                        if min_age_secs and (now - st.st_mtime) < min_age_secs:
-                            continue  # too recent
-                        item = CleanupItem(
-                            path=fpath, size=st.st_size, reason=reason,
-                            category="temp_file", modified=st.st_mtime
-                        )
-                        results.append(item)
-                        if progress_cb:
-                            progress_cb(f"Temp: {fpath}")
-                        if item_cb:
-                            item_cb(item)
-                    except (OSError, PermissionError):
-                        pass
-                    break  # first match wins
+        item = CleanupItem(path=found.path, size=found.info.st_size, reason=reason,
+                           category="temp_file", modified=found.info.st_mtime)
+        results.append(item)
+        if progress_cb:
+            progress_cb(f"Temp: {found.path}")
+        if item_cb:
+            item_cb(item)
 
     return results
 
@@ -352,61 +301,28 @@ def _check_archive_integrity(fpath: str, ext: str) -> str | None:
 def scan_broken_files(root: str, *, depth: int = 99,
                       check_archives: bool = True,
                       progress_cb: Callable = None,
-                      item_cb: Callable = None) -> list[CleanupItem]:
+                      item_cb: Callable = None, skipped: Skipped | None = None) -> list[CleanupItem]:
     """Find files with invalid headers (wrong magic bytes) or corrupt archives."""
     results = []
-    root_depth = root.rstrip(os.sep).count(os.sep)
-
-    for dirpath, dirnames, filenames in os.walk(root):
-        current_depth = dirpath.rstrip(os.sep).count(os.sep) - root_depth
-        if current_depth > depth:
-            dirnames.clear()
+    for found in _walk(root, depth=depth, skipped=skipped):
+        ext = os.path.splitext(found.name)[1]
+        # Very small files are likely placeholders
+        if not ext or found.info.st_size < 8:
             continue
-
-        for fname in filenames:
-            fpath = os.path.join(dirpath, fname)
-            _, ext = os.path.splitext(fname)
-            if not ext:
-                continue
-
-            try:
-                st = os.stat(fpath)
-            except (OSError, PermissionError):
-                continue
-
-            # Skip very small files (likely placeholders)
-            if st.st_size < 8:
-                continue
-
-            # Check magic bytes
-            error = _check_magic(fpath, ext)
-            if error:
-                item = CleanupItem(
-                    path=fpath, size=st.st_size,
-                    reason=f"Invalid file format: {error}",
-                    category="broken_file", modified=st.st_mtime
-                )
-                results.append(item)
-                if progress_cb:
-                    progress_cb(f"Broken: {fpath}")
-                if item_cb:
-                    item_cb(item)
-                continue
-
-            # Deep archive validation
-            if check_archives and ext.lower() in _ARCHIVE_EXTS:
-                error = _check_archive_integrity(fpath, ext)
-                if error:
-                    item = CleanupItem(
-                        path=fpath, size=st.st_size,
-                        reason=error, category="broken_file",
-                        modified=st.st_mtime
-                    )
-                    results.append(item)
-                    if progress_cb:
-                        progress_cb(f"Corrupt archive: {fpath}")
-                    if item_cb:
-                        item_cb(item)
+        error = _check_magic(found.path, ext)
+        if error:
+            error, label = f"Invalid file format: {error}", "Broken"
+        elif check_archives and ext.lower() in _ARCHIVE_EXTS:
+            error, label = _check_archive_integrity(found.path, ext), "Corrupt archive"
+        if not error:
+            continue
+        item = CleanupItem(path=found.path, size=found.info.st_size, reason=error,
+                           category="broken_file", modified=found.info.st_mtime)
+        results.append(item)
+        if progress_cb:
+            progress_cb(f"{label}: {found.path}")
+        if item_cb:
+            item_cb(item)
 
     return results
 
@@ -450,49 +366,25 @@ def _detect_actual_type(fpath: str) -> str | None:
 
 
 def scan_mismatched_extensions(root: str, *, depth: int = 99,
-                               progress_cb: Callable = None,
-                               item_cb: Callable = None) -> list[CleanupItem]:
+                               progress_cb: Callable = None, item_cb: Callable = None,
+                               skipped: Skipped | None = None) -> list[CleanupItem]:
     """Find files whose extension doesn't match their actual content type."""
     results = []
-    root_depth = root.rstrip(os.sep).count(os.sep)
-
-    for dirpath, dirnames, filenames in os.walk(root):
-        current_depth = dirpath.rstrip(os.sep).count(os.sep) - root_depth
-        if current_depth > depth:
-            dirnames.clear()
+    for found in _walk(root, depth=depth, skipped=skipped):
+        ext = os.path.splitext(found.name)[1]
+        if not ext or found.info.st_size < 8:
             continue
-
-        for fname in filenames:
-            fpath = os.path.join(dirpath, fname)
-            _, ext = os.path.splitext(fname)
-            if not ext:
-                continue
-            ext_lower = ext.lower()
-
-            try:
-                st = os.stat(fpath)
-            except (OSError, PermissionError):
-                continue
-            if st.st_size < 8:
-                continue
-
-            actual = _detect_actual_type(fpath)
-            if not actual:
-                continue
-
-            actual_exts = set(actual.split('/'))
-            if ext_lower not in actual_exts:
-                item = CleanupItem(
-                    path=fpath, size=st.st_size,
-                    reason=f"Extension '{ext}' but content is {actual}",
-                    category="mismatched_extension",
-                    modified=st.st_mtime, selected=False,
-                )
-                results.append(item)
-                if progress_cb:
-                    progress_cb(f"Mismatch: {fpath}")
-                if item_cb:
-                    item_cb(item)
+        actual = _detect_actual_type(found.path)
+        if not actual or ext.lower() in actual.split('/'):
+            continue
+        item = CleanupItem(path=found.path, size=found.info.st_size,
+                           reason=f"Extension '{ext}' but content is {actual}",
+                           category="mismatched_extension", modified=found.info.st_mtime, selected=False)
+        results.append(item)
+        if progress_cb:
+            progress_cb(f"Mismatch: {found.path}")
+        if item_cb:
+            item_cb(item)
 
     return results
 
@@ -502,36 +394,22 @@ def scan_mismatched_extensions(root: str, *, depth: int = 99,
 def scan_big_files(root: str, *, min_size_mb: float = 100.0, depth: int = 99,
                    limit: int = 500,
                    progress_cb: Callable = None,
-                   item_cb: Callable = None) -> list[CleanupItem]:
+                   item_cb: Callable = None, skipped: Skipped | None = None) -> list[CleanupItem]:
     """Find the largest files under root, above min_size_mb threshold."""
     results = []
-    root_depth = root.rstrip(os.sep).count(os.sep)
     min_bytes = int(min_size_mb * 1024 * 1024)
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        current_depth = dirpath.rstrip(os.sep).count(os.sep) - root_depth
-        if current_depth > depth:
-            dirnames.clear()
+    for found in _walk(root, depth=depth, skipped=skipped):
+        size = found.info.st_size
+        if size < min_bytes:
             continue
-
-        for fname in filenames:
-            fpath = os.path.join(dirpath, fname)
-            try:
-                st = os.stat(fpath)
-                if st.st_size >= min_bytes:
-                    _, ext = os.path.splitext(fname)
-                    item = CleanupItem(
-                        path=fpath, size=st.st_size,
-                        reason=f"Large file ({_fmt_size(st.st_size)})",
-                        category="big_file", modified=st.st_mtime
-                    )
-                    results.append(item)
-                    if progress_cb:
-                        progress_cb(f"Big: {fpath}")
-                    if item_cb:
-                        item_cb(item)
-            except (OSError, PermissionError):
-                continue
+        item = CleanupItem(path=found.path, size=size, reason=f"Large file ({_fmt_size(size)})",
+                           category="big_file", modified=found.info.st_mtime)
+        results.append(item)
+        if progress_cb:
+            progress_cb(f"Big: {found.path}")
+        if item_cb:
+            item_cb(item)
 
     # Sort by size descending, limit results
     results.sort(key=lambda x: x.size, reverse=True)
@@ -601,16 +479,14 @@ def scan_duplicate_folders(root: str, *, depth: int = 3,
 # ── Orphaned Shortcut Scanner (Windows) ──────────────────────────────────────
 
 def scan_orphaned_shortcuts(root: str, *, depth: int = 99,
-                            progress_cb: Callable = None,
-                            item_cb: Callable = None) -> list[CleanupItem]:
+                            progress_cb: Callable = None, item_cb: Callable = None,
+                            skipped: Skipped | None = None) -> list[CleanupItem]:
     """Find .lnk shortcuts pointing to non-existent targets (Windows only)."""
     import sys
     if sys.platform != 'win32':
         return []
 
     results = []
-    root_depth = root.rstrip(os.sep).count(os.sep)
-
     try:
         import win32com.client
         shell = win32com.client.Dispatch("WScript.Shell")
@@ -618,33 +494,22 @@ def scan_orphaned_shortcuts(root: str, *, depth: int = 99,
         # Fallback: just check if .lnk files exist but can't resolve targets
         return results
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        current_depth = dirpath.rstrip(os.sep).count(os.sep) - root_depth
-        if current_depth > depth:
-            dirnames.clear()
+    for found in _walk(root, depth=depth, skipped=skipped):
+        if not found.name.lower().endswith('.lnk'):
             continue
-
-        for fname in filenames:
-            if not fname.lower().endswith('.lnk'):
-                continue
-            fpath = os.path.join(dirpath, fname)
-            try:
-                shortcut = shell.CreateShortCut(fpath)
-                target = shortcut.TargetPath
-                if target and not os.path.exists(target):
-                    st = os.stat(fpath)
-                    item = CleanupItem(
-                        path=fpath, size=st.st_size,
-                        reason=f"Target missing: {target}",
-                        category="orphaned_shortcut", modified=st.st_mtime
-                    )
-                    results.append(item)
-                    if progress_cb:
-                        progress_cb(f"Orphaned: {fpath}")
-                    if item_cb:
-                        item_cb(item)
-            except Exception:
-                continue
+        try:
+            target = shell.CreateShortCut(found.path).TargetPath
+        except Exception:
+            continue
+        if not target or os.path.exists(target):
+            continue
+        item = CleanupItem(path=found.path, size=found.info.st_size, reason=f"Target missing: {target}",
+                           category="orphaned_shortcut", modified=found.info.st_mtime)
+        results.append(item)
+        if progress_cb:
+            progress_cb(f"Orphaned: {found.path}")
+        if item_cb:
+            item_cb(item)
 
     return results
 
@@ -654,7 +519,7 @@ def scan_orphaned_shortcuts(root: str, *, depth: int = 99,
 def scan_sweep(root: str, *, ignore_hidden: bool = True,
                ignore_system: bool = True, depth: int = 99,
                progress_cb: Callable = None,
-               item_cb: Callable = None) -> list[CleanupItem]:
+               item_cb: Callable = None, skipped: Skipped | None = None) -> list[CleanupItem]:
     """Find empty folders, zero-byte files, and orphaned shortcuts together.
 
     The three scanners intentionally share the same root and return one
@@ -672,7 +537,9 @@ def scan_sweep(root: str, *, ignore_hidden: bool = True,
     scanned.extend(scan_empty_files(
         root,
         depth=depth,
+        ignore_system=ignore_system,
         progress_cb=progress_cb,
+        skipped=skipped,  # all three go through the same folders, so one of them keeps count
     ))
     scanned.extend(scan_orphaned_shortcuts(
         root,
@@ -711,31 +578,24 @@ def scan_sweep(root: str, *, ignore_hidden: bool = True,
 
 def scan_old_downloads(root: str, *, days_old: int = 90,
                        progress_cb: Callable = None,
-                       item_cb: Callable = None) -> list[CleanupItem]:
+                       item_cb: Callable = None, skipped: Skipped | None = None) -> list[CleanupItem]:
     """Find files not accessed/modified in N days. Useful for Downloads cleanup."""
     results = []
     cutoff = time.time() - (days_old * 86400)
 
-    for entry in os.scandir(root):
-        if not entry.is_file(follow_symlinks=False):
+    for found in _walk(root, depth=0, clutter=True, skipped=skipped):
+        last_access = max(found.info.st_mtime, found.info.st_atime)
+        if last_access >= cutoff:
             continue
-        try:
-            st = entry.stat()
-            last_access = max(st.st_mtime, st.st_atime)
-            if last_access < cutoff:
-                age_days = int((time.time() - last_access) / 86400)
-                item = CleanupItem(
-                    path=entry.path, size=st.st_size,
-                    reason=f"Not accessed in {age_days} days",
-                    category="old_file", modified=st.st_mtime
-                )
-                results.append(item)
-                if progress_cb:
-                    progress_cb(f"Old: {entry.path}")
-                if item_cb:
-                    item_cb(item)
-        except (OSError, PermissionError):
-            continue
+        age_days = int((time.time() - last_access) / 86400)
+        item = CleanupItem(path=found.path, size=found.info.st_size,
+                           reason=f"Not accessed in {age_days} days",
+                           category="old_file", modified=found.info.st_mtime)
+        results.append(item)
+        if progress_cb:
+            progress_cb(f"Old: {found.path}")
+        if item_cb:
+            item_cb(item)
 
     results.sort(key=lambda x: x.modified)
     return results

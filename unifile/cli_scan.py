@@ -22,13 +22,12 @@ from unifile.files import (
     merge_categories,
 )
 from unifile.journal import Journal
-from unifile.walker import is_unfinished
+from unifile.walker import Walk
 
 SCAN_SCHEMA_VERSION = "1"
 MAX_SCAN_ITEMS = 10_000
 DEFAULT_MIN_CONFIDENCE = 80
 
-_SKIP_NAME_PREFIXES = (".", "$")
 _INVALID_CATEGORY_CHARS = re.compile(r'[<>:"/\\|?*]')
 
 
@@ -101,24 +100,12 @@ def _collision_safe_path(path: Path, reserved: set[str]) -> Path:
     raise OSError(f"could not find a free destination for {path.name}")
 
 
-def _walk_files(source: Path, destination_roots: list[Path]):
-    for root, dirs, files in os.walk(source, followlinks=False):
-        dirs[:] = [
-            name for name in dirs
-            if not name.startswith(_SKIP_NAME_PREFIXES)
-            and not os.path.islink(os.path.join(root, name))
-            and not any(_inside(os.path.join(root, name), destination) for destination in destination_roots)
-        ]
-        for name in sorted(files, key=str.casefold):
-            if name.startswith(_SKIP_NAME_PREFIXES):
-                continue
-            filepath = Path(root) / name
-            try:
-                if filepath.is_symlink() or not filepath.is_file() or is_unfinished(name, filepath.stat()):
-                    continue
-            except OSError:
-                continue
-            yield filepath
+def _walk(source: Path, destination_roots: list[Path]) -> Walk:
+    """List what a scan may sort. The folders things are sorted into are left alone."""
+    def leave(path: str, _name: str, is_folder: bool) -> str | None:
+        return "destination" if is_folder and any(_inside(path, root) for root in destination_roots) else None
+
+    return Walk(source, protected=is_protected, leave=leave)
 
 
 def _apply_rule_classification(
@@ -256,9 +243,11 @@ def scan_directory(
     errors: list[dict[str, str]] = []
     reserved: set[str] = set()
 
-    for filepath in _walk_files(source_path, destination_roots):
+    walk = _walk(source_path, destination_roots)
+    for found in walk:
         if len(items) >= bounded_limit:
             break
+        filepath = Path(found.path)
         try:
             item = plan_file_action(
                 filepath,
@@ -295,6 +284,7 @@ def scan_directory(
         "moved": moved,
         "failed": failed,
         "errors": errors,
+        "left_alone": walk.skipped.to_dict(),
     }
     if apply_rules:
         if dry_run:

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -43,7 +44,6 @@ from unifile.categories import (
     _score_aep,
 )
 from unifile.classifier import tiered_classify
-from unifile.cloud_storage import is_placeholder_file, local_cloud_status
 from unifile.config import is_protected
 from unifile.csv_rules import check_csv_rules, preload_csv_rules
 from unifile.duplicates import _PHASH_IMAGE_EXTS, ProgressiveDuplicateDetector
@@ -124,6 +124,7 @@ from unifile.raw_photos import (
     family_for_path,
 )
 from unifile.scan_throttle import ScanThrottle
+from unifile.walker import Skipped, Walk, project_at
 
 _OLLAMA_PULL_MODEL_COMPAT = _ollama_pull_model
 
@@ -345,40 +346,35 @@ def format_size(b):
 
 # ── Workers ────────────────────────────────────────────────────────────────────
 def _collect_scan_folders(root: Path, scan_depth: int = 0,
-                          ignore_filter: IgnoreFilter | None = None) -> list:
-    """Collect folders to process at the specified depth.
+                          log: Callable[[str], None] | None = None) -> list[Path]:
+    """Collect the folders to process at the specified depth.
     depth=0: immediate children (default, original behavior)
     depth=1: grandchildren (subfolders within each top-level folder)
     depth=2+: deeper nesting levels
-    Protected paths and .unifile_ignore patterns are automatically excluded."""
-    # Load ignore filter from root if not provided
-    if ignore_filter is None:
-        ignore_filter = IgnoreFilter.from_directory(str(root))
-
-    try:
-        top_dirs = sorted([f for f in root.iterdir()
-                           if f.is_dir() and not is_protected(str(f))])
-    except PermissionError:
-        return []
-
-    # Apply ignore filter
-    if ignore_filter.has_rules:
-        top_dirs = [d for d in top_dirs
-                    if not ignore_filter.is_ignored(
-                        os.path.relpath(str(d), str(root)), is_dir=True)]
-
-    if scan_depth <= 0:
-        return top_dirs
-
-    # Recurse into deeper levels
+    A project is only ever offered as a whole, and an installed app not at all."""
+    walk = Walk(root, depth=max(0, scan_depth), protected=is_protected)
     folders = []
-    for top_dir in top_dirs:
-        try:
-            subs = _collect_scan_folders(top_dir, scan_depth - 1, ignore_filter)
-            folders.extend(subs)
-        except (PermissionError, OSError):
-            continue
+    try:
+        for folder in walk.folders():
+            if folder.depth == max(0, scan_depth):
+                folders.extend(_whole_folders(folder.folders, walk.skipped))
+    except OSError:
+        return []
+    for line in walk.skipped.lines() if log else []:
+        log(f"  {line}")
     return folders
+
+
+def _whole_folders(paths: list[str], skipped: Skipped) -> list[Path]:
+    """Return the folders that can be moved as one item. An installed app stops working when it moves."""
+    movable = []
+    for path in paths:
+        project = project_at(path)
+        if project and project.installed:
+            skipped.add(path, "project", project.why)
+        else:
+            movable.append(Path(path))
+    return movable
 
 
 class ScanAepWorker(QThread):
@@ -399,7 +395,7 @@ class ScanAepWorker(QThread):
 
     def run(self):
         root = Path(self.root_dir)
-        folders = _collect_scan_folders(root, self.scan_depth)
+        folders = _collect_scan_folders(root, self.scan_depth, self.log.emit)
         if not folders:
             self.log.emit("ERROR: No folders found or permission denied")
             self.finished.emit(); return
@@ -591,7 +587,7 @@ class ScanCategoryWorker(QThread):
 
     def run(self):
         root = Path(self.root_dir)
-        folders = _collect_scan_folders(root, self.scan_depth)
+        folders = _collect_scan_folders(root, self.scan_depth, self.log.emit)
         if not folders:
             self.log.emit("ERROR: No folders found or permission denied")
             self.finished.emit(); return
@@ -778,7 +774,7 @@ class ScanLLMWorker(QThread):
         settings = load_ollama_settings()
         backend = _get_ai_backend()
 
-        folders = _collect_scan_folders(root, self.scan_depth)
+        folders = _collect_scan_folders(root, self.scan_depth, self.log.emit)
         if not folders:
             self.log.emit("ERROR: No folders found or permission denied")
             self.finished.emit(); return
@@ -1492,7 +1488,6 @@ class ScanFilesWorker(QThread):
         self.ext_filter     = ext_filter   # set of allowed extensions (e.g. _FILTER_IMAGE_EXTS) or None
         self.force_rescan   = force_rescan
         self.checkpoint_mode = checkpoint_mode
-        self._skip_cloud_placeholders = False
         self._raw_families = {}
         self._cancelled     = False
         self._classification_cancel = threading.Event()
@@ -1511,13 +1506,6 @@ class ScanFilesWorker(QThread):
             self.log.emit(f"  Found local config — merged {len(dir_config)} category overrides")
         else:
             effective_cats = self.categories
-        cloud_status = local_cloud_status(src)
-        self._skip_cloud_placeholders = cloud_status['state'] == 'partial'
-        if self._skip_cloud_placeholders:
-            self.log.emit(
-                f"  Cloud placeholders detected; skipping {cloud_status['placeholder_count']} "
-                "non-hydrated file(s) without opening them"
-            )
         ext_map = _build_ext_map(effective_cats)
         # Per-folder rule delta — merged once so the per-item loop can use it.
         _rule_delta = load_directory_rules(str(src))
@@ -1887,73 +1875,39 @@ class ScanFilesWorker(QThread):
 
         self.finished.emit()
 
+    @staticmethod
+    def _is_junk(_path: str, name: str, is_folder: bool) -> str | None:
+        """Leave out OS metadata, lock and backup files."""
+        suffix = os.path.splitext(name)[1].lower()
+        return "junk" if _JUNK_PATTERNS.match(name) or not is_folder and suffix in _JUNK_SUFFIXES else None
+
     def _collect(self, src: Path) -> list:
         """Collect (path, is_folder) tuples at the configured depth.
-        Filters out OS metadata, temp files, lock files, hidden items,
-        and .unifile_ignore patterns.
         When ext_filter is set, only files with matching extensions are included.
         """
         result = []
-        _ef = self.ext_filter   # None or set of allowed extensions
-        _ignore = IgnoreFilter.from_directory(str(src))
-        if _ignore.has_rules:
-            self.log.emit(f"  Loaded .unifile_ignore ({len(_ignore.patterns)} patterns)")
+        ignore = IgnoreFilter.from_directory(str(src))
+        if ignore.has_rules:
+            self.log.emit(f"  Loaded .unifile_ignore ({len(ignore.patterns)} patterns)")
+        walk = Walk(src, depth=self.scan_depth, ignore=ignore, leave=self._is_junk, protected=is_protected,
+                    cancel=lambda: self._cancelled)
         try:
-            if self.scan_depth == 0:
-                for entry in src.iterdir():
-                    if entry.name.startswith('.') or entry.name.startswith('$'):
-                        continue
-                    if self._skip_cloud_placeholders and is_placeholder_file(entry):
-                        continue
-                    if _JUNK_PATTERNS.match(entry.name):
-                        continue
-                    ext_low = os.path.splitext(entry.name)[1].lower()
-                    if ext_low in _JUNK_SUFFIXES:
-                        continue
-                    if _ignore.has_rules and _ignore.is_ignored(entry.name, entry.is_dir()):
-                        continue
-                    if entry.is_dir() and self.include_folders and not _ef:
-                        result.append((entry, True))
-                    elif entry.is_file() and self.include_files:
-                        if _ef and ext_low not in _ef:
-                            continue
-                        result.append((entry, False))
-            else:
-                def _walk_err(e):
-                    self.log.emit(f"  SKIP: {e}")
-                for root, dirs, files in os.walk(str(src), onerror=_walk_err):
-                    rel = os.path.relpath(root, str(src))
-                    depth = 0 if rel == '.' else rel.count(os.sep) + 1
-                    dirs[:] = [d for d in dirs
-                               if not d.startswith('.') and not d.startswith('$')
-                               and not _JUNK_PATTERNS.match(d)
-                               and not (self._skip_cloud_placeholders and is_placeholder_file(
-                                   Path(root) / d))
-                               and not (_ignore.has_rules and _ignore.is_ignored(
-                                   os.path.relpath(os.path.join(root, d), str(src)), True))]
-                    if depth > self.scan_depth:
-                        dirs.clear(); continue
-                    if self.include_files:
-                        for f in files:
-                            if f.startswith('.') or _JUNK_PATTERNS.match(f):
-                                continue
-                            if self._skip_cloud_placeholders and is_placeholder_file(Path(root) / f):
-                                continue
-                            f_ext = os.path.splitext(f)[1].lower()
-                            if f_ext in _JUNK_SUFFIXES:
-                                continue
-                            if _ef and f_ext not in _ef:
-                                continue
-                            if _ignore.has_rules:
-                                f_rel = os.path.relpath(os.path.join(root, f), str(src))
-                                if _ignore.is_ignored(f_rel, False):
-                                    continue
-                            result.append((Path(root) / f, False))
-                    if self.include_folders and depth < self.scan_depth and not _ef:
-                        for d in dirs:
-                            result.append((Path(root) / d, True))
-        except (PermissionError, OSError) as e:
+            for folder in walk.folders():
+                if self.include_files:
+                    result.extend((Path(found.path), False) for found in folder.files
+                                  if not self.ext_filter
+                                  or os.path.splitext(found.name)[1].lower() in self.ext_filter)
+                if self.include_folders and not self.ext_filter and folder.depth <= max(0, self.scan_depth - 1):
+                    # The walk reports the projects and apps it would have gone into itself.
+                    noted = walk.skipped if folder.depth == self.scan_depth else Skipped()
+                    result.extend((path, True) for path in _whole_folders(folder.folders, noted))
+        except OSError as e:
             self.log.emit(f"  ERROR: {e}")
+        for line in walk.skipped.lines():
+            self.log.emit(f"  {line}")
+        # A folder isn't offered next to its own contents: moving it would pull them out from under their own rows.
+        opened = {parent for path, _ in result for parent in path.parents}
+        result = [(path, is_folder) for path, is_folder in result if not is_folder or path not in opened]
         collapsed, self._raw_families = collapse_raw_photo_pairs(result)
         return collapsed
 
@@ -2880,7 +2834,7 @@ class ScanFilesLLMWorker(QThread):
                     # Use text model to classify based on vision description
                     try:
                         # Sanitize name outside the f-string so we don't embed a regex literal
-                        # containing backslashes in an f-string expression (forbidden on 3.10/3.11).
+                        # containing backslashes in an f-string expression (forbidden on 3.11).
                         _clean_name = re.sub(r'[{}\[\]<>]', '', name)[:200]
                         _desc = description[:500]
                         _cats = ', '.join(cat_names)

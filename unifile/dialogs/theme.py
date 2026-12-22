@@ -12,11 +12,14 @@ from PyQt6.QtWidgets import (
     QInputDialog,
     QLabel,
     QListWidget,
+    QListWidgetItem,
     QPushButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from unifile import walker
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.config import (
     THEMES,
@@ -37,10 +40,12 @@ class ProtectedPathsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Protected Paths")
         self.setMinimumSize(600, 520)
+        self.resize(680, 580)
         theme = get_active_theme()
         self.setStyleSheet(get_active_stylesheet())
         self._build_ui(theme)
         self._load()
+        ensure_accessible_metadata(self, "Protected Paths")
 
     def _build_ui(self, t):
         lay = QVBoxLayout(self)
@@ -66,40 +71,22 @@ class ProtectedPathsDialog(QDialog):
         self.lbl_summary.setStyleSheet(f"color: {t['muted']}; font-size: 11px; padding: 0 2px 2px 2px;")
         lay.addWidget(self.lbl_summary)
 
-        # System paths (read-only)
-        lbl_sys = QLabel("BUILT-IN RULES")
-        lbl_sys.setStyleSheet(
-            f"color: {t['muted']}; font-size: 10px; font-weight: 700; "
-            f"letter-spacing: 1.5px; margin-top: 8px;")
-        lay.addWidget(lbl_sys)
-
-        self.list_system = QListWidget()
-        self.list_system.setMaximumHeight(140)
-        self.list_system.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.list_system.setStyleSheet(
-            f"QListWidget {{ background: {t['input_bg']}; color: {t['disabled']}; "
-            f"border: 1px solid {t['btn_bg']}; border-radius: 4px; }}"
-            f"QListWidget::item {{ padding: 3px 8px; }}")
-        lay.addWidget(self.list_system)
+        self.tabs = QTabWidget()
+        lay.addWidget(self.tabs, 1)
 
         # Custom paths
-        lbl_cust = QLabel("CUSTOM RULES")
-        lbl_cust.setStyleSheet(
-            f"color: {t['muted']}; font-size: 10px; font-weight: 700; "
-            f"letter-spacing: 1.5px; margin-top: 6px;")
-        lay.addWidget(lbl_cust)
-
+        page = QWidget()
+        rows = QVBoxLayout(page)
         self.list_custom = QListWidget()
-        self.list_custom.setMinimumHeight(120)
         self.list_custom.itemSelectionChanged.connect(self._update_controls)
-        lay.addWidget(self.list_custom)
+        rows.addWidget(self.list_custom, 1)
 
         self.lbl_custom_hint = QLabel(
             "Add exact folders, specific files, or simple names such as '.env' or 'node_modules'."
         )
         self.lbl_custom_hint.setWordWrap(True)
         self.lbl_custom_hint.setStyleSheet(f"color: {t['muted']}; font-size: 11px; padding: 0 2px;")
-        lay.addWidget(self.lbl_custom_hint)
+        rows.addWidget(self.lbl_custom_hint)
 
         # Buttons row
         btn_row = QHBoxLayout()
@@ -125,7 +112,31 @@ class ProtectedPathsDialog(QDialog):
         btn_row.addWidget(self.btn_remove)
 
         btn_row.addStretch()
-        lay.addLayout(btn_row)
+        rows.addLayout(btn_row)
+        self.tabs.addTab(page, "Your Rules")
+
+        # Projects and apps
+        page = QWidget()
+        rows = QVBoxLayout(page)
+        self.lbl_projects_hint = QLabel("")
+        self.lbl_projects_hint.setWordWrap(True)
+        self.lbl_projects_hint.setStyleSheet(f"color: {t['muted']}; font-size: 11px; padding: 0 2px;")
+        rows.addWidget(self.lbl_projects_hint)
+
+        self.list_projects = QListWidget()
+        self.list_projects.setAccessibleName("Projects and apps kept whole")
+        self.list_projects.setAccessibleDescription(
+            "Folders the scans found to be a project, an app or a game. Tick one to sort the files inside it.")
+        rows.addWidget(self.list_projects, 1)
+        self.tabs.addTab(page, "Projects and Apps")
+
+        # System paths (read-only)
+        page = QWidget()
+        rows = QVBoxLayout(page)
+        self.list_system = QListWidget()
+        self.list_system.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        rows.addWidget(self.list_system)
+        self.tabs.addTab(page, "Built-in Rules")
 
         # Dialog buttons
         bb = QDialogButtonBox(
@@ -136,7 +147,7 @@ class ProtectedPathsDialog(QDialog):
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
-        # Tab order: master toggle → custom list → actions → dialog buttons.
+        # Tab order: master toggle → tabs → custom list → actions → projects → dialog buttons.
         # Qt's default is creation-order and matches visual order here, but
         # pinning it explicitly guards against future widget reorderings.
         self.setTabOrder(self.chk_enabled, self.list_custom)
@@ -144,7 +155,9 @@ class ProtectedPathsDialog(QDialog):
         self.setTabOrder(self.btn_add_folder, self.btn_add_file)
         self.setTabOrder(self.btn_add_file, self.btn_add_pattern)
         self.setTabOrder(self.btn_add_pattern, self.btn_remove)
-        self.setTabOrder(self.btn_remove, bb)
+        self.setTabOrder(self.btn_remove, self.list_projects)
+        self.setTabOrder(self.list_projects, bb)
+        self.setTabOrder(self.chk_enabled, self.tabs.tabBar())
 
         # Initial focus on the master toggle — the user can spacebar-lock
         # protection without mousing before touching anything else.
@@ -159,8 +172,28 @@ class ProtectedPathsDialog(QDialog):
         self.list_custom.clear()
         for p in data['custom']:
             self.list_custom.addItem(p)
+        self._load_projects(data['allowed_projects'])
         self._update_summary()
         self._update_controls()
+
+    def _load_projects(self, allowed: list[str]):
+        """List the allowed folders ticked, then what the scans kept whole since UniFile started."""
+        shown = {walker.path_key(path) for path in allowed}
+        found = sorted(path for path in walker.kept_whole if walker.path_key(path) not in shown)
+        self.list_projects.clear()
+        for path in [*allowed, *found]:
+            why = walker.kept_whole.get(path)
+            item = QListWidgetItem(f"{path}  ({why})" if why else path)
+            item.setToolTip(path)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked if path in found else Qt.CheckState.Checked)
+            self.list_projects.addItem(item)
+        self.lbl_projects_hint.setText(
+            "Files inside these folders stay together. Tick a folder to let UniFile sort what's in it."
+            if self.list_projects.count() else
+            "Scans leave coding projects, apps and games in one piece. The ones they find are listed here, "
+            "so you can allow any of them.")
 
     def _add_custom_item(self, value: str):
         value = value.strip()
@@ -223,7 +256,9 @@ class ProtectedPathsDialog(QDialog):
     def _save(self):
         custom = [self.list_custom.item(i).text()
                   for i in range(self.list_custom.count())]
-        save_protected_paths(custom, self.chk_enabled.isChecked())
+        projects = [self.list_projects.item(i) for i in range(self.list_projects.count())]
+        save_protected_paths(custom, self.chk_enabled.isChecked(), [
+            item.data(Qt.ItemDataRole.UserRole) for item in projects if item.checkState() == Qt.CheckState.Checked])
         self.accept()
 
 

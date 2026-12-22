@@ -338,6 +338,8 @@ require the dialog's review button.
 
 - You see the full destination tree before any file moves.
 - System folders are protected when scanning, applying and deleting.
+- Projects and installed apps stay in one piece. That covers Git repositories, Visual Studio, Python and Node projects, Unity, Unreal, Godot and Blender folders, and anything with an uninstaller in it. Tools → Protected Paths lets you allow one.
+- Links to other folders are never followed, and unfinished downloads are left alone. Every scan says what it skipped and why.
 - Nothing gets overwritten. A file that arrives where its name is taken gets a number added.
 - Merging into a folder that already exists keeps every file. Identical ones are kept once.
 - Each move is written to the undo history before it happens. If UniFile or the PC stops halfway, the next start tells you, and you can still undo what was done.

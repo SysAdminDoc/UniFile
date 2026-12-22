@@ -25,13 +25,14 @@ from unifile.convert_photos import convert_photo, find_photos
 from unifile.dialogs.common import build_dialog_header
 from unifile.fileops import StepError
 from unifile.journal import Journal
+from unifile.walker import Skipped
 from unifile.workers import format_size
 
 _PATH = Qt.ItemDataRole.UserRole
 
 
 class _FindWorker(QThread):
-    found = pyqtSignal(list)  # (path, size)
+    found = pyqtSignal(list, str)  # (path, size), what was left alone
 
     def __init__(self, folder, deep, parent=None):
         super().__init__(parent)
@@ -39,14 +40,15 @@ class _FindWorker(QThread):
 
     def run(self):
         photos = []
-        for path in find_photos(self.folder, self.deep):
+        skipped = Skipped()
+        for path in find_photos(self.folder, self.deep, skipped):
             if self.isInterruptionRequested():
                 return
             try:
                 photos.append((path, os.path.getsize(path)))
             except OSError:
                 continue  # gone since the folder was read
-        self.found.emit(photos)
+        self.found.emit(photos, skipped.summary())
 
 
 class _ConvertWorker(QThread):
@@ -166,7 +168,7 @@ class ConvertPhotosDialog(QDialog):
         worker.found.connect(self._show)
         self._start(worker, self._end)
 
-    def _show(self, photos):
+    def _show(self, photos, left_alone):
         folder = self.txt_folder.text().strip()
         self.tree.blockSignals(True)
         for path, size in photos:
@@ -179,6 +181,8 @@ class ConvertPhotosDialog(QDialog):
         self.tree.blockSignals(False)
         self.lbl_status.setText(f"{len(photos)} photo{'' if len(photos) == 1 else 's'} found." if photos
                                 else "There are no HEIC or WebP photos in this folder.")
+        if left_alone:
+            self.lbl_status.setText(f"{self.lbl_status.text()} Left alone: {left_alone}.")
 
     def _ticked(self):
         return [path for path, row in self._rows.items() if row.checkState(0) == Qt.CheckState.Checked]
