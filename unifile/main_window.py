@@ -2,7 +2,6 @@
 import csv
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -57,7 +56,6 @@ from unifile import __version__
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.apply_mixin import ApplyMixin
 from unifile.cache import (
-    _load_undo_stack,
     cache_clear,
     cache_count,
     export_rules_bundle,
@@ -91,16 +89,17 @@ from unifile.dialogs import (
     PhotoSettingsDialog,
     RelationshipGraphWidget,
     RuleEditorDialog,
-    UndoTimelineDialog,
     _FileBrowserDialog,
 )
 from unifile.dialogs_mixin import DialogsMixin
 from unifile.duplicates import ConflictResolver
 from unifile.engine import EventGrouper, RenameTemplateEngine, RuleEngine
+from unifile.fileops import StepError
 from unifile.files import _load_pc_categories, _save_pc_categories, default_pc_destination
 from unifile.filter_mixin import FilterMixin
 from unifile.folder_rules_mixin import FolderRulesMixin
 from unifile.i18n import translate
+from unifile.journal import Journal
 from unifile.learning import get_learner
 from unifile.library_context import set_active_library_root
 from unifile.library_profiles import LibraryProfileStore
@@ -825,6 +824,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         menu_cleanup.addAction("Watch History...", self._open_watch_history)
         menu_cleanup.addSeparator()
         menu_cleanup.addAction("Batch Metadata Editor...", self._open_batch_metadata_editor)
+        menu_cleanup.addAction("Convert Photos to JPG...", self._open_convert_photos)
         menu_cleanup.addAction("Sort Rules...", self._open_sort_rules)
 
         # ── Top Action Bar ───────────────────────────────────────────────
@@ -1718,6 +1718,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
 
         # ── Page 2: Duplicate Finder (inline) ────────────────────────
         self._duplicate_panel = DuplicatePanel()
+        self._duplicate_panel.undo_available.connect(lambda: self.btn_undo.setEnabled(True))
         self._content_stack.addWidget(self._duplicate_panel)  # index 2
 
         # ── Page 3: Tag Library (from TagStudio integration) ─────────
@@ -2443,7 +2444,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         dlg.exec()
 
     # ═══ UNDO ════════════════════════════════════════════════════════════════
-    # `_on_undo` moved to unifile.undo_mixin.UndoMixin in v9.3.7
 
     # Filter/search slots moved to unifile.filter_mixin.FilterMixin in v9.3.9
 
@@ -4662,39 +4662,33 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         inbox_tag = lib.get_tag_by_name('inbox')
         moved = 0
         failed = 0
-        for row in rows:
-            item = self.tbl_inbox.item(row, 0)
-            path_item = self.tbl_inbox.item(row, 3)
-            if not item or not path_item:
-                continue
-            entry_id = item.data(Qt.ItemDataRole.UserRole)
-            source = path_item.text()
-            if not os.path.isfile(source):
-                failed += 1
-                continue
-            name = os.path.basename(source)
-            target = os.path.join(destination, name)
-            stem, ext = os.path.splitext(name)
-            suffix = 2
-            while os.path.exists(target):
-                target = os.path.join(destination, f"{stem} ({suffix}){ext}")
-                suffix += 1
-            try:
-                os.makedirs(destination, exist_ok=True)
-                shutil.move(source, target)
-                if lib.relink_entry(entry_id, target):
-                    lib.set_entry_inbox(entry_id, False)
-                    if inbox_tag:
-                        lib.remove_tags_from_entry(entry_id, [inbox_tag.id])
-                    moved += 1
-                else:
-                    try:
-                        shutil.move(target, source)
-                    except OSError:
-                        pass
+        with Journal('inbox', os.path.dirname(self.tbl_inbox.item(rows[0], 3).text())) as journal:
+            for row in rows:
+                item = self.tbl_inbox.item(row, 0)
+                path_item = self.tbl_inbox.item(row, 3)
+                if not item or not path_item:
+                    continue
+                entry_id = item.data(Qt.ItemDataRole.UserRole)
+                source = path_item.text()
+                mark = journal.mark()
+                try:
+                    if not os.path.isfile(source):
+                        raise StepError("The file isn't there any more.")
+                    target = journal.move(source, os.path.join(destination, os.path.basename(source)), inbox=True)
+                    if not lib.relink_entry(entry_id, target):
+                        raise StepError("The library has no entry for it.")
+                except StepError as exc:
                     failed += 1
-            except (OSError, ValueError):
-                failed += 1
+                    self._log(f"  {os.path.basename(source)}: {exc}")
+                    for problem in journal.roll_back(mark):
+                        self._log(f"  {problem}")
+                    continue
+                lib.set_entry_inbox(entry_id, False)
+                if inbox_tag:
+                    lib.remove_tags_from_entry(entry_id, [inbox_tag.id])
+                moved += 1
+        if journal.ops:
+            self.btn_undo.setEnabled(True)
         self._refresh_inbox_panel()
         self._tag_panel._refresh_entries()
         self._refresh_inbox_badge()
@@ -4863,16 +4857,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self._controllers.cleanup.select_tab(self._cleanup_panel, tab_index or 0)
         self._on_sidebar_tool('cleanup', tab_index or 0)
 
-    # ═══ UNDO TIMELINE ═══════════════════════════════════════════════════════
-    def _show_undo_timeline(self):
-        """Show the visual undo timeline dialog."""
-        stack = _load_undo_stack()
-        if not stack:
-            self._log("No undo history available"); return
-        dlg = UndoTimelineDialog(self)
-        dlg.exec()
-        self.btn_undo.setEnabled(bool(_load_undo_stack()))
-
     def closeEvent(self, event):
         """Override close event to minimize to tray while folders are being watched."""
         if self._works_in_background() and self._tray and self._tray.isVisible():
@@ -4888,6 +4872,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             event.ignore()
             return
         self._save_settings()
+        self._duplicate_panel.stop()
         if self._watch_manager and self._watch_manager.is_active:
             self._watch_manager.stop()
         if hasattr(self, "_tag_panel"):

@@ -36,8 +36,7 @@ from PyQt6.QtWidgets import (
 
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.cache import (
-    _load_undo_stack,
-    _save_undo_stack,
+    load_operation_batches,
     operation_log_count,
     replay_operation_log,
 )
@@ -52,158 +51,6 @@ from unifile.script import (
     validate_script,
     workflow_template,
 )
-
-
-class UndoBatchDialog(QDialog):
-    """Shows undo batches and lets user select which to undo.
-
-    Selecting a batch reveals a preview list of up to 10 operations (from -> to)
-    so the user can see exactly what will be reversed before confirming.
-    """
-
-    _PREVIEW_LIMIT = 10
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Undo Operations")
-        self.setMinimumSize(780, 520)
-        self.setStyleSheet(get_active_stylesheet())
-        self.selected_indices = []
-        self.stack = _load_undo_stack()
-        _t = get_active_theme()
-
-        lay = QVBoxLayout(self)
-        lay.setSpacing(12)
-        lay.setContentsMargins(18, 18, 18, 18)
-        lay.addWidget(build_dialog_header(
-            _t,
-            "Recovery",
-            "Undo Operations",
-            "Select one or more recent batches, then review which files will be "
-            "restored in the preview panel below. The newest batch appears first."
-        ))
-
-        self.lbl_summary = QLabel("")
-        self.lbl_summary.setWordWrap(True)
-        self.lbl_summary.setStyleSheet(f"color: {_t['muted']}; font-size: 11px; padding: 0 2px;")
-        lay.addWidget(self.lbl_summary)
-
-        # Split: batch list on the left, operation preview on the right.
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-
-        self.lst = QListWidget()
-        self.lst.setAlternatingRowColors(True)
-        self.lst.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.lst.itemSelectionChanged.connect(self._update_selection_state)
-        self.lst.itemSelectionChanged.connect(self._update_preview)
-        for batch in reversed(self.stack):
-            ts = batch.get('timestamp', '?')[:19].replace('T', ' ')
-            count = batch.get('count', len(batch.get('ops', [])))
-            mode = batch.get('mode', '')
-            status = batch.get('status', 'applied')
-            tag = f" [{status}]" if status != 'applied' else ''
-            mode_tag = f"  ·  {mode}" if mode else ''
-            self.lst.addItem(f"{ts}  ·  {count} op{'s' if count != 1 else ''}{mode_tag}{tag}")
-        splitter.addWidget(self.lst)
-
-        # Preview panel — operation sample
-        self.preview_tree = QTreeWidget()
-        self.preview_tree.setHeaderLabels(["From → To"])
-        self.preview_tree.setAlternatingRowColors(True)
-        self.preview_tree.header().setStretchLastSection(True)
-        splitter.addWidget(self.preview_tree)
-        splitter.setSizes([320, 440])
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        lay.addWidget(splitter, 1)
-
-        btn_row = QHBoxLayout()
-        self.btn_sel = QPushButton("Undo Selected Batches")
-        self.btn_sel.setProperty("class", "primary")
-        self.btn_sel.clicked.connect(self._undo_selected)
-        self.btn_all = QPushButton("Undo Entire History")
-        self.btn_all.clicked.connect(self._undo_all)
-        btn_cancel = QPushButton("Cancel")
-        btn_cancel.clicked.connect(self.reject)
-        btn_row.addWidget(self.btn_sel)
-        btn_row.addWidget(self.btn_all)
-        btn_row.addStretch(); btn_row.addWidget(btn_cancel)
-        lay.addLayout(btn_row)
-        self._update_selection_state()
-        self._update_preview()
-
-    def _update_selection_state(self):
-        total = len(self.stack)
-        selected = len(self.lst.selectedIndexes())
-        if total:
-            self.lbl_summary.setText(
-                f"{total} undo batch{'es' if total != 1 else ''} available. "
-                f"{selected} selected."
-            )
-        else:
-            self.lbl_summary.setText("No undo history is available yet.")
-        self.btn_sel.setEnabled(selected > 0)
-        self.btn_all.setEnabled(total > 0)
-
-    def _update_preview(self):
-        """Show a sample of operations that would be reversed by the current selection."""
-        self.preview_tree.clear()
-        if not self.stack:
-            placeholder = QTreeWidgetItem(["No operations to preview."])
-            placeholder.setDisabled(True)
-            self.preview_tree.addTopLevelItem(placeholder)
-            return
-        indices = [r.row() for r in self.lst.selectedIndexes()]
-        total = len(self.stack)
-        if not indices:
-            placeholder = QTreeWidgetItem(["Select a batch above to preview the files it will restore."])
-            placeholder.setDisabled(True)
-            self.preview_tree.addTopLevelItem(placeholder)
-            return
-        _t = get_active_theme()
-        shown_total = 0
-        for row in indices:
-            stack_idx = total - 1 - row
-            if not (0 <= stack_idx < total):
-                continue
-            batch = self.stack[stack_idx]
-            ops = batch.get('ops', [])
-            ts = batch.get('timestamp', '?')[:19].replace('T', ' ')
-            root = QTreeWidgetItem(self.preview_tree, [f"{ts}  ·  {len(ops)} op(s)"])
-            root.setExpanded(True)
-            # Take a representative slice: first N / 2 and last N / 2 — helps
-            # the user see where a large batch started and ended.
-            sample = ops[: self._PREVIEW_LIMIT // 2]
-            if len(ops) > self._PREVIEW_LIMIT:
-                sample += ops[-self._PREVIEW_LIMIT // 2:]
-            for op in sample:
-                src = op.get('src', '?')   # current location (post-move)
-                dst = op.get('dst', '?')   # original location (where undo restores to)
-                # Display as "restored-from -> restored-to" so the user reads
-                # it in the direction the undo will go.
-                label = f"{os.path.basename(src)} → {os.path.basename(dst) or dst}"
-                node = QTreeWidgetItem(root, [label])
-                node.setToolTip(0, f"FROM: {src}\n  TO: {dst}")
-                shown_total += 1
-            if len(ops) > self._PREVIEW_LIMIT:
-                more = QTreeWidgetItem(
-                    root,
-                    [f"… and {len(ops) - self._PREVIEW_LIMIT} more operation(s)"]
-                )
-                more.setDisabled(True)
-
-    def _undo_selected(self):
-        total = len(self.stack)
-        # Map reversed list indices back to stack indices
-        self.selected_indices = [total - 1 - r.row() for r in self.lst.selectedIndexes()]
-        if self.selected_indices:
-            self.accept()
-
-    def _undo_all(self):
-        if not self.stack:
-            return
-        self.selected_indices = list(range(len(self.stack)))
-        self.accept()
 
 
 class BeforeAfterDialog(QDialog):
@@ -759,15 +606,35 @@ class ScheduleDialog(QDialog):
             self._refresh_tasks()
 
 
+class _UndoWorker(QThread):
+    """Undo off the UI thread, since files may have to travel back to another drive."""
+    done = pyqtSignal(dict)
+
+    def __init__(self, parent=None, **which):
+        super().__init__(parent)
+        self._which = which
+
+    def run(self):
+        try:
+            result = replay_operation_log(**self._which)
+        except Exception as exc:
+            result = {'restored': 0, 'problems': [f"Undo stopped: {exc}"]}
+        self.done.emit(result)
+
+
 class UndoTimelineDialog(QDialog):
     """Visual timeline of past operations with before/after trees per batch."""
+
+    _STATUS = {'applied': 'Applied', 'undone': 'Undone', 'partial': 'Partly undone', 'running': 'Running'}
+    _SHOWN = 200
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Undo Timeline")
         self.setMinimumSize(760, 500)
         self.setStyleSheet(get_active_stylesheet())
-        self.selected_indices = []
+        self.restored = []  # what was undone while the window was open
+        self._worker = None
         _t = get_active_theme()
         root = QVBoxLayout(self)
         root.setSpacing(12)
@@ -806,6 +673,9 @@ class UndoTimelineDialog(QDialog):
         self.btn_undo_all = QPushButton("Undo Entire History")
         self.btn_undo_all.clicked.connect(self._undo_all)
         btn_row.addWidget(self.btn_undo_all)
+        btn_row.addStretch()
+        left.addLayout(btn_row)
+        btn_row = QHBoxLayout()
         btn_row.addWidget(QLabel("Last N:"))
         self.spn_last_n = QSpinBox()
         self.spn_last_n.setRange(1, 100000)
@@ -831,8 +701,17 @@ class UndoTimelineDialog(QDialog):
         right.addWidget(self.lbl_batch_info)
         self.tree_ops = QTreeWidget()
         self.tree_ops.setHeaderLabels(["Source", "->", "Destination"])
+        self.tree_ops.setColumnWidth(0, 280)
+        self.tree_ops.setColumnWidth(1, 40)
+        self.tree_ops.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.tree_ops.setStyleSheet(f"QTreeWidget {{ background: {_t['header_bg']}; color: {_t['muted']}; }}")
-        right.addWidget(self.tree_ops, 1)
+        right.addWidget(self.tree_ops, 2)
+
+        self.lst_problems = QListWidget()
+        self.lst_problems.setAccessibleName("Files that weren't undone")
+        self.lst_problems.setWordWrap(True)
+        self.lst_problems.hide()
+        right.addWidget(self.lst_problems, 1)
 
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(self.accept)
@@ -840,32 +719,29 @@ class UndoTimelineDialog(QDialog):
         lay.addLayout(right, 2)
         root.addLayout(lay, 1)
 
-        operation_log_count()  # Also imports any pre-SQLite JSON history once.
-        self.stack = _load_undo_stack()
         self._populate()
 
     def _populate(self):
+        self.stack = load_operation_batches(limit=self._SHOWN)
         self.lst_timeline.clear()
         for batch in reversed(self.stack):
             ts = batch.get('timestamp', '?')[:19].replace('T', ' ')
             count = batch.get('count', len(batch.get('ops', [])))
             status = batch.get('status', 'applied')
-            dot = {'applied': 'Applied', 'undone': 'Undone', 'partial': 'Partial'}.get(status, 'Unknown')
+            dot = self._STATUS.get(status, 'Unknown')
             mode = batch.get('mode', '')
             src_dir = batch.get('source_dir', '')
             meta = ''
             if mode:
                 meta += f'  [{mode}]'
             if src_dir:
-                import os as _os
-                meta += f'  {_os.path.basename(src_dir) or src_dir}'
+                meta += f'  {os.path.basename(src_dir) or src_dir}'
             self.lst_timeline.addItem(f"{ts}  -  {count} ops  -  {dot}{meta}")
         self.lbl_timeline_summary.setText(
             f"{len(self.stack)} batch{'es' if len(self.stack) != 1 else ''} available in history."
             if self.stack else
             "No operation history is available yet."
         )
-        self.btn_undo_last.setEnabled(operation_log_count() > 0)
         self._update_selection_state()
 
     def _on_batch_selected(self, row):
@@ -881,7 +757,8 @@ class UndoTimelineDialog(QDialog):
         cats = Counter()
         for op in ops:
             cats[op.get('category', '?')] += 1
-            item = QTreeWidgetItem([op.get('src', '?'), '->', op.get('dst', '?')])
+            now = "Recycle Bin" if op.get('type') == 'recycle' else op.get('src', '?')
+            item = QTreeWidgetItem([now, '->', op.get('dst', '?')])
             self.tree_ops.addTopLevelItem(item)
         category_summary = ", ".join(
             f"{name} ({count})" for name, count in cats.most_common(3) if name and name != '?'
@@ -893,90 +770,65 @@ class UndoTimelineDialog(QDialog):
             + (f"  -  Top categories: {category_summary}" if category_summary else "")
         )
 
+    def _selected_batches(self):
+        return [self.stack[len(self.stack) - 1 - index.row()] for index in self.lst_timeline.selectedIndexes()]
+
+    @staticmethod
+    def _undoable(batches):
+        return [batch for batch in batches if batch.get('status') in ('applied', 'partial')]
+
     def _update_selection_state(self):
-        selected = len(self.lst_timeline.selectedIndexes())
-        has_history = bool(self.stack)
-        self.btn_undo.setEnabled(selected > 0)
+        idle = self._worker is None
+        has_history = idle and operation_log_count() > 0
+        self.btn_undo.setEnabled(idle and bool(self._undoable(self._selected_batches())))
         self.btn_undo_all.setEnabled(has_history)
+        self.btn_undo_last.setEnabled(has_history)
 
     def _undo_selected(self):
-        rows = [idx.row() for idx in self.lst_timeline.selectedIndexes()]
-        total = len(self.stack)
-        indices = sorted([total - 1 - r for r in rows], reverse=True)
-        if not indices:
-            return
-        self._perform_undo(indices)
+        batches = self._undoable(self._selected_batches())
+        if batches:
+            self._start_undo(batch_ids=[batch['operation_batch_id'] for batch in batches])
 
     def _undo_last_n(self):
-        """Replay the newest N still-applied SQLite journal entries."""
-        result = replay_operation_log(limit=self.spn_last_n.value())
-        self.stack = _load_undo_stack()
-        self._populate()
-        msg = f"Undo complete: {result['restored']} restored"
-        if result['errors']:
-            msg += f", {result['errors']} errors"
-        if result['skipped']:
-            msg += f", {result['skipped']} skipped"
-        QMessageBox.information(self, "Undo", msg)
+        """Take back the newest N files that are still where a run put them."""
+        self._start_undo(limit=self.spn_last_n.value())
 
     def _undo_all(self):
-        indices = sorted(range(len(self.stack)), reverse=True)
-        self._perform_undo(indices)
+        self._start_undo()
 
-    def _perform_undo(self, indices):
-        import os as _os
-        import shutil as _shutil
-        operation_batch_ids = [
-            self.stack[idx].get('operation_batch_id')
-            for idx in indices
-            if 0 <= idx < len(self.stack)
-        ]
-        if operation_batch_ids and len(operation_batch_ids) == len(indices):
-            result = replay_operation_log(batch_ids=operation_batch_ids)
-            self.stack = _load_undo_stack()
-            self._populate()
-            msg = f"Undo complete: {result['restored']} restored"
-            if result['errors']:
-                msg += f", {result['errors']} errors"
-            if result['skipped']:
-                msg += f", {result['skipped']} skipped"
-            if result['restored'] or result['skipped']:
-                QMessageBox.information(self, "Undo", msg)
-            else:
-                QMessageBox.warning(self, "Undo", msg)
-            self.accept()
+    def _start_undo(self, **which):
+        if self._worker is not None:
             return
-        ok = err = skipped = 0
-        for idx in indices:
-            if idx >= len(self.stack):
-                continue
-            batch = self.stack[idx]
-            if batch.get('status') == 'undone':
-                skipped += 1
-                continue
-            for op in reversed(batch.get('ops', [])):
-                src = op.get('src', '')
-                dst = op.get('dst', '')
-                try:
-                    if _os.path.exists(src):
-                        _os.makedirs(_os.path.dirname(dst), exist_ok=True)
-                        _shutil.move(src, dst)
-                        ok += 1
-                    else:
-                        skipped += 1
-                except Exception:
-                    err += 1
-            self.stack[idx]['status'] = 'undone'
-        _save_undo_stack(self.stack)
-        self.selected_indices = indices
-        msg = f"Undo complete: {ok} restored"
-        if err:
-            msg += f", {err} errors"
-        if skipped:
-            msg += f", {skipped} skipped"
-        QMessageBox.information(self, "Undo", msg)
+        self._worker = _UndoWorker(self, **which)
+        self._worker.done.connect(self._undo_done)
+        self._worker.finished.connect(self._undo_ended)
+        self._update_selection_state()
+        self.lst_problems.hide()
+        self.lbl_timeline_summary.setText("Putting files back...")
+        self._worker.start()
+
+    def _undo_done(self, result):
+        """Show how it went. The window stays open, so the reasons can be read."""
+        self.restored += result.get('operations', [])
+        problems = result['problems']
+        self.lst_problems.clear()
+        self.lst_problems.addItems(problems)
+        self.lst_problems.setVisible(bool(problems))
+        self._outcome = f"{result['restored']} file{'' if result['restored'] == 1 else 's'} put back."
+        if problems:
+            self._outcome += f" {len(problems)} left as {'it is' if len(problems) == 1 else 'they are'}, with the reason below."
+
+    def _undo_ended(self):
+        self._worker = None
+        row = self.lst_timeline.currentRow()
         self._populate()
-        self.accept()
+        self.lst_timeline.setCurrentRow(row)
+        self.lbl_timeline_summary.setText(self._outcome)
+
+    def done(self, result):
+        """Stay open until a running undo has finished."""
+        if self._worker is None:
+            super().done(result)
 
 
 class CommunityIndexWorker(QThread):

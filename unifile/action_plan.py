@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import tempfile
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+
+from unifile.fileops import StepError, path_key
+from unifile.journal import Journal
 
 ACTION_PLAN_SCHEMA_VERSION = 1
 MAX_ACTIONS = 100_000
@@ -407,7 +409,11 @@ def _collision_free_path(path: str, reserved: set[str]) -> str:
 def apply_action_plan(plan: dict[str, Any], *, approved: bool = False,
                       action_ids: Iterable[str] | None = None,
                       log_cb: Callable[[str], None] | None = None) -> dict[str, Any]:
-    """Apply approved moves transactionally, rolling back on a failed batch."""
+    """Apply approved moves together, and put everything back when one of them fails.
+
+    A file that can't go back stays where it is. ``staging_folder`` then names the
+    folder it waits in, and the undo history can still return it.
+    """
     if not approved:
         raise ActionPlanError("Plan approval is required before applying moves.")
     normalised = normalize_action_plan(plan)
@@ -456,64 +462,52 @@ def apply_action_plan(plan: dict[str, Any], *, approved: bool = False,
         planned.append((action, actual))
 
     root = normalised["source_root"]
-    try:
-        stage_dir = tempfile.mkdtemp(prefix=".unifile-action-plan-", dir=root)
-    except OSError as exc:
-        raise ActionPlanError(f"Could not create the action staging area: {exc}") from exc
-
+    rule = str((plan.get("rule") or {}).get("name", "")) if isinstance(plan, dict) else ""
+    stage_dir = os.path.join(root, f".unifile-action-plan-{uuid4().hex[:12]}")
     staged: list[tuple[dict[str, Any], str, str]] = []
-    committed: list[tuple[dict[str, Any], str, str]] = []
+    committed: list[tuple[dict[str, Any], str]] = []
+    with Journal("natural-rules" if rule else "action-plan", root, rule=rule) as journal:
+        try:
+            journal.make_folders(stage_dir)
+        except StepError as exc:
+            raise ActionPlanError(f"Could not create the action staging area: {exc}") from exc
+        try:
+            for index, (action, actual) in enumerate(planned):
+                # The name stays readable in case the file is ever stuck in here.
+                stage_name = f"{index:05d} {os.path.basename(action['source'])[-200:]}"
+                staged.append((action, journal.move(
+                    action["source"], os.path.join(stage_dir, stage_name), exact=True), actual))
+            for action, stage_path, actual in staged:
+                if not _allowed_destination(actual, root, normalised["destination_roots"]):
+                    raise ActionPlanError("The destination changed outside the approved roots.")
+                committed.append((action, journal.move_again(stage_path, actual)))
+        except (StepError, ActionPlanError) as exc:
+            problems = journal.roll_back()
+            stuck = {path_key(op["dst"]): op["src"] for op in journal.ops}
+            result["rolled_back"] = sum(
+                1 for action, _actual in committed if path_key(action["source"]) not in stuck)
+            result["errors"].append({"error": str(exc), "rollback_errors": problems})
+            for action, _stage_path, _actual in staged:
+                left_at = stuck.get(path_key(action["source"]))
+                result["details"].append(
+                    {"id": action["id"], "status": "not moved back", "reason": str(exc), "location": left_at}
+                    if left_at else {"id": action["id"], "status": "rolled back", "reason": str(exc)})
+            if os.path.isdir(stage_dir):
+                result["staging_folder"] = stage_dir
+            result["undo_ops"] = journal.ops
+            return result
     try:
-        for index, (action, actual) in enumerate(planned):
-            stage_path = os.path.join(stage_dir, f"{index:08d}.stage")
-            shutil.move(action["source"], stage_path)
-            staged.append((action, stage_path, actual))
-        for action, stage_path, actual in staged:
-            parent = os.path.dirname(actual) or root
-            os.makedirs(parent, exist_ok=True)
-            if not _allowed_destination(actual, root, normalised["destination_roots"]):
-                raise ActionPlanError("The destination changed outside the approved roots.")
-            if os.path.lexists(actual):
-                reserved.discard(os.path.normcase(os.path.realpath(actual)))
-                actual = _collision_free_path(actual, reserved)
-            shutil.move(stage_path, actual)
-            committed.append((action, stage_path, actual))
-    except (OSError, ActionPlanError) as exc:
-        rollback_errors: list[str] = []
-        for action, stage_path, actual in reversed(committed):
-            try:
-                if os.path.exists(actual):
-                    shutil.move(actual, stage_path)
-            except (OSError, shutil.Error) as rollback_exc:
-                rollback_errors.append(str(rollback_exc))
-        for action, stage_path, _actual in reversed(staged):
-            try:
-                if os.path.exists(stage_path):
-                    shutil.move(stage_path, action["source"])
-            except (OSError, shutil.Error) as rollback_exc:
-                rollback_errors.append(str(rollback_exc))
-        result["rolled_back"] = len(committed)
-        result["errors"].append({"error": str(exc), "rollback_errors": rollback_errors})
-        result["details"] = [
-            {"id": action["id"], "status": "rolled back", "reason": str(exc)}
-            for action, _stage, _actual in staged
-        ]
-        return result
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        os.rmdir(stage_dir)
+    except OSError:
+        pass  # it can only fail when something is still in there
 
     result["applied"] = len(committed)
-    for action, _stage_path, actual in committed:
+    result["undo_ops"] = journal.ops
+    for action, actual in committed:
         relative_source = _relative_path(action["source"], [root])
         relative_destination = _relative_path(
             actual, [root, *normalised["destination_roots"]]
         )
-        result["undo_ops"].append({
-            "type": "move",
-            "src": actual,
-            "dst": action["source"],
-            "status": "Done",
-        })
         result["details"].append({
             "id": action["id"],
             "status": "applied",

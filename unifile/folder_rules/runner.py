@@ -191,8 +191,9 @@ def undo_run(activity: Activity, run_id: int, origins: set[str] | None = None) -
                     _remove_if_empty(step["src"])
                 continue
             elif step["op"] == "recycle":
-                result.problems.append(f"{name} is in the Recycle Bin. Restore it from there.")
-                continue
+                if os.path.lexists(step["src"]):
+                    raise fileops.StepError("another file is in its old place now.")
+                fileops.restore_recycled(step["src"])
             else:
                 continue
         except fileops.StepError as exc:

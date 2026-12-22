@@ -1,68 +1,69 @@
-"""Undo batch dispatch — extracted from `main_window.py` in v9.3.7.
+"""The undo side of the main window: Undo History, and runs that were cut off."""
+from datetime import datetime
 
-Extraction criteria (documented in the root CONTINUATION_PROMPT.md):
-  * touches few shared widgets (just `self.btn_undo`, `self._log`)
-  * operates on a well-defined external state (the undo stack file)
-  * was self-contained enough to move without threading concerns
+from PyQt6.QtCore import QThread, pyqtSignal
 
-Nothing else in the codebase imports `_on_undo` directly; Qt wires it
-through a button click, so this extraction is invisible to callers.
-"""
-import os
-import shutil
+from unifile.cache import load_operation_batches
+from unifile.dialogs import UndoTimelineDialog
 
-from PyQt6.QtWidgets import QDialog
 
-from unifile.cache import _load_undo_stack, _save_undo_stack
-from unifile.dialogs import UndoBatchDialog
+class _RecoveryWorker(QThread):
+    """Look for runs that never ended. Off the UI thread, because a drive may be slow to answer."""
+    found = pyqtSignal(list)
+
+    def run(self):
+        from unifile.journal import recover
+        self.found.emit(recover())
 
 
 class UndoMixin:
-    """Mixin providing the "Undo last apply" entry point.
+    """Expected on the composed class: `btn_undo`, `_log`, `_show_scan_toast` and `_tag_panel`."""
 
-    Expected attributes on the composed class:
-      - `self.btn_undo`  — QPushButton; re-enabled only if applied batches remain.
-      - `self._log(msg)` — status-log sink.
-    """
-
-    def _on_undo(self):
-        stack = _load_undo_stack()
-        if not stack:
-            self._log("No operations to undo"); return
-
-        dlg = UndoBatchDialog(self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+    def _show_undo_timeline(self):
+        """Show the visual undo timeline dialog."""
+        if not load_operation_batches(limit=1):
+            self._log("No undo history available")
             return
+        dialog = UndoTimelineDialog(self)
+        dialog.exec()
+        self._restore_inbox_entries(dialog.restored)
+        self.btn_undo.setEnabled(bool(load_operation_batches(limit=1)))
 
-        indices = sorted(dlg.selected_indices, reverse=True)
-        ok = err = 0
-        for idx in indices:
-            if idx >= len(stack):
+    def _restore_inbox_entries(self, operations):
+        """Point library entries back at the inbox files that an undo returned."""
+        library = self._tag_panel._lib if hasattr(self, '_tag_panel') else None
+        returned = [operation for operation in operations if operation.get('inbox')]
+        if not returned or library is None or not library.is_open:
+            return
+        inbox_tag = library.get_tag_by_name('inbox')
+        for operation in returned:
+            entry = library.get_entry_by_path(operation['src'])
+            if entry is None:
                 continue
-            batch = stack[idx]
-            if batch.get('status') == 'undone':
-                self._log(f"  Skipped (already undone): [{batch.get('timestamp', '?')[:19]}]")
-                continue
-            ops = batch.get('ops', [])
-            self._log(f"Undoing batch [{batch.get('timestamp', '?')[:19]}] ({len(ops)} ops)...")
-            for op in reversed(ops):
-                src = op.get('src', '')
-                dst = op.get('dst', '')
-                try:
-                    if os.path.exists(src):
-                        os.makedirs(os.path.dirname(dst), exist_ok=True)
-                        shutil.move(src, dst)
-                        ok += 1
-                        self._log(f"  Restored: {os.path.basename(src)}")
-                    else:
-                        self._log(f"  Skipped (not found): {src}")
-                except Exception as e:
-                    err += 1
-                    self._log(f"  Error: {e}")
-            # Mark as undone (archive instead of delete — preserves history)
-            stack[idx]['status'] = 'undone'
+            library.relink_entry(entry.id, operation['dst'])
+            library.set_entry_inbox(entry.id, True)
+            if inbox_tag:
+                library.add_tags_to_entry(entry.id, [inbox_tag.id])
+        self._refresh_inbox_panel()
+        self._tag_panel._refresh_entries()
+        self._refresh_inbox_badge()
 
-        _save_undo_stack(stack)
-        applied = any(b.get('status', 'applied') == 'applied' for b in stack)
-        self.btn_undo.setEnabled(applied)
-        self._log(f"Undo complete: {ok} restored, {err} errors")
+    def find_unfinished_runs(self):
+        """Check once, after start, whether UniFile stopped in the middle of a run."""
+        self._recovery_worker = _RecoveryWorker(self)
+        self._recovery_worker.found.connect(self._on_unfinished_runs)
+        self._recovery_worker.start()
+
+    def _on_unfinished_runs(self, runs):
+        if not runs:
+            return
+        for run in runs:
+            started = datetime.fromisoformat(run['timestamp']).strftime('%b %d at %I:%M %p').replace(' 0', ' ')
+            place = f" in {run['source_dir']}" if run['source_dir'] else ""
+            self._log(f"Found an unfinished run from {started}{place}: {run['count']} change(s) made before it stopped")
+        total = sum(run['count'] for run in runs)
+        self._show_scan_toast(
+            f"UniFile stopped in the middle of {'a run' if len(runs) == 1 else f'{len(runs)} runs'}. "
+            f"The {total} change{'' if total == 1 else 's'} it made can be undone in Undo History.",
+            duration_ms=15000)
+        self.btn_undo.setEnabled(True)

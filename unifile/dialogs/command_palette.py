@@ -400,6 +400,7 @@ def build_commands(main_window) -> list[_Command]:
     if hasattr(mw, "_open_cleanup_tab"):
         _add("Open Duplicates", "Find and remove duplicate files",
              fn=lambda: mw._open_cleanup_tab(mode="duplicates"))
+    _add("Convert Photos to JPG", "Turn HEIC and WebP photos into JPGs", "_open_convert_photos")
     _add("Open Cleanup",      "Remove empty folders & junk files",    "_open_cleanup_tools")
     _add("Semantic Search",   "Natural-language file search",         "_open_semantic_search")
     _add("Folder Rules",      "Keep folders sorted with your own rules", "_open_folder_rules")

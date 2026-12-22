@@ -102,19 +102,3 @@ def test_find_fpcalc_returns_string_not_none():
     assert isinstance(result, str)
     # Cached result: subsequent calls return the same thing
     assert _find_fpcalc() == result
-
-
-# ── Silent-failure sweep regression: ApplyAepWorker rollback ──────────────────
-
-def test_apply_aep_rollback_logs_on_failure():
-    """Ensure ApplyAepWorker.run's rollback except clause captures the error
-    (used to silently pass)."""
-    # This is a static source-level check — verify the pattern is present.
-    import inspect
-
-    from unifile.workers import ApplyAepWorker
-    src = inspect.getsource(ApplyAepWorker.run)
-    # Either: rollback uses shutil.move and logs on failure
-    assert 'Rollback failed' in src or 'roll_exc' in src, (
-        "ApplyAepWorker.run should log rollback failures, not silently swallow them"
-    )

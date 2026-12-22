@@ -298,6 +298,7 @@ require the dialog's review button.
 ### Photo Organization
 
 - EXIF metadata extraction (date, camera, GPS)
+- HEIC and WebP photos become JPGs only when you ask, under Tools > Convert Photos to JPG. The originals go to the Recycle Bin and undo brings them back.
 - Photo map view with geotagged markers (Leaflet)
 - AI event grouping, which clusters photos by what a vision model sees in them
 - Face detection and person-based organization (optional)
@@ -337,10 +338,10 @@ require the dialog's review button.
 
 - You see the full destination tree before any file moves.
 - System folders are protected when scanning, applying and deleting.
-- Merging into a folder that already exists keeps every file.
-- Duplicates are found by SHA-256 and perceptual hash, so nothing is overwritten by accident.
-- Every operation is recorded and can be rolled back with one click.
-- Apply operations are journaled in SQLite. Undo Timeline can replay them newest first, by batch or for the last few you choose.
+- Nothing gets overwritten. A file that arrives where its name is taken gets a number added.
+- Merging into a folder that already exists keeps every file. Identical ones are kept once.
+- Each move is written to the undo history before it happens. If UniFile or the PC stops halfway, the next start tells you, and you can still undo what was done.
+- Undo Timeline takes back whole runs or the last few files, from the window or with `unifile undo`. A file you changed after the move stays where it is, and you're told which one.
 - Bulk moves and renames stop before they start if the destination would drop below the free space floor (500 MB by default). Change it in Settings → All Settings → System.
 - PC scans save finished results in batches of 500 and pick up where they stopped, without reclassifying files that haven't changed.
 - Scans yield between items and pause on battery power by default. Pacing and battery behavior are in Settings → All Settings → System.
@@ -370,8 +371,12 @@ unifile/
 ├── virtualized_view.py  # Paged PC results model and thumbnail-grid delegates
 ├── ollama.py            # Ollama LLM integration
 ├── photos.py            # Photo/EXIF/face processing
+├── convert_photos.py    # HEIC and WebP to JPG, on request only
 ├── files.py             # PC file organizer logic
-├── cache.py             # Classification cache, undo log
+├── cache.py             # Classification cache, undo history
+├── fileops.py           # The move, copy, link and Recycle Bin code everything shares
+├── journal.py           # Undoable runs, undo and crash recovery
+├── cli_undo.py          # The undo command
 ├── models.py            # Data models (ScanItem, etc.)
 ├── workers.py           # QThread workers for scanning/applying
 ├── plugins.py           # Plugin system, profiles, presets
@@ -458,7 +463,7 @@ python run.py --tray                                   # Start in the system tra
 python run.py --install-deps                           # Opt in to dependency bootstrap
 python run.py --source "C:/Users/You/Downloads"        # Auto-scan a folder
 python run.py --profile MyProfile --auto-apply         # Automated profile scan
-python run.py --dry-run --profile MyProfile            # Simulate without moving
+python run.py --dry-run --profile MyProfile            # Move nothing, print what would go where
 python run.py --source DIR --output-json plan.json     # Export scan plan as JSON
 python -m unifile                                      # Alternative launch
 python -m unifile --version                            # Print version
@@ -471,6 +476,8 @@ python -m unifile scan path/to/inbox --apply-rules --destination path/to/organiz
 python -m unifile scan path/to/inbox --apply-rules --dry-run --output-json plan.json
 python -m unifile watch path/to/inbox --apply-rules --destination path/to/organized
 python -m unifile watch path/to/inbox --once --include-existing --json
+python -m unifile undo                                 # List recent runs
+python -m unifile undo --last                          # Put the files of the newest run back
 python -m unifile tag --library path/to/unifile-library --query "cat AND outdoor" --json | jq '.entries[]'
 python -m unifile report --library path/to/unifile-library --format html --output report.html
 python -m unifile report --library path/to/unifile-library --format pdf --output report.pdf

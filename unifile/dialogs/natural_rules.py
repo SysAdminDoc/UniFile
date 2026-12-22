@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QThread, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -81,6 +82,7 @@ class NaturalLanguageRulesDialog(QDialog):
         self._plan = None
         self._plan_worker = None
         self._apply_worker = None
+        self._staging_folder = ""
         self._build_ui(source_root)
 
     def _build_ui(self, source_root: str) -> None:
@@ -153,6 +155,13 @@ class NaturalLanguageRulesDialog(QDialog):
         self.table.setColumnWidth(2, 300)
         preview_layout.addWidget(self.table, 1)
         root.addWidget(preview_box, 1)
+
+        self.btn_staging = QPushButton("Open the folder with the waiting files")
+        self.btn_staging.setAccessibleDescription("Show the files that couldn't be moved back")
+        self.btn_staging.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self._staging_folder)))
+        self.btn_staging.hide()
+        root.addWidget(self.btn_staging)
 
         footer = QHBoxLayout()
         self.btn_apply = QPushButton("Apply approved plan")
@@ -296,31 +305,35 @@ class NaturalLanguageRulesDialog(QDialog):
         skipped = int(result.get("skipped", 0))
         errors = result.get("errors", [])
         undo_ops = list(result.get("undo_ops", []) or [])
-        undo_error = ""
+        self._staging_folder = str(result.get("staging_folder", ""))
+        self.btn_staging.setVisible(bool(self._staging_folder))
         if undo_ops:
-            try:
-                from unifile.cache import append_csv_log, save_undo_log
+            from unifile.cache import append_csv_log
 
-                save_undo_log(
-                    undo_ops,
-                    source_dir=str(self._plan.get("source_root", "")),
-                    mode="natural-rules",
-                    rule=str((self._plan.get("rule") or {}).get("name", "")),
-                )
+            try:
                 append_csv_log(undo_ops)
-                parent = self.parentWidget()
-                if parent is not None:
-                    parent.undo_ops = undo_ops
-                    if hasattr(parent, "btn_undo"):
-                        parent.btn_undo.setEnabled(True)
-                    if hasattr(parent, "_log"):
-                        parent._log(f"Natural rule undo log saved ({len(undo_ops)} move(s))")
-            except Exception as exc:
-                undo_error = f" Undo log warning: {exc}"
-        self.lbl_status.setText(
-            f"Applied {applied:,} move(s); skipped {skipped:,}; errors {len(errors):,}. "
-            f"Successful moves are available to the existing undo timeline.{undo_error}"
-        )
+            except OSError:
+                pass  # the CSV file is an extra, and the undo history is already written
+            parent = self.parentWidget()
+            if parent is not None:
+                parent.undo_ops = undo_ops
+                if hasattr(parent, "btn_undo"):
+                    parent.btn_undo.setEnabled(True)
+                if hasattr(parent, "_log"):
+                    parent._log(f"Natural rule: {len(undo_ops)} move(s) added to Undo History")
+        if errors:
+            reasons = [str(error.get("error", "")) for error in errors]
+            left = [str(problem) for error in errors for problem in error.get("rollback_errors", [])]
+            message = f"Nothing was moved. {' '.join(reasons)}"
+            if left:
+                message = (f"The plan stopped. {' '.join(reasons)} {len(left)} file(s) couldn't go back: "
+                           f"{' '.join(left)}")
+            if self._staging_folder:
+                message += f" They are waiting in {self._staging_folder}, and Undo History can return them later."
+            self.lbl_status.setText(message)
+        else:
+            self.lbl_status.setText(
+                f"Moved {applied:,} file(s), skipped {skipped:,}. Undo History can put them back.")
         status_by_id = {
             str(detail.get("id", "")): str(detail.get("status", "")).title()
             for detail in result.get("details", [])
@@ -330,7 +343,7 @@ class NaturalLanguageRulesDialog(QDialog):
             if item:
                 item.setText(status_by_id.get(str(action.get("id", "")), "Pending"))
         if errors:
-            self.lbl_summary.setText("The approved plan completed with one or more errors; review the status message before closing.")
+            self.lbl_summary.setText("The plan wasn't applied. The message above says why.")
         else:
             self.lbl_summary.setText("Approved plan applied successfully.")
 

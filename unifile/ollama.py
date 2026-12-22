@@ -75,8 +75,6 @@ _OLLAMA_DEFAULTS = {
     'vision_max_pixels': 1024,
     'content_extraction': True,
     'content_max_chars': 800,
-    'convert_heic_to_jpg': True,
-    'convert_webp_to_jpg': True,
 }
 
 def _normalize_ollama_url(url: str) -> str:
@@ -102,6 +100,8 @@ def load_ollama_settings(library_root: str | None = None) -> dict:
     if path != _OLLAMA_SETTINGS_FILE:
         scoped = load_json_safe(path, {}, expected_type=dict)
         saved = {**saved, **scoped}
+    for retired in ('convert_heic_to_jpg', 'convert_webp_to_jpg'):  # scans don't touch images any more
+        saved.pop(retired, None)
     merged = {**_OLLAMA_DEFAULTS, **saved}
     merged['url'] = _normalize_ollama_url(merged.get('url', ''))
     return merged

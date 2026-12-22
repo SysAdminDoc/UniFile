@@ -12,9 +12,24 @@ All notable changes to UniFile will be documented in this file.
 - Saved folder layouts, so you can put every file back where it was.
 - Seven sets of starter rules, plus import and export. Imported rules never start watching by themselves.
 - The `folder-rules` command to preview, run, watch, undo, export and import the same rules without the window.
+- `unifile undo` lists recent runs, and `unifile undo --last` puts the files of the newest one back. Moves made by `unifile scan` and `unifile watch` are in the undo history now, next to the ones from the window.
+- If UniFile or the PC stops in the middle of a run, the next start says so, and everything that was already moved can be undone.
+- Tools > Convert Photos to JPG turns HEIC and WebP photos into JPGs when you ask for it. It never replaces a file, leaves animated and transparent pictures alone, sends the originals to the Recycle Bin and can be undone.
 - `--tray` starts UniFile in the system tray, and Folder Rules has a switch to start it there when you sign in to Windows.
 
 ### Fixed
+- Scanning a folder turned its HEIC and WebP photos into JPGs, deleted the originals and overwrote any JPG with the same name. Scans don't change files any more, and the two settings behind it are gone.
+- `--dry-run` really moved folders in the Categorize and Smart Rename modes. It moves nothing in any mode now and prints what would go where. The files stay in the list, so you can still apply them.
+- Moving several files with the same name into one folder kept only one of them. All of them are kept now, with a number added to the name. This affected Move to folder in the duplicate finder and scripts that move files.
+- Merging two folders replaced the older of two files with the same name, and undo then moved files that had been there all along. Both versions stay now, identical files are kept once, and undo restores both folders exactly. Two After Effects folders renamed to the same name no longer lose a project.
+- Replacing a duplicate with a hard link could lose the file when the link failed. The link is made and checked first now, only after comparing the files byte by byte, and look-alike photos are never linked. It can be undone.
+- The duplicate finder listed a file as its own duplicate when a folder was also reachable through a junction or a mounted drive, so deleting the "copy" deleted the only one. Each file counts once now. Files that are already hard linked say so and no longer count as wasted space.
+- Duplicates can't be deleted, moved or linked when every copy in a group is ticked. The group turns red so you can pick the one to keep. A copy also stays when the file you're keeping has changed or gone since the scan.
+- Undo takes files back out of the Recycle Bin, both for duplicates and for folder rules.
+- When a Natural Language Rules plan failed and some files couldn't go back, their holding folder was deleted with the files in it. It stays now, and the window has a button that opens it.
+- Read-only files can be moved to another drive.
+- Undo no longer moves a file that you changed after the move. It leaves that file where it is, lists the reason and undoes the rest. History from older versions opens and undoes too.
+- Unfinished downloads and Office lock files are skipped by `unifile scan` and `unifile watch`.
 - "Date taken" for JPEG photos now comes from the moment the photo was taken. It used to be the date the file was last edited.
 - The "Auto-apply" box in Watch Mode now works. It had no effect before. It only moves high-confidence results.
 - Watch Mode no longer cancels a scan that's already running, and it handles several changed folders one after another.

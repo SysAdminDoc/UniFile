@@ -4,7 +4,6 @@ import json
 import os
 import queue
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -38,7 +37,6 @@ from unifile.cache import (
     cache_lookup,
     cache_store,
     check_corrections,
-    hash_file,
 )
 from unifile.categories import (
     _CategoryIndex,
@@ -50,6 +48,7 @@ from unifile.config import is_protected
 from unifile.csv_rules import check_csv_rules, preload_csv_rules
 from unifile.duplicates import _PHASH_IMAGE_EXTS, ProgressiveDuplicateDetector
 from unifile.engine import RenameTemplateEngine, RuleEngine, apply_rule_delta
+from unifile.fileops import StepError
 from unifile.files import (
     _JUNK_PATTERNS,
     _JUNK_SUFFIXES,
@@ -64,6 +63,7 @@ from unifile.files import (
     scan_checkpoint_item_key,
 )
 from unifile.ignore import IgnoreFilter
+from unifile.journal import Journal
 from unifile.learning import get_learner
 from unifile.metadata import (
     ArchivePeeker,
@@ -111,7 +111,6 @@ from unifile.photos import (
     _PHOTO_SCENES,
     FaceDB,
     _compute_blur_score,
-    _convert_image_to_jpg,
     _detect_faces_count_only,
     _detect_faces_full,
     _reverse_geocode,
@@ -335,89 +334,6 @@ def _ai_classify_folder(folder_name: str, folder_path: str = None,
                                       log_cb=log_cb)
 
 
-# ── Safe merge (standalone for use in workers) ─────────────────────────────────
-def _unique_backup_path(base: str) -> str:
-    """Return a .bak path that does not already exist (avoid os.rename collision)."""
-    candidate = base + '.bak'
-    if not os.path.exists(candidate):
-        return candidate
-    for i in range(1, 1000):
-        candidate = f"{base}.bak.{i}"
-        if not os.path.exists(candidate):
-            return candidate
-    # Last resort: PID-qualified name
-    return f"{base}.bak.{os.getpid()}"
-
-
-def safe_merge_move(src, dst, log_cb=None, check_hashes=False):
-    """Move src into dst, merging contents. Only overwrites duplicate files.
-    Preserves all unique files in both src and dst. Never deletes data.
-    If check_hashes=True, skips identical files instead of overwriting."""
-    merged = 0; skipped = 0
-    # Guard against merging a folder into itself (would cause data loss)
-    try:
-        src_real = os.path.realpath(src)
-        dst_real = os.path.realpath(dst)
-        if os.path.normcase(src_real) == os.path.normcase(dst_real):
-            if log_cb:
-                log_cb("    Skipped merge: source and destination are the same path")
-            return (0, 0)
-    except OSError:
-        pass
-    for dirpath, dirnames, filenames in os.walk(src):
-        rel = os.path.relpath(dirpath, src)
-        dest_dir = os.path.join(dst, rel) if rel != '.' else dst
-        os.makedirs(dest_dir, exist_ok=True)
-        for fname in filenames:
-            src_file = os.path.join(dirpath, fname)
-            dst_file = os.path.join(dest_dir, fname)
-            if os.path.exists(dst_file):
-                if check_hashes:
-                    src_hash = hash_file(src_file)
-                    dst_hash = hash_file(dst_file)
-                    if src_hash and dst_hash and src_hash == dst_hash:
-                        if log_cb:
-                            log_cb(f"    Skipped (identical): {os.path.relpath(src_file, src)}")
-                        skipped += 1
-                        try:
-                            os.remove(src_file)  # Remove source since dest is identical
-                        except OSError as rm_exc:
-                            if log_cb:
-                                log_cb(f"    Warning: could not remove duplicate source: {rm_exc}")
-                        continue
-                # Atomically swap out existing destination before overwriting
-                bak_file = _unique_backup_path(dst_file)
-                os.rename(dst_file, bak_file)
-                merged += 1
-                try:
-                    if log_cb:
-                        log_cb(f"    Moving: {os.path.relpath(src_file, src)}")
-                    shutil.move(src_file, dst_file)
-                    try:
-                        os.remove(bak_file)
-                    except OSError:
-                        pass  # Backup removal failure is non-fatal
-                except Exception:
-                    # Restore original on failure, best effort
-                    try:
-                        if not os.path.exists(dst_file):
-                            os.rename(bak_file, dst_file)
-                    except Exception:
-                        pass
-                    raise
-                continue
-            if log_cb:
-                log_cb(f"    Moving: {os.path.relpath(src_file, src)}")
-            shutil.move(src_file, dst_file)
-    for dirpath, dirnames, filenames in os.walk(src, topdown=False):
-        try:
-            os.rmdir(dirpath)
-        except OSError:
-            pass
-    return merged, skipped
-
-
-
 # ── Helpers ────────────────────────────────────────────────────────────────────
 def format_size(b):
     if b >= 1_073_741_824: return f"{b/1_073_741_824:.1f} GB"
@@ -425,128 +341,6 @@ def format_size(b):
     if b >= 1024: return f"{b/1024:.1f} KB"
     return f"{b} B"
 
-
-
-# ── File Operation Actions ────────────────────────────────────────────────────
-# Inspired by DropIt (21 actions), File Juggler, and Czkawka.
-# Each returns (success: bool, detail: str).
-
-def action_copy(src: str, dst: str, *, overwrite: bool = False) -> tuple:
-    """Copy file or folder to destination. Creates parent dirs as needed."""
-    try:
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if os.path.isdir(src):
-            if os.path.exists(dst) and not overwrite:
-                return (False, f"Destination exists: {dst}")
-            shutil.copytree(src, dst, dirs_exist_ok=overwrite)
-        else:
-            if os.path.exists(dst) and not overwrite:
-                return (False, f"Destination exists: {dst}")
-            shutil.copy2(src, dst)
-        return (True, f"Copied to {dst}")
-    except Exception as e:
-        return (False, str(e))
-
-
-def action_delete(path: str, *, use_trash: bool = True) -> tuple:
-    """Delete file or folder. Uses send2trash if available and requested."""
-    if is_protected(path):
-        return (False, "Protected path — operation blocked")
-    try:
-        if use_trash:
-            try:
-                from send2trash import send2trash
-                send2trash(path)
-                return (True, "Sent to trash")
-            except ImportError:
-                return (False,
-                        "send2trash is not installed — file not deleted. "
-                        "Install it with: pip install send2trash, "
-                        "or disable 'Move to Trash' in Settings.")
-        if os.path.isdir(path):
-            shutil.rmtree(path)
-        else:
-            os.remove(path)
-        return (True, "Permanently deleted")
-    except Exception as e:
-        return (False, str(e))
-
-
-def action_hardlink(src: str, dst: str) -> tuple:
-    """Replace duplicate with a hard link to the original (same filesystem only).
-    Saves disk space while keeping the file accessible at both paths."""
-    try:
-        if os.path.isdir(src):
-            return (False, "Cannot hardlink directories")
-        # Verify same filesystem
-        if os.stat(src).st_dev != os.stat(os.path.dirname(dst)).st_dev:
-            return (False, "Source and destination on different filesystems")
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        # Remove dst first, then link
-        if os.path.exists(dst):
-            os.remove(dst)
-        os.link(src, dst)
-        return (True, f"Hardlinked to {src}")
-    except Exception as e:
-        return (False, str(e))
-
-
-def action_symlink(src: str, dst: str) -> tuple:
-    """Create a symbolic link at dst pointing to src."""
-    try:
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if os.path.exists(dst):
-            os.remove(dst)
-        os.symlink(src, dst, target_is_directory=os.path.isdir(src))
-        return (True, f"Symlinked to {src}")
-    except Exception as e:
-        return (False, str(e))
-
-
-def action_compress(paths: list, archive_path: str, *,
-                    format: str = 'zip') -> tuple:
-    """Compress one or more files/folders into an archive.
-    Supported formats: zip, tar.gz, tar.bz2, tar.xz."""
-    import tarfile
-    import zipfile
-    try:
-        os.makedirs(os.path.dirname(archive_path), exist_ok=True)
-        if format == 'zip':
-            with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-                for p in paths:
-                    if os.path.isdir(p):
-                        for dirpath, dirnames, filenames in os.walk(p):
-                            for fname in filenames:
-                                fpath = os.path.join(dirpath, fname)
-                                arcname = os.path.relpath(fpath, os.path.dirname(p))
-                                zf.write(fpath, arcname)
-                    else:
-                        zf.write(p, os.path.basename(p))
-        elif format.startswith('tar'):
-            mode_map = {'tar.gz': 'w:gz', 'tar.bz2': 'w:bz2', 'tar.xz': 'w:xz'}
-            mode = mode_map.get(format, 'w:gz')
-            with tarfile.open(archive_path, mode) as tf:
-                for p in paths:
-                    tf.add(p, arcname=os.path.basename(p))
-        else:
-            return (False, f"Unsupported format: {format}")
-
-        total_size = os.path.getsize(archive_path)
-        return (True, f"Archived ({format_size(total_size)})")
-    except Exception as e:
-        return (False, str(e))
-
-
-# All supported actions for the rule engine
-FILE_ACTIONS = {
-    'move': 'Move to destination',
-    'copy': 'Copy to destination',
-    'delete': 'Delete (trash)',
-    'delete_permanent': 'Delete permanently',
-    'hardlink': 'Replace with hard link',
-    'symlink': 'Replace with symbolic link',
-    'compress': 'Compress to archive',
-}
 
 
 # ── Workers ────────────────────────────────────────────────────────────────────
@@ -1499,69 +1293,76 @@ class OllamaSetupWorker(QThread):
 
 
 # ── Apply Workers ──────────────────────────────────────────────────────────────
+def _planned(kind: str, src: str, dst: str, category: str = '', confidence: str = '') -> dict:
+    """Describe a move a dry run would make, in the form the undo history uses."""
+    return {'type': kind, 'src': dst, 'dst': src, 'timestamp': datetime.now().isoformat(),
+            'category': category, 'confidence': confidence, 'status': 'Dry run'}
+
+
+def _undo_partly_done(journal: Journal, mark: int, log) -> None:
+    """Put back what one failed item had already moved, and say what couldn't go back."""
+    if journal.mark() == mark:
+        return
+    problems = journal.roll_back(mark)
+    for problem in problems:
+        log(f"    Rollback failed: {problem}")
+    if not problems:
+        log("    Rolled back to original location")
+
+
+def _place_folder(journal: Journal, log, src: str, dst: str, **info) -> bool:
+    """Move a folder, merging into one that's already there. On a problem, nothing stays moved."""
+    mark = journal.mark()
+    try:
+        merged = journal.place_folder(src, dst, log=log, **info)
+    except StepError as exc:
+        log(f"    \u274C Error: {exc}")
+        _undo_partly_done(journal, mark, log)
+        return False
+    if merged is not None:
+        log(f"    Merged: {merged.summary()}")
+    return True
+
+
 class ApplyAepWorker(QThread):
     log = pyqtSignal(str)
     progress = pyqtSignal(int, int)
     item_done = pyqtSignal(int, str)
     finished = pyqtSignal(int, int, list)  # ok, err, undo_ops
 
-    def __init__(self, work_items, check_hashes=False, dry_run=False):
+    def __init__(self, work_items, dry_run=False, source_dir=''):
         super().__init__()
         self.work_items = work_items
-        self.check_hashes = check_hashes
         self.dry_run = dry_run
+        self.source_dir = source_dir
         self._cancelled = False
 
     def cancel(self): self._cancelled = True
 
     def run(self):
-        ok = err = 0; undo_ops = []
+        ok = err = 0
         total = len(self.work_items)
-        ts = datetime.now().isoformat()
-        for idx, (ri, it) in enumerate(self.work_items):
-            if self._cancelled:
-                self.log.emit(f"  Apply cancelled at {idx}/{total}"); break
-            self.progress.emit(idx + 1, total)
-            if is_protected(it.full_current_path):
-                self.log.emit(f"  \u26D4 Skipped (protected): {it.current_name}")
-                self.item_done.emit(ri, "Protected"); continue
-            label = "[DRY RUN] " if self.dry_run else ""
-            self.log.emit(f"  {label}[{idx+1}/{total}] {it.current_name}  ->  {it.new_name}")
-            try:
-                if not self.dry_run:
-                    d = it.full_new_path
-                    # Guard against same-path rename (case-only changes on Windows) —
-                    # os.rename/shutil.move treat them as no-ops or errors silently.
-                    src_norm = os.path.normcase(os.path.normpath(it.full_current_path))
-                    dst_norm = os.path.normcase(os.path.normpath(d))
-                    if src_norm == dst_norm:
-                        self.log.emit(f"  Skipped (same path): {it.current_name}")
-                        self.item_done.emit(ri, "Done"); ok += 1; continue
-                    if os.path.exists(d):
-                        merged, skipped = safe_merge_move(it.full_current_path, d,
-                            log_cb=self.log.emit, check_hashes=self.check_hashes)
-                        self.log.emit(f"  Merged ({merged} replaced, {skipped} identical skipped)")
-                    else:
-                        os.makedirs(os.path.dirname(d), exist_ok=True)
-                        # shutil.move handles cross-drive moves; os.rename does not on Windows
-                        shutil.move(it.full_current_path, d)
+        planned = []
+        with Journal('aep', self.source_dir) as journal:
+            for idx, (ri, it) in enumerate(self.work_items):
+                if self._cancelled:
+                    self.log.emit(f"  Apply cancelled at {idx}/{total}"); break
+                self.progress.emit(idx + 1, total)
+                if is_protected(it.full_current_path):
+                    self.log.emit(f"  \u26D4 Skipped (protected): {it.current_name}")
+                    self.item_done.emit(ri, "Protected"); continue
+                label = "[DRY RUN] " if self.dry_run else ""
+                self.log.emit(f"  {label}[{idx+1}/{total}] {it.current_name}  ->  {it.new_name}")
+                if self.dry_run:
+                    planned.append(_planned('rename', it.full_current_path, it.full_new_path))
+                    ok += 1; continue
+                if not _place_folder(journal, self.log.emit, it.full_current_path, it.full_new_path, kind='rename'):
+                    err += 1
+                    self.item_done.emit(ri, "Error"); continue
                 ok += 1
-                undo_ops.append({'type': 'rename', 'src': it.full_new_path, 'dst': it.full_current_path,
-                    'timestamp': ts, 'category': '', 'confidence': '', 'status': 'Done'})
                 self.log.emit("  \u2705 Done")
                 self.item_done.emit(ri, "Done")
-            except Exception as e:
-                err += 1
-                self.log.emit(f"  \u274C Error: {e}")
-                # Attempt atomic rollback (only safe if it was a plain rename, not a merge)
-                if not self.dry_run and os.path.exists(it.full_new_path) and not os.path.exists(it.full_current_path):
-                    try:
-                        shutil.move(it.full_new_path, it.full_current_path)
-                        self.log.emit("  Rolled back to original location")
-                    except Exception as roll_exc:
-                        self.log.emit(f"  Rollback failed: {roll_exc}")
-                self.item_done.emit(ri, "Error")
-        self.finished.emit(ok, err, undo_ops)
+        self.finished.emit(ok, err, planned or journal.ops)
 
 
 class ApplyCatWorker(QThread):
@@ -1570,60 +1371,45 @@ class ApplyCatWorker(QThread):
     item_done = pyqtSignal(int, str)
     finished = pyqtSignal(int, int, list)  # ok, err, undo_ops
 
-    def __init__(self, work_items, check_hashes=False, dry_run=False):
+    def __init__(self, work_items, dry_run=False, source_dir=''):
         super().__init__()
         self.work_items = work_items
-        self.check_hashes = check_hashes
         self.dry_run = dry_run
+        self.source_dir = source_dir
         self._cancelled = False
 
     def cancel(self): self._cancelled = True
 
     def run(self):
-        ok = err = 0; undo_ops = []
+        ok = err = 0
         total = len(self.work_items)
-        ts = datetime.now().isoformat()
-        for idx, (ri, it) in enumerate(self.work_items):
-            if self._cancelled:
-                self.log.emit(f"  Apply cancelled at {idx}/{total}"); break
-            self.progress.emit(idx + 1, total)
-            if is_protected(it.full_source_path):
-                self.log.emit(f"  \u26D4 Skipped (protected): {it.folder_name}")
-                self.item_done.emit(ri, "Protected"); continue
-            label = "[DRY RUN] " if self.dry_run else ""
-            self.log.emit(f"  {label}[{idx+1}/{total}] {it.folder_name}  ->  {it.category}/")
-            try:
-                if not self.dry_run:
-                    os.makedirs(os.path.dirname(it.full_dest_path), exist_ok=True)
-                    d = it.full_dest_path
-                    if os.path.exists(d):
-                        merged, skipped = safe_merge_move(it.full_source_path, d,
-                            log_cb=self.log.emit, check_hashes=self.check_hashes)
-                        self.log.emit(f"  Merged ({merged} replaced, {skipped} identical skipped)")
-                    else:
-                        shutil.move(it.full_source_path, d)
+        planned = []
+        with Journal('categorize', self.source_dir) as journal:
+            for idx, (ri, it) in enumerate(self.work_items):
+                if self._cancelled:
+                    self.log.emit(f"  Apply cancelled at {idx}/{total}"); break
+                self.progress.emit(idx + 1, total)
+                if is_protected(it.full_source_path):
+                    self.log.emit(f"  \u26D4 Skipped (protected): {it.folder_name}")
+                    self.item_done.emit(ri, "Protected"); continue
+                label = "[DRY RUN] " if self.dry_run else ""
+                self.log.emit(f"  {label}[{idx+1}/{total}] {it.folder_name}  ->  {it.category}/")
+                confidence = f'{it.confidence:.0f}'
+                if self.dry_run:
+                    planned.append(_planned('move', it.full_source_path, it.full_dest_path, it.category, confidence))
+                    ok += 1; continue
+                if not _place_folder(journal, self.log.emit, it.full_source_path, it.full_dest_path,
+                                     category=it.category, confidence=confidence):
+                    err += 1
+                    self.item_done.emit(ri, "Error"); continue
                 ok += 1
-                undo_ops.append({'type': 'move', 'src': it.full_dest_path, 'dst': it.full_source_path,
-                    'timestamp': ts, 'category': it.category, 'confidence': f'{it.confidence:.0f}',
-                    'status': 'Done'})
                 self.log.emit("  \u2705 Done")
                 self.item_done.emit(ri, "Done")
-                if not self.dry_run:
-                    cache_store(it.folder_name, it.full_source_path,
-                        {'category': it.category, 'confidence': it.confidence,
-                         'cleaned_name': it.cleaned_name, 'method': it.method,
-                         'detail': it.detail, 'topic': it.topic})
-            except Exception as e:
-                err += 1
-                self.log.emit(f"  \u274C Error: {e}")
-                if not self.dry_run and os.path.exists(it.full_dest_path) and not os.path.exists(it.full_source_path):
-                    try:
-                        shutil.move(it.full_dest_path, it.full_source_path)
-                        self.log.emit("  Rolled back to original location")
-                    except Exception:
-                        pass
-                self.item_done.emit(ri, "Error")
-        self.finished.emit(ok, err, undo_ops)
+                cache_store(it.folder_name, it.full_source_path,
+                    {'category': it.category, 'confidence': it.confidence,
+                     'cleaned_name': it.cleaned_name, 'method': it.method,
+                     'detail': it.detail, 'topic': it.topic})
+        self.finished.emit(ok, err, planned or journal.ops)
 
 
 
@@ -1806,10 +1592,6 @@ class ScanFilesWorker(QThread):
         # ── Classify and emit results ────────────────────────────────────────
         self.phase.emit("Classifying", f"Classifying {total:,} items…")
 
-        # ── Load HEIC/WEBP conversion settings once ─────────────────────────
-        _conv_settings = load_ollama_settings()
-        _convert_heic = _conv_settings.get('convert_heic_to_jpg', True)
-        _convert_webp = _conv_settings.get('convert_webp_to_jpg', True)
         throttle = _new_scan_throttle(self.log.emit)
 
         prepared_items = []
@@ -1825,16 +1607,6 @@ class ScanFilesWorker(QThread):
 
             name  = item_path.name
             self.current_item.emit(name)
-
-            # ── Auto-convert HEIC/WEBP -> JPG if enabled ────────────────────
-            if not is_folder:
-                ext_lower = os.path.splitext(name)[1].lower()
-                if (ext_lower in ('.heic', '.heif') and _convert_heic) or \
-                   (ext_lower == '.webp' and _convert_webp):
-                    converted = _convert_image_to_jpg(str(item_path), log_cb=self.log.emit)
-                    if converted:
-                        item_path = Path(converted)
-                        name = item_path.name
 
             fsize = 0
             fmtime = 0.0
@@ -2193,25 +1965,14 @@ class ApplyFilesWorker(QThread):
     item_done = pyqtSignal(int, str)   # (list_index, status)
     finished  = pyqtSignal(int, int, list)  # ok, err, undo_ops
 
-    def __init__(self, work_items, check_hashes=False, dry_run=False):
+    def __init__(self, work_items, dry_run=False, source_dir=''):
         super().__init__()
         self.work_items  = work_items   # list of (list_idx, FileItem)
-        self.check_hashes = check_hashes
         self.dry_run     = dry_run
+        self.source_dir  = source_dir
         self._cancelled  = False
 
     def cancel(self): self._cancelled = True
-
-    @staticmethod
-    def _next_file_destination(path: str) -> str:
-        """Return a collision-safe file destination for a related photo."""
-        if not os.path.exists(path):
-            return path
-        base, extension = os.path.splitext(path)
-        number = 2
-        while os.path.exists(f"{base} ({number}){extension}"):
-            number += 1
-        return f"{base} ({number}){extension}"
 
     @staticmethod
     def _raw_family_members(item) -> list[str]:
@@ -2249,10 +2010,31 @@ class ApplyFilesWorker(QThread):
             parent = os.path.dirname(it.full_dst)
             it.full_dst = os.path.join(parent, rendered)
 
+    def _planned_moves(self, it) -> list[tuple[str, str]]:
+        """Return (from, to) for a photo's RAW partner files, named after the main file."""
+        folder, stem = os.path.dirname(it.full_dst), Path(it.full_dst).stem
+        return [(related, os.path.join(folder, f"{stem}{Path(related).suffix}"))
+                for related in self._raw_family_members(it) if os.path.isfile(related)]
+
+    def _move_item(self, journal, it) -> str:
+        """Move one item and its partner files. Returns where it went."""
+        info = {'category': it.category, 'confidence': str(it.confidence)}
+        if it.is_folder:
+            merged = journal.place_folder(it.full_src, it.full_dst, log=self.log.emit, **info)
+            if merged is not None:
+                self.log.emit(f"    Merged: {merged.summary()}")
+            return it.full_dst
+        actual_dst = journal.move(it.full_src, it.full_dst, **info)
+        for related, _target in self._planned_moves(it):
+            journal.move(related, f"{os.path.splitext(actual_dst)[0]}{Path(related).suffix}", **info)
+            self.log.emit(f"    Paired photo moved: {Path(related).name}")
+        return actual_dst
+
     def run(self):
-        ok = err = 0; undo_ops = []
+        ok = err = 0
         total = len(self.work_items)
-        ts = datetime.now().isoformat()
+        planned = []
+        journal = Journal('files', self.source_dir)
         try:
             for seq, (li, it) in enumerate(self.work_items):
                 if self._cancelled:
@@ -2265,89 +2047,28 @@ class ApplyFilesWorker(QThread):
                 label = "[DRY RUN] " if self.dry_run else ""
                 rename_info = f"  (→ {it.display_name})" if it.display_name != it.name else ""
                 self.log.emit(f"  {label}[{seq+1}/{total}] {it.name}{rename_info}  →  {it.category}/")
-                actual_dst = it.full_dst
-                completed_moves = []
+                if self.dry_run:
+                    planned.extend(_planned('move', src, dst, it.category, str(it.confidence))
+                                   for src, dst in [(it.full_src, it.full_dst), *self._planned_moves(it)])
+                    ok += 1; continue
+                mark = journal.mark()
                 try:
-                    if not self.dry_run:
-                        os.makedirs(os.path.dirname(it.full_dst), exist_ok=True)
-                        actual_dst = it.full_dst
-                        if os.path.exists(actual_dst):
-                            if it.is_folder:
-                                merged, skipped = safe_merge_move(it.full_src, actual_dst,
-                                    log_cb=self.log.emit, check_hashes=self.check_hashes)
-                                self.log.emit(f"    Merged ({merged} replaced, {skipped} skipped)")
-                            else:
-                                base, ext2 = os.path.splitext(actual_dst)
-                                n = 2
-                                while os.path.exists(actual_dst):
-                                    actual_dst = f"{base} ({n}){ext2}"; n += 1
-                                shutil.move(it.full_src, actual_dst)
-                        else:
-                            shutil.move(it.full_src, actual_dst)
-                        completed_moves.append((actual_dst, it.full_src))
-
-                        # RAW+JPEG captures are represented by one scan item;
-                        # keep every member together when applying the move.
-                        for related_src in self._raw_family_members(it):
-                            if not os.path.isfile(related_src):
-                                continue
-                            related_name = Path(related_src).name
-                            related_dst = os.path.join(
-                                os.path.dirname(actual_dst),
-                                f"{Path(actual_dst).stem}{Path(related_src).suffix}",
-                            )
-                            related_dst = self._next_file_destination(related_dst)
-                            shutil.move(related_src, related_dst)
-                            completed_moves.append((related_dst, related_src))
-                            self.log.emit(f"    Paired photo moved: {related_name}")
-                    ok += 1
-                    planned_moves = completed_moves
-                    if self.dry_run:
-                        planned_moves = [(actual_dst, it.full_src)]
-                        planned_moves.extend(
-                            (
-                                os.path.join(
-                                    os.path.dirname(actual_dst),
-                                    f"{Path(actual_dst).stem}{Path(related_src).suffix}",
-                                ),
-                                related_src,
-                            )
-                            for related_src in self._raw_family_members(it)
-                            if os.path.isfile(related_src)
-                        )
-                    elif not planned_moves and it.is_folder:
-                        # Folder merges do not have a reversible per-file move
-                        # list, so preserve the historical operation record.
-                        planned_moves = [(actual_dst, it.full_src)]
-                    for moved_src, original_src in planned_moves:
-                        undo_ops.append({
-                            'type': 'move', 'src': moved_src, 'dst': original_src,
-                            'timestamp': ts, 'category': it.category,
-                            'confidence': str(it.confidence), 'status': 'Done',
-                        })
-                    self.log.emit("    ✅ Done")
-                    self.item_done.emit(li, "Done")
-                    try:
-                        PluginManager.run_post_move(it.full_src, actual_dst, it.category)
-                    except Exception:
-                        pass
-                except Exception as e:
+                    actual_dst = self._move_item(journal, it)
+                except StepError as e:
                     err += 1
                     self.log.emit(f"    ❌ Error: {e}")
-                    self.item_done.emit(li, "Error")
-                    if not self.dry_run:
-                        rolled_back = False
-                        for moved_src, original_src in reversed(completed_moves):
-                            try:
-                                if os.path.exists(moved_src) and not os.path.exists(original_src):
-                                    shutil.move(moved_src, original_src)
-                                    rolled_back = True
-                            except Exception:
-                                pass
-                        if rolled_back:
-                            self.log.emit("    ↩ Rolled back")
+                    _undo_partly_done(journal, mark, self.log.emit)
+                    self.item_done.emit(li, "Error"); continue
+                ok += 1
+                self.log.emit("    ✅ Done")
+                self.item_done.emit(li, "Done")
+                try:
+                    PluginManager.run_post_move(it.full_src, actual_dst, it.category)
+                except Exception:
+                    pass
         finally:
-            self.finished.emit(ok, err, undo_ops)
+            journal.close()
+            self.finished.emit(ok, err, planned or journal.ops)
 
 
 # ── Parallel Vision Runnable ──────────────────────────────────────────────────

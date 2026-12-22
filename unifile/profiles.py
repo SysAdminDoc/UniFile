@@ -73,7 +73,7 @@ BUILTIN_PROFILES = {
         "id": "photo_library",
         "archive_mode": ARCHIVE_MODE_INDEX,
         "icon": "📷",
-        "description": "Organize photos by date, location, faces, and scene type. HEIC/RAW conversion, blur detection, deduplication.",
+        "description": "Organize photos by date, location, faces, and scene type. Blur detection and duplicate checks.",
         "category_filter": "photos",
         "llm_persona": "photo_library",
         "rename_strategy": "exif",        # EXIF-based rename
@@ -92,7 +92,6 @@ BUILTIN_PROFILES = {
             "date_format": "{year}/{month_name}",
             "flatten": False,
             "dedupe": True,
-            "convert_heic": True,
         },
     },
 

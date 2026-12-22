@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import signal
 import threading
 import time
@@ -14,7 +13,6 @@ from typing import Any
 from unifile.cli_scan import (
     DEFAULT_MIN_CONFIDENCE,
     _build_ext_map,
-    _collision_safe_path,
     _destination_for_category,
     _effective_categories,
     _effective_rules,
@@ -23,6 +21,8 @@ from unifile.cli_scan import (
     plan_file_action,
 )
 from unifile.config import is_protected
+from unifile.fileops import StepError
+from unifile.journal import Journal
 
 WATCH_SCHEMA_VERSION = "1"
 DEFAULT_SETTLE_SECONDS = 0.5
@@ -85,6 +85,7 @@ class WatchDaemon:
         initial = self._snapshot()
         self._seen: dict[str, tuple[int, int]] = {} if include_existing else initial
         self._pending: dict[str, dict[str, Any]] = {}
+        self._journal = Journal("watch", str(source_path))  # everything one run moves is undone together
         self._stop_event = threading.Event()
         self._stop_requested = False
 
@@ -179,35 +180,30 @@ class WatchDaemon:
             self._move(item)
             event.update(status="done", action="moved")
             return event
-        except (OSError, shutil.Error, TypeError, ValueError) as exc:
+        except (StepError, OSError, TypeError, ValueError) as exc:
             event["reason"] = str(exc)
             return event
 
-    @staticmethod
-    def _move(item: dict[str, Any]) -> None:
-        source = Path(item["src"])
-        if is_protected(str(source)):
-            raise OSError("source is protected")
-        target = Path(item["dst"])
-        if target.exists():
-            target = _collision_safe_path(target, set())
-            item["dst"] = str(target)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source), str(target))
+    def _move(self, item: dict[str, Any]) -> None:
+        if is_protected(item["src"]):
+            raise StepError("source is protected")
+        item["dst"] = self._journal.move(
+            item["src"], item["dst"], category=item["category"], confidence=item["confidence"])
         item["status"] = "Done"
         item["selected"] = False
 
     def run_once(self) -> list[dict[str, Any]]:
         """Run discovery and wait just long enough to flush settled arrivals."""
-        events = self.poll_once()
-        if not self._pending:
+        with self._journal:
+            events = self.poll_once()
+            if not self._pending:
+                return events
+            deadline = time.monotonic() + self.settle_seconds + self.poll_seconds * 2 + 0.1
+            while self._pending and time.monotonic() < deadline:
+                time.sleep(min(self.poll_seconds, max(0.01, deadline - time.monotonic())))
+                events.extend(self.poll_once())
+            events.extend(self._defer_unsettled())
             return events
-        deadline = time.monotonic() + self.settle_seconds + self.poll_seconds * 2 + 0.1
-        while self._pending and time.monotonic() < deadline:
-            time.sleep(min(self.poll_seconds, max(0.01, deadline - time.monotonic())))
-            events.extend(self.poll_once())
-        events.extend(self._defer_unsettled())
-        return events
 
     def _defer_unsettled(self) -> list[dict[str, Any]]:
         events = []
@@ -229,10 +225,11 @@ class WatchDaemon:
         deadline = time.monotonic() + max(
             1.0, self.settle_seconds + self.poll_seconds * 2
         )
-        while self._pending and time.monotonic() < deadline:
-            events.extend(self.poll_once())
-            if self._pending:
-                time.sleep(min(self.poll_seconds, max(0.01, deadline - time.monotonic())))
+        with self._journal:
+            while self._pending and time.monotonic() < deadline:
+                events.extend(self.poll_once())
+                if self._pending:
+                    time.sleep(min(self.poll_seconds, max(0.01, deadline - time.monotonic())))
         events.extend(self._defer_unsettled())
         return events
 
@@ -260,6 +257,7 @@ class WatchDaemon:
             if batch and on_events:
                 on_events(batch)
         finally:
+            self._journal.close()
             for signal_number, handler in handlers.items():
                 signal.signal(signal_number, handler)
         return events

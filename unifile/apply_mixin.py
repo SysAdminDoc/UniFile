@@ -1,11 +1,12 @@
 """Apply logic mixin for UniFile main window."""
+import sys
 import time
 
 from PyQt6.QtCore import QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QMessageBox
 
-from unifile.cache import append_csv_log, create_backup_snapshot, save_undo_log
+from unifile.cache import append_csv_log, create_backup_snapshot
 from unifile.disk_space import check_work_messages, min_free_mb_from_settings
 from unifile.workers import ApplyAepWorker, ApplyCatWorker, ApplyFilesWorker
 
@@ -47,6 +48,22 @@ class ApplyMixin:
         self._log("Apply blocked by disk-space protection")
         return False
 
+    # ═══ DRY RUN ═════════════════════════════════════════════════════════════
+
+    def _only_simulating(self, dry_run: bool) -> bool:
+        """A window started with --dry-run only ever simulates an apply."""
+        return dry_run or bool(getattr(self, '_cli_dry_run', False))
+
+    def _report_dry_run(self, planned: list, ok: int) -> None:
+        """Print the planned moves for whoever started UniFile with --dry-run."""
+        if not getattr(self, '_cli_dry_run', False) or sys.stdout is None:
+            return
+        if hasattr(sys.stdout, 'reconfigure'):  # a name the console can't show must not stop the list
+            sys.stdout.reconfigure(errors='replace')
+        for op in planned:
+            print(f"would {op['type']}: {op['dst']} -> {op['src']}")
+        print(f"Dry run: {ok} planned, nothing was moved", flush=True)
+
     # ═══ APPLY DISPATCHER ════════════════════════════════════════════════════
 
     def _on_apply(self):
@@ -61,6 +78,7 @@ class ApplyMixin:
     # ═══ AEP APPLY ═══════════════════════════════════════════════════════════
 
     def _apply_aep(self, dry_run=False):
+        dry_run = self._only_simulating(dry_run)
         work = [(i,it) for i,it in enumerate(self.aep_items) if it.selected and it.status=="Pending"]
         if not work: self._log("No items selected"); return
         if not self._disk_space_guard(work, dry_run=dry_run):
@@ -76,7 +94,7 @@ class ApplyMixin:
         self.lbl_prog_phase.setText(label)
         self.lbl_prog_method.setText("Simulating AEP renames…" if dry_run else "Applying AEP renames to disk…")
         self.pbar.setValue(0); self.prog_panel.setVisible(True)
-        self.apply_worker = ApplyAepWorker(work, check_hashes=self.chk_hash.isChecked(), dry_run=dry_run)
+        self.apply_worker = ApplyAepWorker(work, dry_run=dry_run, source_dir=self.txt_src.text())
         self.apply_worker.log.connect(self._log)
         self.apply_worker.progress.connect(self._update_progress)
         self.apply_worker.item_done.connect(self._on_aep_item_done)
@@ -105,35 +123,37 @@ class ApplyMixin:
         verb = "simulated" if dry_run else "renamed"
         msg = f"{'Dry run' if dry_run else 'Complete'}: {ok} {verb}, {err} errors"
         self._log(msg); self.lbl_statusbar.setText(msg)
+        if dry_run:
+            self._report_dry_run(undo_ops, ok)
         if undo_ops and not dry_run:
-            save_undo_log(undo_ops,
-                          source_dir=self.txt_src.text(),
-                          mode='aep')
             self.undo_ops = undo_ops; self.btn_undo.setEnabled(True)
             append_csv_log(undo_ops)
-            self._log("Undo log and CSV log saved")
+            self._log("Undo history and CSV log saved")
 
     # ═══ CATEGORY APPLY ══════════════════════════════════════════════════════
 
-    def _apply_cat(self):
+    def _apply_cat(self, dry_run=False):
+        dry_run = self._only_simulating(dry_run)
         work = [(i,it) for i,it in enumerate(self.cat_items) if it.selected and it.status=="Pending"]
         if not work: self._log("No items selected"); return
-        if not self._disk_space_guard(work):
+        if not self._disk_space_guard(work, dry_run=dry_run):
             return
-        snap = create_backup_snapshot(self.txt_src.text(), [it for _,it in work])
-        if snap: self._log(f"Backup snapshot saved: {snap}")
+        if not dry_run:
+            snap = create_backup_snapshot(self.txt_src.text(), [it for _,it in work])
+            if snap: self._log(f"Backup snapshot saved: {snap}")
         self.btn_apply.setEnabled(False); self.cmb_op.setEnabled(False)
         self.btn_scan.setText("Cancel"); self.btn_scan.setStyleSheet("QPushButton { color: #ef4444; font-weight: bold; }")
-        self._log(f"Moving {len(work)} folders...")
+        self._log(f"{'Simulating' if dry_run else 'Moving'} {len(work)} folders...")
         self._scan_start_time = time.time()
-        self.lbl_prog_phase.setText("Moving")
-        self.lbl_prog_method.setText("Moving folders to destination…")
+        self.lbl_prog_phase.setText("Dry Run" if dry_run else "Moving")
+        self.lbl_prog_method.setText("Simulating folder moves…" if dry_run else "Moving folders to destination…")
         self.pbar.setValue(0); self.prog_panel.setVisible(True)
-        self.apply_worker = ApplyCatWorker(work, check_hashes=self.chk_hash.isChecked())
+        self.apply_worker = ApplyCatWorker(work, dry_run=dry_run, source_dir=self.txt_src.text())
         self.apply_worker.log.connect(self._log)
         self.apply_worker.progress.connect(self._update_progress)
         self.apply_worker.item_done.connect(self._on_cat_item_done)
-        self.apply_worker.finished.connect(self._on_cat_apply_done)
+        self.apply_worker.finished.connect(
+            lambda ok, err, ops: self._on_cat_apply_done(ok, err, ops, dry_run))
         self._start_apply_worker(self.apply_worker)
 
     def _on_cat_item_done(self, row_idx, status):
@@ -151,25 +171,26 @@ class ApplyMixin:
                 self._set_status(vr, status, "#ef4444", 6)
                 self.tbl.scrollToItem(self.tbl.item(vr, 1))
 
-    def _on_cat_apply_done(self, ok, err, undo_ops):
+    def _on_cat_apply_done(self, ok, err, undo_ops, dry_run=False):
         self.btn_scan.setText("Scan"); self.btn_scan.setStyleSheet("")
         self.btn_scan.setEnabled(True); self.cmb_op.setEnabled(True); self._stats_cat()
         remaining = sum(1 for it in self.cat_items if it.status == "Pending" and it.selected)
         self.btn_apply.setEnabled(remaining > 0)
         self.prog_panel.setVisible(False)
-        msg = f"Complete: {ok} moved, {err} errors"
+        verb = "simulated" if dry_run else "moved"
+        msg = f"{'Dry run' if dry_run else 'Complete'}: {ok} {verb}, {err} errors"
         self._log(msg); self.lbl_statusbar.setText(msg)
-        if undo_ops:
-            save_undo_log(undo_ops,
-                          source_dir=self.txt_src.text(),
-                          mode='categorize')
+        if dry_run:
+            self._report_dry_run(undo_ops, ok)
+        if undo_ops and not dry_run:
             self.undo_ops = undo_ops; self.btn_undo.setEnabled(True)
             append_csv_log(undo_ops)
-            self._log("Undo log and CSV log saved")
+            self._log("Undo history and CSV log saved")
 
     # ═══ PC FILES APPLY ══════════════════════════════════════════════════════
 
     def _apply_files(self, dry_run=False):
+        dry_run = self._only_simulating(dry_run)
         work = [(i, it) for i, it in enumerate(self.file_items)
                 if it.selected and it.status == "Pending"]
         if not work:
@@ -188,7 +209,7 @@ class ApplyMixin:
                                       else "Simulating moves (no files changed)…")
         self.pbar.setValue(0); self.prog_panel.setVisible(True)
         self.apply_worker = ApplyFilesWorker(
-            work, check_hashes=self.chk_hash.isChecked(), dry_run=dry_run)
+            work, dry_run=dry_run, source_dir=self.txt_src.text())
         self.apply_worker.log.connect(self._log)
         self.apply_worker.progress.connect(self._update_progress)
         self.apply_worker.item_done.connect(self._on_files_item_done)
@@ -222,10 +243,9 @@ class ApplyMixin:
         msg = f"{'Dry run' if dry_run else 'Complete'}: {ok} {verb}, {err} errors"
         self._log(msg); self.lbl_statusbar.setText(msg)
         self._stats_files()
+        if dry_run:
+            self._report_dry_run(undo_ops, ok)
         if undo_ops and not dry_run:
-            save_undo_log(undo_ops,
-                          source_dir=self.txt_src.text(),
-                          mode='files')
             self.undo_ops = undo_ops; self.btn_undo.setEnabled(True)
             append_csv_log(undo_ops)
-            self._log("Undo log saved")
+            self._log("Undo history and CSV log saved")

@@ -203,16 +203,16 @@ class ApplyController:
     """Factory facade for the three apply worker variants."""
 
     @staticmethod
-    def aep(work: list, *, check_hashes: bool = False, dry_run: bool = False) -> ApplyAepWorker:
-        return ApplyAepWorker(work, check_hashes=check_hashes, dry_run=dry_run)
+    def aep(work: list, *, dry_run: bool = False, source_dir: str = "") -> ApplyAepWorker:
+        return ApplyAepWorker(work, dry_run=dry_run, source_dir=source_dir)
 
     @staticmethod
-    def category(work: list, *, check_hashes: bool = False, dry_run: bool = False) -> ApplyCatWorker:
-        return ApplyCatWorker(work, check_hashes=check_hashes, dry_run=dry_run)
+    def category(work: list, *, dry_run: bool = False, source_dir: str = "") -> ApplyCatWorker:
+        return ApplyCatWorker(work, dry_run=dry_run, source_dir=source_dir)
 
     @staticmethod
-    def files(work: list, *, check_hashes: bool = False, dry_run: bool = False) -> ApplyFilesWorker:
-        return ApplyFilesWorker(work, check_hashes=check_hashes, dry_run=dry_run)
+    def files(work: list, *, dry_run: bool = False, source_dir: str = "") -> ApplyFilesWorker:
+        return ApplyFilesWorker(work, dry_run=dry_run, source_dir=source_dir)
 
 
 class LibraryController:

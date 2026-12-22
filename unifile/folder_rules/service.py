@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from unifile.fileops import ProcessLock
 from unifile.folder_rules.activity import Activity, path_key
 from unifile.folder_rules.model import RuleStore
 from unifile.folder_rules.planner import FileEntry, FolderPlan, plan_folder, scan_files
@@ -79,38 +80,6 @@ class FolderRules:
             return restore_layout(self.activity, ruleset, layout)
 
 
-class _WatchLock:
-    """Let only one UniFile watch at a time. The system frees it if the program dies."""
-
-    def __init__(self, path: str):
-        self._path = path
-        self._handle: Any = None
-
-    def acquire(self) -> bool:
-        if self._handle is not None:
-            return True
-        os.makedirs(os.path.dirname(self._path), exist_ok=True)
-        handle = open(self._path, "a+b")
-        try:
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            handle.close()
-            return False
-        self._handle = handle
-        return True
-
-    def release(self) -> None:
-        if self._handle is not None:
-            self._handle.close()  # closing the file gives the lock back
-            self._handle = None
-
-
 class _Watched:
     """What the watcher remembers about one folder between checks."""
 
@@ -144,7 +113,7 @@ class FolderWatcher:
         self._watched: dict[str, _Watched] = {}
         self._document: dict[str, Any] | None = None
         self._stamp: Any = None
-        self._lock = _WatchLock(f"{service.store.path}.watching")
+        self._lock = ProcessLock(f"{service.store.path}.watching")
 
     @property
     def running(self) -> bool:

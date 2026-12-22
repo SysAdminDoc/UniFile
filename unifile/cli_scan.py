@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +11,7 @@ from typing import Any
 from unifile.action_plan import action_plan_from_scan_result
 from unifile.config import is_protected
 from unifile.engine import RuleEngine, apply_rule_delta
+from unifile.fileops import StepError
 from unifile.files import (
     _build_ext_map,
     _classify_pc_item,
@@ -21,6 +21,8 @@ from unifile.files import (
     load_directory_rules,
     merge_categories,
 )
+from unifile.journal import Journal
+from unifile.walker import is_unfinished
 
 SCAN_SCHEMA_VERSION = "1"
 MAX_SCAN_ITEMS = 10_000
@@ -112,7 +114,7 @@ def _walk_files(source: Path, destination_roots: list[Path]):
                 continue
             filepath = Path(root) / name
             try:
-                if filepath.is_symlink() or not filepath.is_file():
+                if filepath.is_symlink() or not filepath.is_file() or is_unfinished(name, filepath.stat()):
                     continue
             except OSError:
                 continue
@@ -295,51 +297,33 @@ def scan_directory(
         "errors": errors,
     }
     if apply_rules:
-        planned_keys = {
-            os.path.normcase(os.path.realpath(item["dst"]))
-            for item in items
-            if item["selected"] and item["dst"]
-        }
-        runtime_keys: set[str] = set()
         if dry_run:
             for item in items:
                 if item["selected"]:
                     item["status"] = "Dry run"
         else:
-            for item in items:
-                if not item["selected"]:
-                    continue
-                source_file = Path(item["src"])
-                if is_protected(str(source_file)):
-                    item["selected"] = False
-                    item["status"] = "Protected"
-                    item["reason"] = "source is protected"
-                    continue
-                target_file = Path(item["dst"])
-                current_key = os.path.normcase(os.path.realpath(str(target_file)))
-                if os.path.exists(target_file) or current_key in runtime_keys:
-                    available_keys = (planned_keys - {current_key}) | runtime_keys
+            with Journal("scan", str(source_path)) as journal:
+                for item in items:
+                    if not item["selected"]:
+                        continue
+                    if is_protected(item["src"]):
+                        item["selected"] = False
+                        item["status"] = "Protected"
+                        item["reason"] = "source is protected"
+                        continue
                     try:
-                        target_file = _collision_safe_path(target_file, available_keys)
-                    except OSError as exc:
+                        item["dst"] = journal.move(
+                            item["src"], item["dst"],
+                            category=item["category"], confidence=item["confidence"],
+                        )
+                    except StepError as exc:
                         failed += 1
                         item["status"] = "Error"
                         item["reason"] = str(exc)
                         errors.append({"src": item["src"], "error": str(exc)})
                         continue
-                    item["dst"] = str(target_file)
-                try:
-                    target_file.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(source_file), str(target_file))
-                except (OSError, shutil.Error) as exc:
-                    failed += 1
-                    item["status"] = "Error"
-                    item["reason"] = str(exc)
-                    errors.append({"src": item["src"], "error": str(exc)})
-                    continue
-                runtime_keys.add(os.path.normcase(os.path.realpath(str(target_file))))
-                item["status"] = "Done"
-                moved += 1
+                    item["status"] = "Done"
+                    moved += 1
 
     result.update({
         "selected_count": sum(1 for item in items if item["selected"]),

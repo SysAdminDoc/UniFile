@@ -366,16 +366,6 @@ class OllamaSettingsDialog(QDialog):
         self.spn_content_chars.setValue(self.settings.get('content_max_chars', 800))
         col4.addWidget(self.spn_content_chars)
 
-        col4.addWidget(QLabel(" "))
-        col4.addWidget(QLabel("Image Conversion:"))
-        self.chk_convert_heic = QCheckBox("Convert HEIC/HEIF -> JPG during scan")
-        self.chk_convert_heic.setChecked(self.settings.get('convert_heic_to_jpg', True))
-        self.chk_convert_heic.setToolTip("Auto-convert .heic/.heif files to .jpg (quality 95) before classification")
-        col4.addWidget(self.chk_convert_heic)
-        self.chk_convert_webp = QCheckBox("Convert WEBP -> JPG during scan")
-        self.chk_convert_webp.setChecked(self.settings.get('convert_webp_to_jpg', True))
-        self.chk_convert_webp.setToolTip("Auto-convert .webp files to .jpg (quality 95) before classification")
-        col4.addWidget(self.chk_convert_webp)
         grid.addLayout(col4)
 
         layout.addLayout(grid)
@@ -599,8 +589,6 @@ class OllamaSettingsDialog(QDialog):
         self.settings['vision_batch_size'] = self.spn_vision_batch.value()
         self.settings['content_extraction'] = self.chk_content.isChecked()
         self.settings['content_max_chars'] = self.spn_content_chars.value()
-        self.settings['convert_heic_to_jpg'] = self.chk_convert_heic.isChecked()
-        self.settings['convert_webp_to_jpg'] = self.chk_convert_webp.isChecked()
         save_ollama_settings(self.settings)
         # Save Nexa settings
         self._nexa_settings['enabled'] = self.chk_nexa_enabled.isChecked()

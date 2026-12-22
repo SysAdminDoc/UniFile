@@ -25,13 +25,12 @@ from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
 
 
-def _record_cleanup_undo(undo_ops: list, source_dir: str) -> bool:
-    """Persist a cleanup batch in the shared operation and CSV journals."""
+def _log_cleanup(undo_ops: list) -> bool:
+    """Add a sweep to the CSV log. Its undo history is written as the files move."""
     if not undo_ops:
         return False
-    from unifile.cache import append_csv_log, save_undo_log
+    from unifile.cache import append_csv_log
 
-    save_undo_log(undo_ops, source_dir=source_dir, mode="cleanup-sweep")
     try:
         append_csv_log(undo_ops)
     except OSError:
@@ -508,8 +507,9 @@ class CleanupToolsDialog(QDialog):
             success, failed, freed, undo_ops = quarantine_items(
                 selected,
                 progress_cb=lambda msg: self.lbl_progress.setText(msg),
+                source_dir=self.txt_sweep_path.text(),
             )
-            if _record_cleanup_undo(undo_ops, self.txt_sweep_path.text()):
+            if _log_cleanup(undo_ops):
                 self.undo_available.emit()
         else:
             success, failed, freed = delete_items(
@@ -998,8 +998,9 @@ class CleanupPanel(QWidget):
             success, failed, freed, undo_ops = quarantine_items(
                 selected,
                 progress_cb=lambda msg: self.lbl_progress.setText(msg),
+                source_dir=self.txt_sweep_path.text(),
             )
-            if _record_cleanup_undo(undo_ops, self.txt_sweep_path.text()):
+            if _log_cleanup(undo_ops):
                 self.undo_available.emit()
         else:
             success, failed, freed = delete_items(

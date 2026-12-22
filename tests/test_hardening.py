@@ -2,7 +2,6 @@
 
 These tests lock in fixes for:
  - Missing module-level imports (files.py, workers.py, engine.py, etc.)
- - safe_merge_move backup collision handling
  - is_protected() basename + parent-segment matching
  - Ollama URL trailing-slash normalization
  - scan_empty_folders O(n^2) avoidance + symlink handling
@@ -77,31 +76,6 @@ def test_is_protected_basename_match_inside_parent():
     path = os.path.join(tempfile.gettempdir(), 'someproj', '.git', 'config')
     # Create the hierarchy briefly for realism; is_protected doesn't need the file to exist
     assert is_protected(path) is True
-
-
-# ── safe_merge_move backup collision ──────────────────────────────────────────
-
-def test_unique_backup_path_avoids_collision(tmp_path):
-    from unifile.workers import _unique_backup_path
-    target = tmp_path / 'x.txt'
-    target.write_text('orig')
-    bak1 = tmp_path / 'x.txt.bak'
-    bak1.write_text('stale')
-    result = _unique_backup_path(str(target))
-    assert result != str(bak1)
-    assert not os.path.exists(result)
-
-
-def test_safe_merge_move_skips_same_path(tmp_path):
-    from unifile.workers import safe_merge_move
-    folder = tmp_path / 'dir'
-    folder.mkdir()
-    (folder / 'a.txt').write_text('x')
-    merged, skipped = safe_merge_move(str(folder), str(folder))
-    # Should refuse to merge a directory into itself (would wipe data)
-    assert merged == 0 and skipped == 0
-    # Original content still present
-    assert (folder / 'a.txt').exists()
 
 
 # ── Ollama URL normalization ──────────────────────────────────────────────────

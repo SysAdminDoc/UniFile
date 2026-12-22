@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -322,6 +321,9 @@ def import_rules_bundle(filepath):
 
 # ── Undo / operation log ──────────────────────────────────────────────────────
 _UNDO_MAX_BATCHES = 50
+_UNDO_STACK_LOCK = threading.RLock()  # apply workers write the history from their own threads
+# Folders made and removed along the way belong to a batch, but nobody counts them as operations.
+_IS_OPERATION = "e.operation_json NOT LIKE '{\"type\":\"mkdir\"%' AND e.operation_json NOT LIKE '{\"type\":\"rmdir\"%'"
 
 
 def _operation_log_path(db_path=None) -> str:
@@ -336,66 +338,73 @@ def _operation_log_path(db_path=None) -> str:
     return _OPERATION_LOG_DB
 
 
-def _migrate_legacy_undo_stack(conn) -> None:
-    """Import the pre-SQLite JSON history once into the operation journal."""
+def _migrate_legacy_undo_stack(conn, *, only_missing: bool = False) -> None:
+    """Import the pre-SQLite JSON history once into the operation journal.
+
+    With ``only_missing``, import just the batches that never got an id there.
+    """
     try:
-        row = conn.execute('SELECT COUNT(*) FROM operation_batches').fetchone()
-        if row and row[0] > 0:
+        if not only_missing and conn.execute('SELECT COUNT(*) FROM operation_batches').fetchone()[0]:
             return
-        stack = _load_undo_stack()
-        if not stack:
-            return
-        migrated = []
-        for index, batch in enumerate(stack):
-            if not isinstance(batch, dict):
-                continue
-            operations = batch.get('ops', [])
-            if not isinstance(operations, list):
-                operations = []
-            metadata = {
-                key: value for key, value in batch.items()
-                if key not in {
-                    'timestamp', 'source_dir', 'mode', 'status', 'count',
-                    'ops', 'operation_batch_id',
-                }
-            }
-            batch_status = batch.get('status', 'applied')
-            cursor = conn.execute(
-                'INSERT INTO operation_batches '
-                '(timestamp, source_dir, mode, status, count, metadata_json) '
-                'VALUES (?, ?, ?, ?, ?, ?)',
-                (
-                    batch.get('timestamp', datetime.now().isoformat()),
-                    batch.get('source_dir', ''), batch.get('mode', ''),
-                    batch_status, len(operations),
-                    json.dumps(metadata, default=str, separators=(',', ':')),
+        with _UNDO_STACK_LOCK:
+            stack = _load_undo_stack()
+            wanted = [
+                batch for batch in stack
+                if isinstance(batch, dict)
+                and not (only_missing and batch.get('operation_batch_id') is not None)
+            ]
+            if not wanted:
+                return
+            for batch in wanted:
+                operations = batch.get('ops', [])
+                batch['operation_batch_id'] = _write_operation_batch(
+                    conn, operations if isinstance(operations, list) else [], batch
                 )
-            )
-            batch_id = cursor.lastrowid
-            for position, operation in enumerate(operations):
-                conn.execute(
-                    'INSERT INTO operation_entries '
-                    '(batch_id, position, operation_json, status, created_at, undone_at) '
-                    'VALUES (?, ?, ?, ?, ?, ?)',
-                    (
-                        batch_id, position,
-                        json.dumps(operation, default=str, separators=(',', ':')),
-                        'undone' if batch_status == 'undone' else 'applied',
-                        batch.get('timestamp', datetime.now().isoformat()),
-                        batch.get('timestamp') if batch_status == 'undone' else None,
-                    )
-                )
-            migrated.append((index, batch_id))
-        conn.commit()
-        if migrated:
-            for index, batch_id in migrated:
-                stack[index]['operation_batch_id'] = batch_id
+            conn.commit()
             _save_undo_stack(stack)
     except Exception:
         try:
             conn.rollback()
         except Exception:
             pass
+
+
+def _write_operation_batch(conn, operations: list, batch: dict) -> int:
+    """Insert a batch and its operations. The caller commits."""
+    timestamp = batch.get('timestamp') or datetime.now().isoformat()
+    status = batch.get('status', 'applied')
+    batch_id = conn.execute(
+        'INSERT INTO operation_batches '
+        '(timestamp, source_dir, mode, status, count, metadata_json) '
+        'VALUES (?, ?, ?, ?, ?, ?)',
+        (
+            timestamp, batch.get('source_dir', ''), batch.get('mode', ''),
+            status, len(operations),
+            json.dumps({
+                key: value for key, value in batch.items()
+                if key not in {
+                    'timestamp', 'source_dir', 'mode', 'status', 'count',
+                    'ops', 'operation_batch_id',
+                }
+            }, default=str, separators=(',', ':')),
+        )
+    ).lastrowid
+    undone = status == 'undone'
+    conn.executemany(
+        'INSERT INTO operation_entries '
+        '(batch_id, position, operation_json, status, created_at, undone_at) '
+        'VALUES (?, ?, ?, ?, ?, ?)',
+        [
+            (
+                batch_id, position,
+                json.dumps(operation, default=str, separators=(',', ':')),
+                'undone' if undone else 'applied', timestamp,
+                timestamp if undone else None,
+            )
+            for position, operation in enumerate(operations)
+        ]
+    )
+    return batch_id
 
 
 def _open_operation_log(db_path=None):
@@ -444,35 +453,7 @@ def _insert_operation_batch(operations: list, batch: dict, db_path=None):
     if conn is None:
         return None
     try:
-        cursor = conn.execute(
-            'INSERT INTO operation_batches '
-            '(timestamp, source_dir, mode, status, count, metadata_json) '
-            'VALUES (?, ?, ?, ?, ?, ?)',
-            (
-                batch.get('timestamp', datetime.now().isoformat()),
-                batch.get('source_dir', ''), batch.get('mode', ''),
-                batch.get('status', 'applied'), len(operations),
-                json.dumps({
-                    key: value for key, value in batch.items()
-                    if key not in {
-                        'timestamp', 'source_dir', 'mode', 'status', 'count',
-                        'ops', 'operation_batch_id',
-                    }
-                }, default=str, separators=(',', ':')),
-            )
-        )
-        batch_id = cursor.lastrowid
-        for position, operation in enumerate(operations):
-            conn.execute(
-                'INSERT INTO operation_entries '
-                '(batch_id, position, operation_json, status, created_at) '
-                'VALUES (?, ?, ?, ?, ?)',
-                (
-                    batch_id, position,
-                    json.dumps(operation, default=str, separators=(',', ':')),
-                    'applied', batch.get('timestamp', datetime.now().isoformat()),
-                )
-            )
+        batch_id = _write_operation_batch(conn, operations, batch)
         conn.commit()
         return batch_id
     except Exception:
@@ -488,39 +469,52 @@ def _insert_operation_batch(operations: list, batch: dict, db_path=None):
             pass
 
 
-def load_operation_batches(db_path=None) -> list[dict]:
-    """Return SQLite operation batches with their ordered operation payloads."""
+def load_operation_batches(db_path=None, *, limit=None, batch_ids=None) -> list[dict]:
+    """Return batches, oldest first, with their operations in order.
+
+    ``limit`` keeps only the newest ones. A run that is still going has the status ``running``.
+    """
     conn = _open_operation_log(db_path)
     if conn is None:
         return []
     try:
-        rows = conn.execute(
+        _migrate_legacy_undo_stack(conn, only_missing=True)
+        query = (
             'SELECT batch_id, timestamp, source_dir, mode, status, count, '
-            'metadata_json FROM operation_batches ORDER BY batch_id'
-        ).fetchall()
+            'metadata_json FROM operation_batches WHERE 1'
+        )
+        params: list = []
+        if batch_ids is not None:
+            params = [int(batch_id) for batch_id in batch_ids]
+            query += f" AND batch_id IN ({','.join('?' for _ in params)})"
+        query += ' ORDER BY batch_id DESC'
+        if limit is not None:
+            query += ' LIMIT ?'
+            params.append(int(limit))
         batches = []
-        for row in rows:
+        for row in reversed(conn.execute(query, params).fetchall()):
             try:
                 metadata = json.loads(row[6] or '{}')
-            except (TypeError, ValueError, json.JSONDecodeError):
+            except (TypeError, ValueError):
                 metadata = {}
             batch = {
                 'operation_batch_id': row[0], 'timestamp': row[1],
                 'source_dir': row[2], 'mode': row[3], 'status': row[4],
-                'count': row[5], 'ops': [],
+                'count': row[5], 'ops': [], 'left': 0,  # how many undo hasn't tried yet
             }
             if isinstance(metadata, dict):
                 batch.update(metadata)
             for op_row in conn.execute(
-                'SELECT operation_json FROM operation_entries '
-                'WHERE batch_id=? ORDER BY position', (row[0],)
+                'SELECT e.operation_json, e.status FROM operation_entries e '
+                f'WHERE e.batch_id=? AND {_IS_OPERATION} ORDER BY e.position', (row[0],)
             ):
                 try:
                     operation = json.loads(op_row[0])
-                except (TypeError, ValueError, json.JSONDecodeError):
+                except (TypeError, ValueError):
                     continue
                 if isinstance(operation, dict):
                     batch['ops'].append(operation)
+                    batch['left'] += op_row[1] == 'applied'
             batches.append(batch)
         return batches
     except Exception:
@@ -539,7 +533,8 @@ def operation_log_count(db_path=None) -> int:
         return 0
     try:
         row = conn.execute(
-            "SELECT COUNT(*) FROM operation_entries WHERE status='applied'"
+            "SELECT COUNT(*) FROM operation_entries e JOIN operation_batches b USING (batch_id) "
+            f"WHERE e.status='applied' AND b.status<>'running' AND {_IS_OPERATION}"
         ).fetchone()
         return int(row[0]) if row else 0
     except Exception:
@@ -552,14 +547,19 @@ def operation_log_count(db_path=None) -> int:
 
 
 def iter_operation_log_reverse(limit=None, batch_ids=None, db_path=None):
-    """Yield applied operations newest-first without materializing the journal."""
+    """Yield applied operations newest-first without materializing the journal.
+
+    ``limit`` counts files. The folders made or removed for them come along on top.
+    Naming the batches also brings back files an earlier undo couldn't find.
+    """
     if limit is not None and int(limit) <= 0:
         return
     conn = _open_operation_log(db_path)
     if conn is None:
         return
     try:
-        clauses = ["e.status='applied'"]
+        clauses = ["e.status='applied'" if batch_ids is None else "e.status IN ('applied', 'skipped')",
+                   "b.status NOT IN ('running', 'undone')"]
         params = []
         if batch_ids is not None:
             ids = [int(batch_id) for batch_id in batch_ids]
@@ -570,19 +570,24 @@ def iter_operation_log_reverse(limit=None, batch_ids=None, db_path=None):
             params.extend(ids)
         query = (
             'SELECT e.entry_id, e.batch_id, e.position, e.operation_json, '
-            'e.created_at FROM operation_entries e WHERE '
+            'e.created_at FROM operation_entries e '
+            'JOIN operation_batches b USING (batch_id) WHERE '
             + ' AND '.join(clauses)
             + ' ORDER BY e.entry_id DESC'
         )
-        if limit is not None:
-            query += ' LIMIT ?'
-            params.append(int(limit))
+        left = None if limit is None else int(limit)
         for row in conn.execute(query, params):
             try:
                 operation = json.loads(row[3])
             except (TypeError, ValueError, json.JSONDecodeError):
                 continue
             if isinstance(operation, dict):
+                kind = operation.get('type')
+                if left is not None:
+                    if left == 0 and kind != 'mkdir':
+                        return
+                    if kind not in {'mkdir', 'rmdir'}:
+                        left -= 1
                 yield {
                     'entry_id': row[0], 'batch_id': row[1],
                     'position': row[2], 'timestamp': row[4],
@@ -618,26 +623,32 @@ def _sync_legacy_undo_status(batch_ids, db_path=None):
             pass
     if not statuses:
         return
-    stack = _load_undo_stack()
-    changed = False
-    for batch in stack:
-        batch_id = batch.get('operation_batch_id')
-        if batch_id is not None and int(batch_id) in statuses:
-            status = statuses[int(batch_id)]
-            if batch.get('status') != status:
-                batch['status'] = status
-                changed = True
-    if changed:
-        _save_undo_stack(stack)
+    with _UNDO_STACK_LOCK:
+        stack = _load_undo_stack()
+        changed = False
+        for batch in stack:
+            batch_id = batch.get('operation_batch_id')
+            if batch_id is not None and int(batch_id) in statuses:
+                status = statuses[int(batch_id)]
+                if batch.get('status') != status:
+                    batch['status'] = status
+                    changed = True
+        if changed:
+            _save_undo_stack(stack)
 
 
 def replay_operation_log(limit=None, batch_ids=None, db_path=None) -> dict:
-    """Replay reverse move/rename operations and persist their statuses."""
+    """Undo operations, newest first, and save how each one went.
+
+    ``problems`` holds a sentence for every file that was left where it is.
+    """
+    from unifile.journal import undo_entries
+
     entries = list(iter_operation_log_reverse(
         limit=limit, batch_ids=batch_ids, db_path=db_path
     ))
     result = {
-        'restored': 0, 'skipped': 0, 'errors': 0,
+        'restored': 0, 'skipped': 0, 'errors': 0, 'problems': [], 'operations': [],
         'entries': len(entries), 'batch_ids': sorted({
             entry['batch_id'] for entry in entries
         }),
@@ -647,42 +658,18 @@ def replay_operation_log(limit=None, batch_ids=None, db_path=None) -> dict:
     conn = _open_operation_log(db_path)
     if conn is None:
         result['errors'] = len(entries)
+        result['problems'].append("The undo history couldn't be opened.")
         return result
     try:
-        for entry in entries:
-            operation = entry['operation']
-            src = str(operation.get('src', '') or '')
-            dst = str(operation.get('dst', '') or '')
-            new_status = None
-            try:
-                if not src or not dst:
-                    raise ValueError('operation has no source or destination')
-                if os.path.exists(src):
-                    parent = os.path.dirname(dst)
-                    if parent:
-                        os.makedirs(parent, exist_ok=True)
-                    if os.path.exists(dst):
-                        raise FileExistsError(dst)
-                    shutil.move(src, dst)
-                    result['restored'] += 1
-                    new_status = 'undone'
-                else:
-                    result['skipped'] += 1
-                    new_status = 'skipped'
-            except Exception:
-                result['errors'] += 1
-            if new_status:
-                conn.execute(
-                    'UPDATE operation_entries SET status=?, undone_at=? '
-                    'WHERE entry_id=? AND status=\'applied\'',
-                    (new_status, datetime.now().isoformat(), entry['entry_id'])
-                )
+        undone = undo_entries(conn, entries)
+        for key in ('restored', 'skipped', 'errors', 'problems', 'operations'):
+            result[key] = undone[key]
         for batch_id in result['batch_ids']:
             statuses = [row[0] for row in conn.execute(
-                'SELECT status FROM operation_entries WHERE batch_id=?',
+                f'SELECT e.status FROM operation_entries e WHERE e.batch_id=? AND {_IS_OPERATION}',
                 (batch_id,)
             )]
-            if statuses and all(status in {'undone', 'skipped'} for status in statuses):
+            if all(status == 'undone' for status in statuses):
                 batch_status = 'undone'
             elif any(status in {'undone', 'skipped'} for status in statuses):
                 batch_status = 'partial'
@@ -693,12 +680,13 @@ def replay_operation_log(limit=None, batch_ids=None, db_path=None) -> dict:
                 (batch_status, batch_id)
             )
         conn.commit()
-    except Exception:
+    except Exception as exc:
         try:
             conn.rollback()
         except Exception:
             pass
         result['errors'] += 1
+        result['problems'].append(f"The undo history couldn't be updated: {exc}")
     finally:
         try:
             conn.close()
@@ -741,7 +729,6 @@ def save_undo_log(operations, **meta):
     so the history UI can show meaningful context for each operation.
     """
     operation_db = meta.pop('operation_db', None)
-    stack = _load_undo_stack()
     batch = {
         'timestamp': datetime.now().isoformat(),
         'ops': operations,
@@ -750,16 +737,20 @@ def save_undo_log(operations, **meta):
     }
     batch.update(meta)
     batch_id = _insert_operation_batch(operations, batch, db_path=operation_db)
-    # Legacy JSON history may have been imported while the SQLite journal was
-    # initialized; reload it so the compatibility mirror keeps those IDs.
-    stack = _load_undo_stack()
     if batch_id is not None:
         batch['operation_batch_id'] = batch_id
-    stack.append(batch)
-    if len(stack) > _UNDO_MAX_BATCHES:
-        stack = stack[-_UNDO_MAX_BATCHES:]
-    _save_undo_stack(stack)
+    _mirror(batch)
     return batch_id
+
+def _mirror(batch: dict):
+    """Add a batch to the JSON copy of the history, which keeps the newest 50."""
+    with _UNDO_STACK_LOCK:
+        _save_undo_stack([*_load_undo_stack(), batch][-_UNDO_MAX_BATCHES:])
+
+def mirror_batch(batch_id: int):
+    """Copy a batch the journal has just finished into the JSON history."""
+    for batch in load_operation_batches(batch_ids=[batch_id]):
+        _mirror(batch)
 
 def load_undo_log():
     """Flatten all batches for backward compat (returns all ops)."""

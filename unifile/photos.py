@@ -1,16 +1,12 @@
-"""UniFile — Photo library: face detection, geocoding, blur analysis, HEIC conversion."""
+"""UniFile — Photo library: face detection, geocoding, blur analysis."""
 import base64
 import io
 import json
 import os
 from functools import lru_cache
 
-from unifile.bootstrap import HAS_CV2, HAS_FACE_RECOGNITION, HAS_PILLOW, HAS_PILLOW_HEIF, HAS_REVERSE_GEOCODER
+from unifile.bootstrap import HAS_CV2, HAS_FACE_RECOGNITION, HAS_REVERSE_GEOCODER
 
-try:
-    from PIL import Image as _PILImage
-except ImportError:
-    pass
 try:
     import cv2 as _cv2
 except ImportError:
@@ -311,48 +307,5 @@ def _compute_blur_score(filepath: str) -> float:
         return float(_cv2.Laplacian(img, _cv2.CV_64F).var())
     except Exception:
         return -1.0
-
-
-# ── HEIC/WEBP → JPG auto-conversion ─────────────────────────────────────────
-def _convert_image_to_jpg(filepath, quality=95, log_cb=None):
-    """Convert a HEIC/HEIF/WEBP file to JPG in-place. Returns new path or None."""
-    ext = os.path.splitext(filepath)[1].lower()
-    if ext in ('.heic', '.heif'):
-        if not (HAS_PILLOW and HAS_PILLOW_HEIF):
-            return None
-    elif ext == '.webp':
-        if not HAS_PILLOW:
-            return None
-    else:
-        return None
-
-    stem = os.path.splitext(filepath)[0]
-    jpg_path = stem + '.jpg'
-    try:
-        with _PILImage.open(filepath) as img:
-            # Preserve EXIF if present
-            exif_data = img.info.get('exif')
-            rgb = img.convert('RGB')
-            save_kwargs = {'quality': quality}
-            if exif_data:
-                save_kwargs['exif'] = exif_data
-            rgb.save(jpg_path, 'JPEG', **save_kwargs)
-        # Remove original after successful conversion
-        os.remove(filepath)
-        orig_name = os.path.basename(filepath)
-        new_name = os.path.basename(jpg_path)
-        if log_cb:
-            log_cb(f"  [CONVERT] {orig_name} -> {new_name}")
-        return jpg_path
-    except Exception as exc:
-        if log_cb:
-            log_cb(f"  [CONVERT-ERR] {os.path.basename(filepath)}: {exc}")
-        # Clean up partial jpg if it was created
-        if os.path.exists(jpg_path) and os.path.exists(filepath):
-            try:
-                os.remove(jpg_path)
-            except OSError:
-                pass
-        return None
 
 

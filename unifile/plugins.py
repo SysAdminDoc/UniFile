@@ -5,11 +5,12 @@ import json
 import multiprocessing
 import os
 import re
-import shutil
 from typing import Any
 
 from unifile.cloud_storage import iter_local_cloud_files, local_cloud_status
 from unifile.config import _APP_DATA_DIR, _PRESETS_DIR, _PROFILES_DIR, load_json_safe, save_json_safe
+from unifile.fileops import StepError, copy_file
+from unifile.journal import Journal
 from unifile.plugin_manifest import (
     DEFAULT_COMMUNITY_INDEX_URL,
     DEFAULT_RESOURCES,
@@ -970,7 +971,16 @@ def apply_workflow_commands(commands: list[dict], *, tag_library=None,
                             allow_file_ops: bool = False,
                             allowed_roots: list[str] | None = None,
                             allowed_capabilities: set[str] | None = None) -> tuple[list[dict], list[dict]]:
-    """Apply child-process workflow commands with explicit host-side guards."""
+    """Apply child-process workflow commands with explicit host-side guards.
+
+    The files they move or rename go into the undo history as one run.
+    """
+    with Journal('workflow', allowed_roots[0] if allowed_roots else '') as journal:
+        return _run_workflow_commands(
+            commands, journal, tag_library, allow_file_ops, allowed_roots, allowed_capabilities)
+
+
+def _run_workflow_commands(commands, journal, tag_library, allow_file_ops, allowed_roots, allowed_capabilities):
     applied = []
     skipped = []
     for command in commands[:500]:
@@ -1036,17 +1046,17 @@ def apply_workflow_commands(commands: list[dict], *, tag_library=None,
             skipped.append({'command': command, 'reason': 'source missing or destination exists'})
             continue
         try:
-            os.makedirs(os.path.dirname(destination), exist_ok=True)
             if operation == 'file_move' or operation == 'file_rename':
-                shutil.move(source, destination)
+                journal.move(source, destination, exact=True)
             elif operation == 'file_copy':
-                shutil.copy2(source, destination)
+                journal.make_folders(os.path.dirname(destination))
+                copy_file(source, destination)
             else:
                 skipped.append({'command': command, 'reason': 'unsupported file operation'})
                 continue
             applied.append(command)
-        except (OSError, shutil.Error) as exc:
-            skipped.append({'command': command, 'reason': f'{type(exc).__name__}: {exc}'})
+        except StepError as exc:
+            skipped.append({'command': command, 'reason': str(exc)})
     return applied, skipped
 
 

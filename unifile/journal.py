@@ -1,0 +1,832 @@
+"""UniFile -- moves that can be undone.
+
+Every change is written to the undo history before it happens, so a crash never
+leaves a move without a trace. ``Journal`` makes the changes, ``undo_entries``
+takes them back, and ``recover`` works out what an interrupted run really did.
+
+Kinds of entries: ``move`` and ``rename`` (``src`` is where the item is now, ``dst``
+where it was), ``duplicate`` (``dst`` was removed because ``src`` holds the same
+bytes), ``hardlink`` (``dst`` became another name for ``src``), ``recycle`` (``dst`` is
+in the Recycle Bin), ``convert`` (``src`` was made from ``dst``, which is in the Recycle
+Bin), and ``mkdir`` and ``rmdir`` for folders made and removed along the way.
+"""
+from __future__ import annotations
+
+import errno
+import json
+import os
+import re
+import shutil
+import sqlite3
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from unifile import fileops
+from unifile.fileops import (
+    NameTaken,
+    OtherDrive,
+    ProcessLock,
+    StepError,
+    free_name,
+    is_folder,
+    is_link,
+    path_key,
+)
+
+RUNNING = "running"
+_Seen = tuple[tuple[int, int], tuple[int, int]]  # the stamps of two files
+_HOUSEKEEPING = {"mkdir", "rmdir"}
+_TEMP_COPY = re.compile(r"~[0-9a-f]{12}" + re.escape(fileops.TEMP_SUFFIX))
+_DATE_SLACK_NS = 2_000_000_000  # FAT drives round dates to two seconds
+_NOT_WRITTEN = "The undo history couldn't be written, so nothing was changed."
+
+
+@dataclass
+class Merged:
+    """What happened when one folder was merged into another."""
+    moved: int = 0
+    renamed: int = 0
+    identical: int = 0
+
+    def summary(self) -> str:
+        parts = [f"{self.moved} moved"]
+        if self.renamed:
+            parts.append(f"{self.renamed} kept under a new name")
+        if self.identical:
+            parts.append(f"{self.identical} already there")
+        return ", ".join(parts)
+
+
+def _dump(operation: dict) -> str:
+    return json.dumps(operation, default=str, separators=(",", ":"))
+
+
+class Journal:
+    """One undoable run. Use it as a context manager in the thread that does the work.
+
+    Nothing is written until the first change. A run that ends without changes leaves no trace.
+    """
+
+    def __init__(self, mode: str, source_dir: str = "", **meta: Any):
+        self.mode, self.source_dir = mode, source_dir
+        self.batch_id: int | None = None
+        self._meta = meta
+        self._conn: sqlite3.Connection | None = None
+        self._lock: ProcessLock | None = None
+        self._entries: list[dict[str, Any]] = []
+        self._finished: list[int] = []
+        self._position = 0
+
+    def __enter__(self) -> Journal:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @property
+    def ops(self) -> list[dict[str, Any]]:
+        """The changes made so far, without the folders made and removed along the way."""
+        return [entry["operation"] for entry in self._entries
+                if entry["operation"]["type"] not in _HOUSEKEEPING]
+
+    # Writing the history ---------------------------------------------------
+
+    def _open(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        from unifile.cache import _open_operation_log, _operation_log_path
+        conn = _open_operation_log()
+        if conn is None:
+            raise StepError(_NOT_WRITTEN)
+        log_path = _operation_log_path()
+        lock_name = f"{os.path.basename(log_path)}.run-{uuid.uuid4().hex[:12]}"
+        lock = ProcessLock(os.path.join(os.path.dirname(log_path), lock_name))
+        try:
+            lock.acquire()
+            conn.execute("PRAGMA synchronous=FULL")  # a power cut must not lose the record of a move
+            self.batch_id = conn.execute(
+                "INSERT INTO operation_batches (timestamp, source_dir, mode, status, count, metadata_json) "
+                "VALUES (?, ?, ?, ?, 0, ?)",
+                (datetime.now().isoformat(), self.source_dir, self.mode, RUNNING,
+                 _dump({**self._meta, "lock": lock_name}))).lastrowid
+            conn.commit()
+        except (OSError, sqlite3.Error) as exc:
+            conn.close()
+            lock.release(remove=True)
+            raise StepError(_NOT_WRITTEN) from exc
+        self._conn, self._lock = conn, lock
+        self._entries, self._finished, self._position = [], [], 0
+        return conn
+
+    def _write_finished(self, conn: sqlite3.Connection) -> None:
+        conn.executemany("UPDATE operation_entries SET status='applied' WHERE entry_id=? AND status='started'",
+                         [(entry_id,) for entry_id in self._finished])
+
+    def _begin(self, operation: dict[str, Any], entry: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Record what is about to happen. Finished steps are saved in the same write."""
+        conn = self._open()
+        try:
+            self._write_finished(conn)
+            if entry is None:
+                entry_id = conn.execute(
+                    "INSERT INTO operation_entries (batch_id, position, operation_json, status, created_at) "
+                    "VALUES (?, ?, ?, 'started', ?)",
+                    (self.batch_id, self._position, _dump(operation), datetime.now().isoformat())).lastrowid
+                entry = {"entry_id": entry_id, "operation": operation}
+                self._position += 1
+            else:
+                conn.execute("UPDATE operation_entries SET operation_json=?, status='started' WHERE entry_id=?",
+                             (_dump(operation), entry["entry_id"]))
+            conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            raise StepError(_NOT_WRITTEN) from exc
+        self._finished.clear()
+        return entry
+
+    def _done(self, entry: dict[str, Any]) -> None:
+        self._finished.append(entry["entry_id"])
+        self._entries.append(entry)
+
+    def _drop(self, entry: dict[str, Any]) -> None:
+        """Forget a step that didn't happen."""
+        assert self._conn is not None
+        try:
+            self._conn.execute("DELETE FROM operation_entries WHERE entry_id=?", (entry["entry_id"],))
+            self._conn.commit()
+        except sqlite3.Error:
+            self._conn.rollback()  # it stays "started", and recover() will see that nothing moved
+
+    def _describe(self, src: str, target: str, kind: str, info: dict[str, Any]) -> dict[str, Any]:
+        operation = {"type": kind, "src": target, "dst": src, "timestamp": datetime.now().isoformat(),
+                     "category": "", "confidence": "", "status": "Done", **info}
+        if is_folder(src):
+            operation["folder"] = True
+        else:
+            try:
+                stat = os.lstat(src)
+            except OSError as exc:
+                fileops._raise_readable(exc, src)
+            operation.update(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+        return operation
+
+    # Changes ---------------------------------------------------------------
+
+    def make_folders(self, path: str) -> None:
+        missing: list[str] = []
+        while path and not os.path.isdir(path):
+            missing.append(path)
+            parent = os.path.dirname(path)
+            if parent == path:
+                break
+            path = parent
+        for folder in reversed(missing):
+            entry = self._begin({"type": "mkdir", "src": folder, "dst": ""})
+            try:
+                os.mkdir(folder)
+            except FileExistsError:
+                self._drop(entry)
+                if not os.path.isdir(folder):
+                    raise StepError(f"Couldn't create the folder {folder}: a file has that name.") from None
+            except OSError as exc:
+                self._drop(entry)
+                raise StepError(f"Couldn't create the folder {folder}: {exc.strerror or exc}") from exc
+            else:
+                self._done(entry)
+
+    def move(self, src: str, dst: str, *, kind: str = "move", exact: bool = False, **info: Any) -> str:
+        """Move a file or folder and return where it went.
+
+        A taken name gets a number added, or raises NameTaken with ``exact``.
+        """
+        src, dst = os.path.abspath(src), os.path.abspath(dst)
+        if src == dst:
+            return dst
+        whole = is_folder(src) or is_link(src)
+        if is_folder(src) and path_key(dst).startswith(path_key(src) + os.sep):
+            raise StepError("A folder can't be moved into itself.")
+        self.make_folders(os.path.dirname(dst))
+        for _attempt in range(100):
+            target = dst
+            if not exact and not fileops._only_case_differs(src, dst):
+                target = free_name(dst, folder=whole)
+            entry = self._begin(self._describe(src, target, kind, info))
+            try:
+                if whole:
+                    fileops.rename_folder(src, target)
+                else:
+                    fileops.move_file(src, target)
+            except OtherDrive:
+                self._drop(entry)
+                if is_link(src):
+                    raise StepError("A link can't be moved to another drive.") from None
+                self._move_across(src, target, info)
+                return target
+            except NameTaken:
+                self._drop(entry)
+                if exact:
+                    raise
+                continue
+            except StepError:
+                self._drop(entry)
+                raise
+            self._done(entry)
+            return target
+        raise StepError("Other files keep taking that name.")
+
+    def move_again(self, current: str, dst: str) -> str:
+        """Move on something this run already moved. Undo still takes it back to where it started."""
+        entry = next(item for item in reversed(self._entries)
+                     if path_key(item["operation"]["src"]) == path_key(current))
+        before = entry["operation"]
+        self.make_folders(os.path.dirname(dst))
+        for _attempt in range(100):
+            target = free_name(dst)
+            entry["operation"] = {**before, "src": target, "via": before["src"]}
+            self._begin(entry["operation"], entry)
+            try:
+                fileops.move_file(before["src"], target)
+            except StepError as exc:
+                entry["operation"] = before
+                self._begin(before, entry)
+                self._finished.append(entry["entry_id"])
+                if isinstance(exc, NameTaken):
+                    continue
+                raise
+            self._finished.append(entry["entry_id"])
+            return target
+        raise StepError("Other files keep taking that name.")
+
+    def _move_across(self, src: str, dst: str, info: dict[str, Any]) -> None:
+        """Move a folder to another drive one file at a time."""
+        self._refuse_links(src)
+        try:
+            self._pour(src, dst, Merged(), None, info)
+        except OSError as exc:
+            fileops._raise_readable(exc, src)
+
+    @staticmethod
+    def _refuse_links(src: str) -> None:
+        for folder, folders, files in os.walk(src):
+            for name in folders + files:
+                if is_link(os.path.join(folder, name)):
+                    raise StepError(f"{name} is a link, and a link can't be moved to another drive.")
+
+    def place_folder(self, src: str, dst: str, *, log: Callable[[str], None] | None = None,
+                     **info: Any) -> Merged | None:
+        """Move a folder to *dst*, merging when a folder is already there. Returns the merge, if any."""
+        if is_folder(dst) and not fileops._only_case_differs(src, dst):
+            return self.merge(src, dst, log=log, **info)
+        self.move(src, dst, **info)
+        return None
+
+    def merge(self, src: str, dst: str, *, log: Callable[[str], None] | None = None, **info: Any) -> Merged:
+        """Move everything in *src* into *dst*. Nothing in *dst* is replaced.
+
+        A different file with the same name arrives with a number added. An identical one
+        is kept once. Stops at the first problem, so the caller can roll back.
+        """
+        src, dst = os.path.abspath(src), os.path.abspath(dst)
+        result = Merged()
+        try:
+            if path_key(src) == path_key(dst) or (os.path.exists(dst) and os.path.samefile(src, dst)):
+                if log:
+                    log("    Skipped merge: source and destination are the same path")
+                return result
+            if path_key(dst).startswith(path_key(src) + os.sep):
+                raise StepError("A folder can't be moved into itself.")
+            if os.path.isdir(dst) and os.stat(src).st_dev != os.stat(dst).st_dev:
+                self._refuse_links(src)
+            self._pour(src, dst, result, log, info)
+        except OSError as exc:
+            fileops._raise_readable(exc, src)
+        return result
+
+    def _pour(self, src: str, dst: str, result: Merged, log: Callable[[str], None] | None,
+              info: dict[str, Any]) -> None:
+        created = not os.path.lexists(dst)
+        self.make_folders(dst)
+        for name in sorted(os.listdir(src)):
+            source, target = os.path.join(src, name), os.path.join(dst, name)
+            if is_folder(source):
+                if is_folder(target):
+                    self._pour(source, target, result, log, info)
+                    continue
+                if not os.path.lexists(target) and os.stat(source).st_dev != os.stat(dst).st_dev:
+                    self._pour(source, target, result, log, info)
+                    continue
+            elif (seen := self._seen_identical(source, target)) is not None:
+                self._remove_copy(source, target, seen, info)
+                result.identical += 1
+                if log:
+                    log(f"    Already there: {name}")
+                continue
+            placed = self.move(source, target, **info)
+            result.moved += 1
+            if os.path.normcase(placed) != os.path.normcase(target):
+                result.renamed += 1
+                if log:
+                    log(f"    Kept both: {name} is now {os.path.basename(placed)}")
+            elif log:
+                log(f"    Moved: {name}")
+        if created:
+            try:
+                shutil.copystat(src, dst)
+            except OSError:
+                pass  # the folder's own date is nice to keep, not a reason to stop
+        self._remove_empty(src)
+
+    @staticmethod
+    def _seen_identical(source: str, target: str) -> _Seen | None:
+        """Compare two files. Returns how both looked beforehand, or None when they differ."""
+        if is_link(source) or is_link(target) or not os.path.isfile(target) or not os.access(source, os.W_OK):
+            return None  # a write-protected copy isn't ours to remove, so it's kept as well
+        try:
+            seen = fileops.stamp(source), fileops.stamp(target)
+            return seen if fileops.same_content(source, target) else None
+        except OSError:
+            return None  # unreadable, so keep both
+
+    def _remove_copy(self, copy: str, kept: str, seen: _Seen, info: dict[str, Any]) -> None:
+        """Remove *copy*, which held the same bytes as *kept* when both were *seen*. Undo makes it again."""
+        entry = self._begin({**self._describe(copy, kept, "duplicate", info), "kept_mtime_ns": seen[1][1]})
+        try:
+            if (fileops.stamp(copy), fileops.stamp(kept)) != seen:
+                raise StepError(f"{os.path.basename(copy)} changed while it was being compared.")
+            os.remove(copy)
+        except StepError:
+            self._drop(entry)
+            raise
+        except OSError as exc:
+            self._drop(entry)
+            fileops._raise_readable(exc, copy)
+        self._done(entry)
+
+    def hard_link(self, kept: str, copy: str) -> None:
+        """Make *copy* another name for *kept*, so the bytes are stored once.
+
+        The link is made next to the copy and swapped in, so the name never disappears.
+        """
+        kept, copy = os.path.abspath(kept), os.path.abspath(copy)
+        for path in (kept, copy):
+            if is_link(path) or not os.path.isfile(path):
+                raise StepError(f"{os.path.basename(path)} isn't an ordinary file.")
+        try:
+            if os.path.samefile(kept, copy):
+                raise StepError("It's already linked to the file that's kept.")
+            if os.stat(kept).st_dev != os.stat(copy).st_dev:
+                raise StepError("It's on another drive, and a hard link can't cross drives.")
+            if not os.access(copy, os.W_OK):
+                raise StepError("It's read-only, so it was left alone.")
+            seen = fileops.stamp(kept), fileops.stamp(copy)
+            operation = {**self._describe(copy, kept, "hardlink", {}), "kept_mtime_ns": seen[0][1]}
+            if not fileops.same_content(kept, copy):
+                raise StepError("It isn't identical to the file that's kept.")
+        except OSError as exc:
+            fileops._raise_readable(exc, copy)
+        entry = self._begin(operation)
+        temp = fileops.temp_name(os.path.dirname(copy))
+        try:
+            os.link(kept, temp)
+            if not os.path.samefile(kept, temp):
+                raise StepError("The new link doesn't lead to the file that's kept.")
+            if (fileops.stamp(kept), fileops.stamp(copy)) != seen:
+                raise StepError("One of the two changed while they were being compared.")
+            os.replace(temp, copy)
+        except StepError:
+            fileops._discard(temp, kept)
+            self._drop(entry)
+            raise
+        except OSError as exc:
+            fileops._discard(temp, kept)
+            self._drop(entry)
+            if getattr(exc, "winerror", None) == 1142 or exc.errno == errno.EMLINK:
+                raise StepError("The file that's kept already has as many links as the drive allows.") from exc
+            if getattr(exc, "winerror", None) in (1, 50) or exc.errno in (errno.ENOTSUP, errno.EPERM):
+                raise StepError("This drive doesn't support hard links.") from exc
+            fileops._raise_readable(exc, copy)
+        self._done(entry)
+
+    def recycle(self, path: str) -> None:
+        """Send a file to the Recycle Bin. Undo takes it out again."""
+        path = os.path.abspath(path)
+        entry = self._begin(self._describe(path, "", "recycle", {}))
+        try:
+            fileops.recycle(path)
+        except StepError:
+            self._drop(entry)
+            raise
+        self._done(entry)
+
+    def convert(self, original: str, made: str, wanted: str) -> str:
+        """Put *made*, a finished temporary file, at *wanted* and recycle the *original* it came from.
+
+        Returns where it went, which has a number added when *wanted* is taken.
+        """
+        original = os.path.abspath(original)
+        for _attempt in range(100):
+            target = free_name(os.path.abspath(wanted))
+            size, mtime_ns = fileops.stamp(original)
+            operation = {**self._describe(made, target, "convert", {}), "dst": original,
+                         "original_size": size, "original_mtime_ns": mtime_ns}
+            entry = self._begin(operation)
+            try:
+                fileops.move_file(made, target)
+            except NameTaken:
+                self._drop(entry)
+                continue
+            except StepError:
+                self._drop(entry)
+                raise
+            try:
+                fileops.recycle(original)
+            except StepError:
+                fileops._discard(target)
+                self._drop(entry)
+                raise
+            self._done(entry)
+            return target
+        raise StepError("Other files keep taking that name.")
+
+    def _remove_empty(self, folder: str) -> None:
+        try:
+            if os.listdir(folder):
+                return
+            entry = self._begin({"type": "rmdir", "src": "", "dst": folder})
+        except OSError:
+            return
+        try:
+            os.rmdir(folder)
+        except OSError:
+            self._drop(entry)
+        else:
+            self._done(entry)
+
+    # Ending ----------------------------------------------------------------
+
+    def mark(self) -> int:
+        """Return a point that ``roll_back`` can return to."""
+        return len(self._entries)
+
+    def roll_back(self, mark: int = 0) -> list[str]:
+        """Take back everything since *mark*. Returns what couldn't be taken back and why."""
+        entries, conn = self._entries[mark:], self._conn
+        if not entries or conn is None:
+            return []
+        try:
+            self._write_finished(conn)
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+        else:
+            self._finished.clear()
+        result = undo_entries(conn, entries[::-1])
+        back = set(result["undone"])
+        self._entries[mark:] = [entry for entry in entries if entry["entry_id"] not in back]
+        try:
+            conn.executemany("DELETE FROM operation_entries WHERE entry_id=?", [(item,) for item in back])
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+        return result["problems"]
+
+    def close(self) -> None:
+        """End the run and add it to the history."""
+        conn = self._conn
+        if conn is None:
+            return
+        try:
+            self._write_finished(conn)
+            self._finished.clear()
+            known = {entry["entry_id"] for entry in self._entries}
+            # Ctrl+C can land between a change and the note that it's done.
+            self._entries += [entry for entry in _settle(conn, self.batch_id) if entry["entry_id"] not in known]
+            conn.commit()
+            if self._entries and all(entry["operation"]["type"] == "mkdir" for entry in self._entries):
+                self.roll_back()  # nothing went into the new folders, so don't leave them behind
+                conn.executemany("DELETE FROM operation_entries WHERE entry_id=?",
+                                 [(entry["entry_id"],) for entry in self._entries])
+                self._entries.clear()
+            _finish_batch(conn, self.batch_id)
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()  # the next start settles the run from what is on disk
+        finally:
+            self._conn = None
+            conn.close()
+            if self._lock is not None:
+                self._lock.release(remove=True)
+        if self._entries:
+            from unifile.cache import mirror_batch
+            mirror_batch(self.batch_id)
+
+
+def _finish_batch(conn: sqlite3.Connection, batch_id: int | None, **meta: Any) -> int:
+    """Close a batch, or remove it when nothing in it happened. Returns the number of changes."""
+    kinds = [json.loads(row[0]).get("type") for row in conn.execute(
+        "SELECT operation_json FROM operation_entries WHERE batch_id=?", (batch_id,))]
+    if not kinds:
+        conn.execute("DELETE FROM operation_batches WHERE batch_id=?", (batch_id,))
+        return 0
+    count = sum(1 for kind in kinds if kind not in _HOUSEKEEPING) or len(kinds)
+    row = conn.execute("SELECT metadata_json FROM operation_batches WHERE batch_id=?", (batch_id,)).fetchone()
+    metadata = {**json.loads(row[0] or "{}"), **meta}
+    metadata.pop("lock", None)
+    conn.execute("UPDATE operation_batches SET status='applied', count=?, metadata_json=? WHERE batch_id=?",
+                 (count, _dump(metadata), batch_id))
+    return count
+
+
+# Undo ------------------------------------------------------------------------
+
+def _changed(path: str, size: Any, mtime_ns: Any) -> bool:
+    """Return whether a file differs from what was recorded. Old records hold nothing to compare."""
+    if size is None or mtime_ns is None:
+        return False
+    info = os.lstat(path)
+    return info.st_size != int(size) or abs(info.st_mtime_ns - int(mtime_ns)) > _DATE_SLACK_NS
+
+
+def _location(operation: dict[str, Any]) -> str:
+    """Return where a moved item is now. A crash can leave it at the stop before the last one."""
+    current, before = str(operation.get("src") or ""), str(operation.get("via") or "")
+    if before and not os.path.lexists(current) and os.path.lexists(before):
+        return before
+    return current
+
+
+def _undo_one(operation: dict[str, Any]) -> str:
+    """Take back one change and return "undone", or "skipped" when there's nothing there to take back."""
+    kind = operation.get("type", "move")
+    src, dst = _location(operation), str(operation.get("dst") or "")
+    if kind == "mkdir":
+        try:
+            os.rmdir(src)  # only ever succeeds on an empty folder
+        except OSError:
+            return "skipped"
+        return "undone"
+    if kind == "rmdir":
+        fileops.make_folders(dst)
+        return "undone"
+    if kind == "recycle":
+        fileops.restore_recycled(dst, int(operation["size"]))
+        return "undone"
+    if not src or not dst:
+        raise StepError("the history entry has no source or destination.")
+    drive = os.path.splitdrive(os.path.abspath(src))[0]
+    if drive and not os.path.exists(drive + os.sep):
+        raise StepError(f"{drive} isn't connected. Try again when it is.")
+    if kind == "hardlink":
+        _split_link(src, dst, operation)
+        return "undone"
+    if not os.path.lexists(src):
+        return "skipped"
+    if os.path.lexists(dst) and not fileops._only_case_differs(src, dst):
+        raise StepError("another file is in its old place now.")
+    if kind == "duplicate":
+        if not os.path.isfile(src) or _changed(src, operation.get("size"), operation.get("kept_mtime_ns")):
+            raise StepError("the copy that was kept has changed since.")
+        fileops.make_folders(os.path.dirname(dst))
+        fileops.copy_file(src, dst)
+        fileops.make_own(dst, operation["mtime_ns"])
+        return "undone"
+    if not operation.get("folder") and os.path.isfile(src) and _changed(
+            src, operation.get("size"), operation.get("mtime_ns")):
+        raise StepError(f"{os.path.basename(src)} was changed after it was made, so it was kept." if kind == "convert"
+                        else "it was changed after the move, so it was left where it is.")
+    if kind == "convert":
+        fileops.restore_recycled(dst, int(operation["original_size"]))
+        fileops.delete_file(src)
+        return "undone"
+    fileops.make_folders(os.path.dirname(dst))
+    if not is_folder(src) and not is_link(src):
+        fileops.move_file(src, dst)
+        return "undone"
+    try:
+        fileops.rename_folder(src, dst)
+    except OtherDrive:
+        _carry_back(src, dst)
+    return "undone"
+
+
+def _split_link(kept: str, link: str, operation: dict[str, Any]) -> None:
+    """Turn a hard link back into a file of its own."""
+    if not (os.path.isfile(kept) and os.path.isfile(link) and os.path.samefile(kept, link)):
+        raise StepError("the two files aren't linked any more.")
+    if _changed(kept, operation.get("size"), operation.get("kept_mtime_ns")):
+        raise StepError("it was changed after the two were linked, so both were left as they are.")
+    temp = ""
+    try:
+        temp = fileops._copy_to_temp(link, os.path.dirname(link))
+        fileops.make_own(temp, operation["mtime_ns"])
+        with fileops.unlocked(link, kept):
+            os.replace(temp, link)
+    except OSError as exc:
+        fileops._discard(temp)
+        fileops._raise_readable(exc, link)
+
+
+def _carry_back(src: str, dst: str) -> None:
+    """Move a folder back to another drive. If a file can't go, all of them stay."""
+    moved: list[tuple[str, str]] = []
+    try:
+        for folder, _folders, files in os.walk(src):
+            target = os.path.normpath(os.path.join(dst, os.path.relpath(folder, src)))
+            fileops.make_folders(target)
+            for name in files:
+                fileops.move_file(os.path.join(folder, name), os.path.join(target, name))
+                moved.append((os.path.join(target, name), os.path.join(folder, name)))
+    except StepError:
+        for now, before in reversed(moved):
+            fileops.move_file(now, before)
+        _remove_empty_tree(dst)
+        raise
+    _remove_empty_tree(src)
+
+
+def _remove_empty_tree(root: str) -> None:
+    for folder, _folders, _files in os.walk(root, topdown=False):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass  # something is still in there
+
+
+def undo_entries(conn: sqlite3.Connection, entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Take back *entries*, newest first, and save each one's status as it's done.
+
+    A file that isn't where it was put is "skipped". It can be tried again by undoing its run
+    once more, for instance after undoing the newer run that moved it on.
+    """
+    result: dict[str, Any] = {"restored": 0, "skipped": 0, "errors": 0, "problems": [], "undone": [],
+                              "operations": []}
+    waiting = {path_key(_location(entry["operation"])): entry for entry in entries
+               if entry["operation"].get("type", "move") in ("move", "rename")}
+    aside: list[dict[str, Any]] = []
+    made: list[dict[str, Any]] = []  # folders the run made, which can't go until every file has left them
+    for entry in entries:
+        operation = entry["operation"]
+        housekeeping = operation.get("type") in _HOUSEKEEPING
+        if waiting.get(path_key(_location(operation))) is entry:
+            del waiting[path_key(_location(operation))]
+        try:
+            old_place = str(operation.get("dst") or "")
+            blocker = waiting.get(path_key(old_place)) if old_place and os.path.lexists(old_place) else None
+            if blocker is not None:  # two files traded places, so one has to step aside first
+                del waiting[path_key(old_place)]
+                parking = os.path.join(os.path.dirname(old_place), f"~{uuid.uuid4().hex[:12]}.unifile-undo")
+                _relocate(conn, blocker, old_place, parking)
+                waiting[path_key(parking)] = blocker
+                aside.append(blocker)
+            status = _undo_one(operation)
+        except (StepError, OSError) as exc:
+            result["errors"] += 1
+            result["problems"].append(f"{os.path.basename(str(operation.get('dst') or operation.get('src') or '?'))}: "
+                                      f"{exc}")
+            continue
+        if housekeeping and status == "skipped":
+            made.append(entry)
+            continue
+        _set_status(conn, entry, status)
+        if status == "undone":
+            result["undone"].append(entry["entry_id"])
+        if housekeeping:
+            continue
+        if status == "undone":
+            result["restored"] += 1
+            result["operations"].append(operation)
+        else:
+            result["skipped"] += 1
+            result["problems"].append(f"{os.path.basename(str(operation.get('dst')))}: "
+                                      "it isn't where it was put any more.")
+    for entry in made:
+        if _undo_one(entry["operation"]) == "undone" or not os.path.isdir(entry["operation"]["src"]):
+            _set_status(conn, entry, "undone")
+            result["undone"].append(entry["entry_id"])
+    for entry in aside:
+        parked = str(entry["operation"]["src"])
+        if entry["entry_id"] not in result["undone"] and os.path.lexists(parked):
+            try:  # its own undo failed, so give it a proper name again
+                _relocate(conn, entry, parked, free_name(str(entry["operation"]["via"]), folder=is_folder(parked)))
+            except (StepError, OSError):
+                result["problems"].append(f"{parked}: it was set aside here and couldn't be moved on.")
+    return result
+
+
+def _set_status(conn: sqlite3.Connection, entry: dict[str, Any], status: str) -> None:
+    conn.execute("UPDATE operation_entries SET status=?, undone_at=? WHERE entry_id=?",
+                 (status, datetime.now().isoformat(), entry["entry_id"]))
+    conn.commit()
+
+
+def _relocate(conn: sqlite3.Connection, entry: dict[str, Any], now: str, new: str) -> None:
+    """Rename a moved item within its folder and record where it went."""
+    entry["operation"] = {**entry["operation"], "src": new, "via": now}
+    conn.execute("UPDATE operation_entries SET operation_json=? WHERE entry_id=?",
+                 (_dump(entry["operation"]), entry["entry_id"]))
+    conn.commit()
+    (fileops.rename_folder if is_folder(now) else fileops.move_file)(now, new)
+
+
+# Recovery ----------------------------------------------------------------------
+
+def _happened(operation: dict[str, Any]) -> bool:
+    """Work out from the disk whether a step that was started also finished."""
+    kind = operation.get("type", "move")
+    src, dst = str(operation.get("src") or ""), str(operation.get("dst") or "")
+    if kind == "mkdir":
+        return os.path.isdir(src)
+    if not os.path.lexists(dst):  # it left. Where it went may be a drive that's unplugged right now
+        return True
+    if kind == "rmdir":
+        return False
+    if operation.get("via"):
+        return True  # it had already left its first place, and _location() finds it
+    size, mtime_ns = operation.get("size"), operation.get("mtime_ns")
+    if kind == "hardlink":
+        if os.path.exists(src) and os.path.samefile(src, dst):
+            return True
+        _clear_unfinished_copies(os.path.dirname(dst), src)
+        return False
+    if kind == "convert":
+        if _changed(dst, operation.get("original_size"), operation.get("original_mtime_ns")):
+            return True  # another file has the name now
+        if os.path.isfile(src) and not _changed(src, size, mtime_ns):
+            fileops._discard(src)  # the original is still there, so the new file isn't needed
+        return False
+    if kind in ("duplicate", "recycle"):
+        return _changed(dst, size, mtime_ns)
+    if fileops._only_case_differs(src, dst):
+        return os.path.basename(src) in os.listdir(os.path.dirname(src))
+    if operation.get("folder"):
+        return os.path.lexists(src)
+    if not os.path.lexists(src) or _changed(src, size, mtime_ns):
+        _clear_unfinished_copies(os.path.dirname(src), dst)
+        return False
+    if _changed(dst, size, mtime_ns) or not fileops.same_content(src, dst):
+        return True  # another file has the old name now
+    fileops._discard(src)  # a move to another drive ends by removing the original, and that's still there
+    return False
+
+
+def _clear_unfinished_copies(folder: str, original: str) -> None:
+    """Remove what a move between drives left half done. The original is still in place."""
+    try:
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if _TEMP_COPY.fullmatch(name) and os.path.getsize(path) <= os.path.getsize(original):
+                fileops._discard(path)
+    except OSError:
+        pass  # an extra copy does no harm
+
+
+def _settle(conn: sqlite3.Connection, batch_id: int | None) -> list[dict[str, Any]]:
+    """Keep the started steps that turn out to have happened and forget the others. Returns the kept ones."""
+    kept = []
+    for entry_id, payload in conn.execute("SELECT entry_id, operation_json FROM operation_entries "
+                                          "WHERE batch_id=? AND status='started'", (batch_id,)).fetchall():
+        operation = json.loads(payload)
+        if _happened(operation):
+            conn.execute("UPDATE operation_entries SET status='applied' WHERE entry_id=?", (entry_id,))
+            kept.append({"entry_id": entry_id, "operation": operation})
+        else:
+            conn.execute("DELETE FROM operation_entries WHERE entry_id=?", (entry_id,))
+    return kept
+
+
+def recover() -> list[dict[str, Any]]:
+    """Settle runs that were cut off. Returns the ones that had changed something."""
+    from unifile.cache import _open_operation_log, _operation_log_path, mirror_batch
+    conn = _open_operation_log()
+    if conn is None:
+        return []
+    found = []
+    try:
+        rows = conn.execute("SELECT batch_id, timestamp, source_dir, mode, metadata_json FROM operation_batches "
+                            "WHERE status=?", (RUNNING,)).fetchall()
+        for batch_id, timestamp, source_dir, mode, metadata in rows:
+            lock_name = os.path.basename(str(json.loads(metadata or "{}").get("lock") or f"run-{batch_id}"))
+            lock = ProcessLock(os.path.join(os.path.dirname(_operation_log_path()), lock_name))
+            if not lock.acquire():
+                continue  # that run is still going
+            try:
+                status = conn.execute("SELECT status FROM operation_batches WHERE batch_id=?", (batch_id,)).fetchone()
+                if status is None or status[0] != RUNNING:
+                    continue  # it ended by itself a moment ago
+                _settle(conn, batch_id)
+                count = _finish_batch(conn, batch_id, interrupted=True)
+                conn.commit()
+            finally:
+                lock.release(remove=True)
+            if count:
+                mirror_batch(batch_id)
+                found.append({"batch_id": batch_id, "timestamp": timestamp, "source_dir": source_dir,
+                              "mode": mode, "count": count})
+    except sqlite3.Error:
+        conn.rollback()
+    finally:
+        conn.close()
+    return found

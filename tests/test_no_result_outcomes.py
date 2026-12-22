@@ -22,16 +22,18 @@ def test_cleanup_panel_tab_labels():
     assert "broken" in labels[3].lower() or "corrupt" in labels[3].lower()
 
 
-def test_dup_no_result_message_source():
-    """Verify the no-result branch in _on_scan_done constructs a message
-    referencing the scan criteria and file count."""
-    import inspect
-
-    from unifile.dialogs.duplicates import DuplicateFinderDialog
-    src = inspect.getsource(DuplicateFinderDialog._on_scan_done)
-    assert "No duplicates found" in src
-    assert "total_scanned" in src
-    assert "criteria" in src
+def test_dup_no_result_message_names_the_count_and_criteria(qtbot):
+    from unifile.dialogs.duplicates import DuplicatePanel, _DupScanWorker
+    panel = DuplicatePanel()
+    qtbot.addWidget(panel)
+    panel._worker = _DupScanWorker("/fake", {})
+    panel._worker.total_scanned, panel._worker.total_skipped = 12, 3
+    panel.chk_perceptual.setChecked(True)
+    panel._on_scan_done({})
+    text = panel.lbl_status.text()
+    assert "No duplicates found among 12 files" in text
+    assert "3 skipped" in text
+    assert "SHA-256 content hash, perceptual image hash" in text
 
 
 def test_cleanup_no_result_message_source():

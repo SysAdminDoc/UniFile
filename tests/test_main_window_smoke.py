@@ -100,7 +100,7 @@ def test_mixins_in_mro(unifile_window):
 @pytest.mark.slow
 @pytest.mark.parametrize("method_name", [
     "_on_scan", "_scan_aep", "_scan_cat", "_scan_files",      # ScanMixin
-    "_on_undo",                                                # UndoMixin
+    "_show_undo_timeline", "find_unfinished_runs",              # UndoMixin
     "_apply_filter", "_populate_face_filter", "_on_conf_changed",  # FilterMixin
     "_setup_tray", "_tray_show", "_tray_exit",                 # TrayMixin
     "_watch_pause", "_toggle_watch_mode", "_open_watch_history",   # WatchMixin
@@ -141,9 +141,8 @@ def test_empty_state_can_show_and_hide(unifile_window):
 # ── Regression: the undo button exists and responds to the stack shape ────────
 
 @pytest.mark.slow
-def test_undo_button_disabled_when_stack_empty(unifile_window, monkeypatch):
-    """UndoMixin._on_undo should no-op when _load_undo_stack returns []."""
+def test_undo_with_no_history_opens_nothing(unifile_window, history, monkeypatch):
+    """An empty history is only mentioned in the log."""
     from unifile import undo_mixin as um
-    monkeypatch.setattr(um, "_load_undo_stack", lambda: [])
-    # Should not crash, should not open any dialog — returns silently after _log.
-    unifile_window._on_undo()
+    monkeypatch.setattr(um, "UndoTimelineDialog", lambda *_args: pytest.fail("opened an empty history"))
+    unifile_window._show_undo_timeline()

@@ -18,6 +18,10 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["PYTEST_QT_API"] = "pyqt6"
 
 
+# The workers write the undo history themselves, so a test run must never see the real one.
+os.environ["APPDATA"] = _APP_DATA = tempfile.mkdtemp(prefix="unifile-appdata-")
+
+
 def _cleanup_tree(path: str | os.PathLike[str], *, attempts: int = 5) -> str | None:
     """Remove a test-owned tree, returning a diagnostic instead of masking tests."""
     last_error = ""
@@ -66,6 +70,7 @@ def pytest_sessionfinish(session, exitstatus):
     if alive_threads:
         diagnostics.append("background threads still alive: " + ", ".join(alive_threads))
 
+    _cleanup_tree(_APP_DATA)
     if getattr(session.config, "_unifile_owned_basetemp", False):
         cleanup_error = _cleanup_tree(session.config.option.basetemp)
         if cleanup_error:
@@ -98,6 +103,20 @@ def tmp_dir(tmp_path):
     (tmp_path / "node_modules").mkdir()
     (tmp_path / "node_modules" / "pkg.js").write_text("module.exports={}", encoding="utf-8")
     return tmp_path
+
+
+@pytest.fixture
+def history(tmp_path, monkeypatch):
+    """An empty undo history of its own. Temp folders are on the protected list, so that's off."""
+    from unifile import cache
+
+    folder = tmp_path / "history"
+    folder.mkdir()
+    monkeypatch.setattr(cache, "_UNDO_STACK_FILE", str(folder / "undo_stack.json"))
+    monkeypatch.setattr(cache, "_UNDO_LOG_FILE", str(folder / "undo_log.json"))
+    monkeypatch.setattr(cache, "_OPERATION_LOG_DB", str(folder / "operation_log.sqlite"))
+    monkeypatch.setattr("unifile.workers.is_protected", lambda _path: False)
+    return folder
 
 
 @pytest.fixture

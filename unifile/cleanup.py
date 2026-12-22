@@ -5,7 +5,6 @@ Inspired by Czkawka, DropIt, File Juggler, and Duplicate Cleaner Pro."""
 
 import os
 import re
-import shutil
 import tarfile
 import time
 import zipfile
@@ -15,6 +14,8 @@ from datetime import datetime
 from uuid import uuid4
 
 from unifile.config import _APP_DATA_DIR, is_protected
+from unifile.fileops import StepError
+from unifile.journal import Journal
 
 _SWEEP_SYSTEM_DIRS = frozenset({
     ".git", ".svn", ".hg", "__pycache__", "node_modules",
@@ -820,12 +821,11 @@ def delete_items(items: list[CleanupItem], *, use_trash: bool = True,
 
 
 def quarantine_items(items: list[CleanupItem], *, recovery_dir: str = None,
-                     progress_cb: Callable = None) -> tuple:
+                     progress_cb: Callable = None, source_dir: str = "") -> tuple:
     """Move selected Sweep candidates into a private, undoable quarantine.
 
     Sweep candidates are deliberately moved instead of permanently deleted or
-    sent to the OS recycle bin.  Each successful move is returned as a normal
-    ``move`` undo operation (quarantine path -> original path), so the existing
+    sent to the OS recycle bin.  The moves are recorded as one run, so the
     Undo Timeline can restore a complete sweep, including nested empty folders.
 
     Returns ``(success_count, fail_count, freed_bytes, undo_operations)``.
@@ -846,50 +846,32 @@ def quarantine_items(items: list[CleanupItem], *, recovery_dir: str = None,
     recovery_root = recovery_dir or os.path.join(_APP_DATA_DIR, "cleanup-recovery")
     batch_id = f"sweep-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:10]}"
     batch_dir = os.path.join(recovery_root, batch_id)
-    os.makedirs(batch_dir, exist_ok=True)
 
     success = 0
     failed = 0
     freed = 0
-    undo_ops = []
-    timestamp = datetime.now().isoformat(timespec="seconds")
 
-    for index, item in enumerate(selected, start=1):
-        source = os.path.abspath(item.path)
-        if not os.path.exists(source):
-            failed += 1
-            if progress_cb:
-                progress_cb(f"Skipped (not found): {source}")
-            continue
-        destination = os.path.join(
-            batch_dir,
-            f"{index:04d}_{os.path.basename(os.path.normpath(source))}",
-        )
-        try:
-            shutil.move(source, destination)
-            undo_ops.append({
-                "type": "move",
-                "src": destination,
-                "dst": source,
-                "timestamp": timestamp,
-                "category": item.category,
-                "confidence": "",
-                "status": "Done",
-                "cleanup_recovery": True,
-                "reason": item.reason,
-            })
+    with Journal("cleanup-sweep", source_dir) as journal:
+        for index, item in enumerate(selected, start=1):
+            source = os.path.abspath(item.path)
+            destination = os.path.join(
+                batch_dir,
+                f"{index:04d}_{os.path.basename(os.path.normpath(source))}",
+            )
+            mark = journal.mark()
+            try:
+                if not os.path.lexists(source):
+                    raise StepError("It isn't there any more.")
+                journal.move(source, destination, category=item.category,
+                             cleanup_recovery=True, reason=item.reason)
+            except StepError as exc:
+                failed += 1
+                problems = journal.roll_back(mark)
+                if progress_cb:
+                    progress_cb(f"Failed: {source} ({' '.join([str(exc), *problems])})")
+                continue
             success += 1
             freed += item.size
             if progress_cb:
                 progress_cb(f"Moved to Recovery: {source}")
-        except Exception as exc:
-            failed += 1
-            if progress_cb:
-                progress_cb(f"Failed: {source} ({exc})")
-
-    if not undo_ops:
-        try:
-            os.rmdir(batch_dir)
-        except OSError:
-            pass
-    return success, failed, freed, undo_ops
+    return success, failed, freed, journal.ops

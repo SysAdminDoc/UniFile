@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from unifile.action_plan import (
@@ -101,16 +103,16 @@ def test_apply_action_plan_rolls_back_when_commit_fails(tmp_path, monkeypatch):
         ],
     )
 
-    import unifile.action_plan as module
+    from unifile import fileops
 
-    real_move = module.shutil.move
+    real_move = fileops.move_file
 
-    def fail_second_commit(source_path, destination_path, *args, **kwargs):
+    def fail_second_commit(source_path, destination_path):
         if str(destination_path) == str(second_target):
-            raise OSError("simulated commit failure")
-        return real_move(source_path, destination_path, *args, **kwargs)
+            raise fileops.StepError("simulated commit failure")
+        real_move(source_path, destination_path)
 
-    monkeypatch.setattr(module.shutil, "move", fail_second_commit)
+    monkeypatch.setattr(fileops, "move_file", fail_second_commit)
     result = apply_action_plan(plan, approved=True)
 
     assert result["applied"] == 0
@@ -120,3 +122,33 @@ def test_apply_action_plan_rolls_back_when_commit_fails(tmp_path, monkeypatch):
     assert second.read_text(encoding="utf-8") == "second"
     assert not first_target.exists()
     assert not second_target.exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["first.txt", "second.txt"]
+
+
+def test_files_that_cannot_go_back_stay_in_the_staging_folder(tmp_path, monkeypatch):
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    first.write_text("first", encoding="utf-8")
+    second.write_text("second", encoding="utf-8")
+    plan = build_action_plan(
+        source_root=tmp_path,
+        destination_roots=[tmp_path / "out"],
+        actions=[{"id": path.stem, "source": str(path), "destination": str(tmp_path / "out" / path.name)}
+                 for path in (first, second)],
+    )
+    from unifile import fileops
+
+    real_move = fileops.move_file
+
+    def only_into_staging(source_path, destination_path):
+        if ".unifile-action-plan-" in str(source_path):
+            raise fileops.StepError("simulated failure")
+        real_move(source_path, destination_path)
+
+    monkeypatch.setattr(fileops, "move_file", only_into_staging)
+    result = apply_action_plan(plan, approved=True)
+
+    assert result["applied"] == 0
+    staged = sorted(Path(result["staging_folder"]).iterdir())
+    assert [path.read_text(encoding="utf-8") for path in staged] == ["first", "second"]
+    assert {detail["status"] for detail in result["details"]} == {"not moved back"}
+    assert sorted(detail["location"] for detail in result["details"]) == [str(path) for path in staged]

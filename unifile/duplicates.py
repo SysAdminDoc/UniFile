@@ -266,6 +266,34 @@ def cluster_semantic_embeddings(embeddings: dict[str, list[float]], threshold: f
     ]
 
 
+def physical_files(file_entries: list) -> tuple[list, dict, dict]:
+    """Reduce *file_entries* to one entry for each file that is really on the disk.
+
+    Returns the entries, the other hard-linked names of each, and the size and
+    modified time every path had. A second path to the very same name, such as a
+    folder that is also reachable through a mounted drive, is dropped: deleting
+    that "copy" would delete the only one.
+    """
+    entries, links, stamps = [], {}, {}
+    first_path, names = {}, {}
+    for path, size in file_entries:
+        try:
+            info = os.stat(path)
+        except OSError:
+            entries.append((path, size))
+            continue
+        stamps[path] = (info.st_size, info.st_mtime_ns)
+        identity = (info.st_dev, info.st_ino) if info.st_ino else path
+        real = os.path.normcase(os.path.realpath(path))
+        if identity not in first_path:
+            first_path[identity], names[identity] = path, {real}
+            entries.append((path, info.st_size))  # it may have grown since the folder was read
+        elif info.st_nlink > 1 and real not in names[identity]:
+            names[identity].add(real)
+            links.setdefault(first_path[identity], []).append(path)
+    return entries, links, stamps
+
+
 class ProgressiveDuplicateDetector:
     """Multi-stage duplicate detection pipeline for files.
 
@@ -285,14 +313,17 @@ class ProgressiveDuplicateDetector:
     PHASH_THRESHOLD = 4    # Hamming distance ≤4 = near-duplicate
 
     class DupInfo:
-        __slots__ = ('group_id', 'is_original', 'detail', 'is_perceptual', 'is_semantic')
+        __slots__ = ('group_id', 'is_original', 'detail', 'is_perceptual', 'is_semantic',
+                     'linked_to', 'stamp')
         def __init__(self, group_id=0, is_original=True, detail='',
-                     is_perceptual=False, is_semantic=False):
+                     is_perceptual=False, is_semantic=False, linked_to=''):
             self.group_id = group_id
             self.is_original = is_original
             self.detail = detail
             self.is_perceptual = is_perceptual
             self.is_semantic = is_semantic
+            self.linked_to = linked_to  # another name for this file, which already shares its space
+            self.stamp = None           # size and modified time when it was scanned
 
     AUDIO_SIM_THRESHOLD = 0.85  # 85% fingerprint similarity = duplicate audio
 
@@ -330,9 +361,33 @@ class ProgressiveDuplicateDetector:
         """
         self.dup_map.clear()
         self._group_counter = 0
+        entries, links, stamps = physical_files(file_entries)
+        hidden = len(file_entries) - len(entries) - sum(len(names) for names in links.values())
+        if log_cb and hidden:
+            log_cb(f"  [DEDUP] {hidden} path(s) lead to a file that's already in the list")
+        self._find_duplicates(entries, log_cb, progress_cb)
+        self._add_links(links)
+        for path, info in self.dup_map.items():
+            info.stamp = stamps.get(path)
+        return self.dup_map
 
+    def _add_links(self, links: dict) -> None:
+        """List hard links next to the file they already share their space with."""
+        for first, names in links.items():
+            known = self.dup_map.get(first)
+            if known is None:
+                gid = self._next_group()
+                known = self.dup_map[first] = self.DupInfo(group_id=gid, detail=f"Group {gid}: original")
+            for name in names:
+                self.dup_map[name] = self.DupInfo(
+                    group_id=known.group_id, is_original=False,
+                    detail=f"Group {known.group_id}: already linked to {os.path.basename(first)}",
+                    is_perceptual=known.is_perceptual, is_semantic=known.is_semantic, linked_to=first)
+
+    def _find_duplicates(self, file_entries: list, log_cb=None, progress_cb=None) -> None:
+        """Run every stage and fill ``dup_map``."""
         if len(file_entries) < 2:
-            return self.dup_map
+            return
 
         # ── Stage 1: Group by size ───────────────────────────────────────────
         if log_cb:
@@ -351,7 +406,7 @@ class ProgressiveDuplicateDetector:
                    f"{n_candidates} candidates in {len(candidates)} size groups")
         if not candidates:
             self._run_optional_stages(file_entries, log_cb)
-            return self.dup_map
+            return
 
         # ── Stage 2: Prefix hash (first 64KB) ───────────────────────────────
         if log_cb:
@@ -376,7 +431,7 @@ class ProgressiveDuplicateDetector:
             log_cb(f"  [DEDUP] Stage 2: {n_prefix} files share prefix hashes")
         if not prefix_groups:
             self._run_optional_stages(file_entries, log_cb)
-            return self.dup_map
+            return
 
         # ── Stage 3: Suffix hash (last 64KB) ────────────────────────────────
         if log_cb:
@@ -402,7 +457,7 @@ class ProgressiveDuplicateDetector:
             log_cb(f"  [DEDUP] Stage 3: {n_suffix} files share prefix+suffix hashes")
         if not suffix_groups:
             self._run_optional_stages(file_entries, log_cb)
-            return self.dup_map
+            return
 
         # ── Stage 4: Full content hash ───────────────────────────────────────
         if log_cb:
@@ -448,8 +503,6 @@ class ProgressiveDuplicateDetector:
                    f"{total_dup_files} duplicate files")
 
         self._run_optional_stages(file_entries, log_cb)
-
-        return self.dup_map
 
     def _run_optional_stages(self, file_entries: list, log_cb=None):
         """Run optional visual/audio stages in a stable, non-overwriting order."""

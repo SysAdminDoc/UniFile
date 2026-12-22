@@ -16,7 +16,6 @@ from unifile.dialogs.cloud_remotes import CloudRemotesDialog
 from unifile.dialogs.collections import CollectionBoardDialog
 from unifile.dialogs.duplicates import (
     DuplicateCompareDialog,
-    DuplicateFinderDialog,
     DuplicatePanel,
     _DupScanWorker,
 )
@@ -52,7 +51,6 @@ from unifile.dialogs.tools import (
     PluginManagerDialog,
     RelationshipGraphWidget,
     ScheduleDialog,
-    UndoBatchDialog,
     UndoTimelineDialog,
     WatchHistoryDialog,
 )
@@ -63,9 +61,9 @@ __all__ = [
     'CustomCategoriesDialog', 'DestTreeDialog', 'PCCategoryEditorDialog',
     'TemplateBuilderWidget', '_FileBrowserDialog', 'RuleEditorDialog',
     '_CleanupScanWorker', 'CleanupToolsDialog', 'CleanupPanel',
-    '_DupScanWorker', 'DuplicateFinderDialog', 'DuplicatePanel', 'DuplicateCompareDialog',
+    '_DupScanWorker', 'DuplicatePanel', 'DuplicateCompareDialog',
     'BeforeAfterDialog', 'EventGroupDialog', 'ScheduleDialog',
-    'UndoTimelineDialog', 'UndoBatchDialog', 'PluginManagerDialog',
+    'UndoTimelineDialog', 'PluginManagerDialog',
     'RelationshipGraphWidget', 'WatchHistoryDialog', 'CsvRulesDialog',
     'ThemePickerDialog', 'ProtectedPathsDialog',
     'AIProviderSettingsDialog', 'WhisperSettingsDialog', 'DiskSpaceSettingsDialog',

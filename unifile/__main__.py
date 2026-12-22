@@ -915,7 +915,7 @@ def main():
     parser.add_argument("--auto-apply", action="store_true",
                         help="Automatically apply after scan (for scheduled tasks)")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Simulate apply without moving/renaming files")
+                        help="Simulate apply without moving/renaming files, and print the planned moves")
     parser.add_argument("--output-json", type=str, default=None,
                         help="After scan completes, write a machine-readable "
                              "scan plan to this path (JSON).")
@@ -925,8 +925,9 @@ def main():
 
     subparsers = parser.add_subparsers(dest="subcommand")
 
-    from unifile import cli_folder_rules
+    from unifile import cli_folder_rules, cli_undo
     cli_folder_rules.add_parser(subparsers)
+    cli_undo.add_parser(subparsers)
 
     p_classify = subparsers.add_parser(
         "classify",
@@ -1373,6 +1374,8 @@ def main():
         sys.exit(_cmd_scan(args))
     if args.subcommand == "watch":
         sys.exit(_cmd_watch(args))
+    if args.subcommand == "undo":
+        sys.exit(cli_undo.run(args))
     if args.subcommand == "folder-rules":
         sys.exit(cli_folder_rules.run(args))
     if args.subcommand == "tag":
@@ -1580,7 +1583,9 @@ def main():
     if not (args.tray and window._stay_in_tray()):
         window.show()
     if not os.environ.get("UNIFILE_GUI_SMOKE_EXIT_MS"):  # a test launch must not touch real folders
-        QTimer.singleShot(500, window.start_folder_rules)
+        if not args.dry_run:  # watched folders would start sorting for real
+            QTimer.singleShot(500, window.start_folder_rules)
+        QTimer.singleShot(800, window.find_unfinished_runs)
     QTimer.singleShot(1200, window.start_update_check)
 
     if args.source and os.path.isdir(args.source):
@@ -1639,7 +1644,7 @@ def main():
                     if op_idx == UniFile.OP_FILES:
                         window._apply_files(dry_run=args.dry_run)
                     elif op_idx in (UniFile.OP_CAT, UniFile.OP_SMART):
-                        window._apply_cat()
+                        window._apply_cat(dry_run=args.dry_run)
                     else:
                         window._apply_aep(dry_run=args.dry_run)
                 else:

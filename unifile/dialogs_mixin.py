@@ -263,6 +263,13 @@ class DialogsMixin:
             self.settings.setValue("embed_tags", dlg.chk_tags.isChecked())
             self._log(f"Metadata embedding: auto={dlg.chk_auto.isChecked()}")
 
+    def _open_convert_photos(self):
+        from unifile.dialogs.convert_photos import ConvertPhotosDialog
+        dialog = ConvertPhotosDialog(self.txt_src.text() if hasattr(self, 'txt_src') else "", self)
+        dialog.exec()
+        if dialog.changed:
+            self.btn_undo.setEnabled(True)
+
     def _open_batch_metadata_editor(self):
         """Open the review-first editor for checked scan result files."""
         paths = [

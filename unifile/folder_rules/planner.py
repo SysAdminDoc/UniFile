@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import stat
-import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -14,15 +13,13 @@ from unifile.cloud_storage import is_placeholder_file
 from unifile.config import is_protected
 from unifile.folder_rules.activity import Activity, born, path_key
 from unifile.folder_rules.conditions import rule_matches
-from unifile.folder_rules.facts import FileFacts, is_hidden, split_name
-from unifile.folder_rules.fileops import TEMP_SUFFIX, split_arguments
+from unifile.folder_rules.facts import FileFacts, is_hidden
+from unifile.folder_rules.fileops import split_arguments
 from unifile.folder_rules.model import Problem, folder_problem, rule_fingerprint, set_problems, tag_problems
 from unifile.folder_rules.tokens import Expander, MissingValue, fill_counter, has_counter
 from unifile.ignore import IgnoreFilter
+from unifile.walker import is_unfinished
 
-PARTIAL_EXTS = {"crdownload", "part", "partial", "download", "opdownload", "!ut", "aria2", "bc!"}
-TEMP_EXTS = {"tmp", "temp"}  # browsers start downloads with these, but old ones are only clutter
-TEMP_SECONDS = 3600
 MAX_PATH = 259
 _CONTENT_FIELDS = {"content", "taken", "artist", "album", "title", "genre", "camera", "author", "width", "height",
                    "duration", "pages"}
@@ -77,12 +74,6 @@ def _is_link(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) in _LINK_TAGS
 
 
-def _is_unfinished(name: str, info: os.stat_result) -> bool:
-    ext = split_name(name)[1].lower()
-    return (ext in PARTIAL_EXTS or name.startswith("~$") or name.endswith(TEMP_SUFFIX)
-            or ext in TEMP_EXTS and time.time() - info.st_mtime < TEMP_SECONDS)
-
-
 def scan_files(ruleset: dict[str, Any], *, other_roots: Iterable[str] = (),
                cancel: Callable[[], bool] | None = None) -> list[FileEntry]:
     """List the files a rule set may touch.
@@ -122,7 +113,7 @@ def scan_files(ruleset: dict[str, Any], *, other_roots: Iterable[str] = (),
                 if (ruleset["subfolders"] and path_key(path) not in own_rules
                         and not os.path.lexists(os.path.join(path, ".git"))):
                     subfolders.append(path)
-            elif stat.S_ISREG(info.st_mode) and not _is_unfinished(name, info) and not is_placeholder_file(path):
+            elif stat.S_ISREG(info.st_mode) and not is_unfinished(name, info) and not is_placeholder_file(path):
                 found.append((path, info))
         pending.extend(reversed(subfolders))
     return found
