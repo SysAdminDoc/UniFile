@@ -574,10 +574,117 @@ def test_an_empty_mount_point_makes_no_old_file_new(tmp_path, watch, monkeypatch
     (tmp_path / "in").mkdir()
     with monkeypatch.context() as patched:
         patched.setattr(daemon, "_device", -1)
-        assert daemon.poll_once() == []
+        assert [event["status"] for event in daemon.poll_once() + daemon.poll_once()] == ["waiting"]
     (tmp_path / "in").rmdir()
     os.rename(tmp_path / "away", tmp_path / "in")
     assert daemon.run_once() == []
+
+
+def test_files_on_another_drive_in_the_same_place_stay(tmp_path, watch, monkeypatch):
+    root = tmp_path / "in"
+    daemon = watch()
+    os.rename(root, tmp_path / "away")
+    put(root, "theirs.pdf")
+    with monkeypatch.context() as patched:
+        patched.setattr(daemon, "_device", -1)
+        events = daemon.run_once()
+    assert [event["status"] for event in events] == ["waiting"] and "Another drive" in events[0]["reason"]
+    assert (root / "theirs.pdf").exists()
+
+
+def test_a_drive_that_is_back_before_the_last_look_makes_no_old_file_new(tmp_path, watch, monkeypatch):
+    root, away, scandir, real_gone = tmp_path / "in", tmp_path / "away", os.scandir, cli_watch.is_gone
+    put(root, "sub/a.pdf", "sub/b.pdf")
+    daemon, asked = watch(), []
+
+    def pulled_out(path):
+        if os.path.basename(path) == "sub":
+            os.rename(root, away)
+        return scandir(path)
+
+    def gone(path):
+        answer = real_gone(path)
+        asked.append(path)
+        if len(asked) == 2 and away.exists():
+            os.rename(away, root)
+        return answer
+
+    with monkeypatch.context() as patched:
+        patched.setattr(walker.os, "scandir", pulled_out)
+        patched.setattr(cli_watch.WatchDaemon, "_check_drive", lambda _self: None)
+        patched.setattr(cli_watch, "is_gone", gone)
+        assert daemon.poll_once() == []
+    assert daemon.run_once() == []
+
+
+def test_a_folder_nobody_could_read_is_remembered_while_the_drive_is_away(tmp_path, watch, monkeypatch):
+    root, scandir = tmp_path / "in", os.scandir
+    put(root, "sub/a.pdf")
+
+    def shut(path):
+        if os.path.basename(path) == "sub":
+            raise PermissionError(13, "Access is denied")
+        return scandir(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(walker.os, "scandir", shut)
+        daemon = watch()
+        os.rename(root, tmp_path / "away")
+        root.mkdir()
+        with monkeypatch.context() as elsewhere:
+            elsewhere.setattr(daemon, "_device", -1)
+            daemon.poll_once()
+        root.rmdir()
+        os.rename(tmp_path / "away", root)
+    assert daemon.run_once() == []
+
+
+def test_a_file_nobody_could_look_at_when_watching_started_is_old(tmp_path, watch, monkeypatch):
+    lstat = os.lstat
+    put(tmp_path / "in", "sub/a.pdf")
+
+    def denied(path, *args, **options):
+        if os.path.basename(path) == "a.pdf":
+            raise PermissionError(13, "Access is denied")
+        return lstat(path, *args, **options)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(walker.os, "lstat", denied)
+        daemon = watch()
+        assert daemon.run_once() == []
+    assert daemon.run_once() == []
+    put(tmp_path / "in", "sub/new.pdf")
+    assert moved(daemon.run_once()) == ["new.pdf"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="capitals don't matter on Windows")
+def test_old_files_stay_old_when_their_folder_gets_a_capital(tmp_path, watch):
+    root = tmp_path / "in"
+    put(root, "photos/a.pdf")
+    daemon = watch()
+    os.rename(root / "photos", root / "Photos")
+    assert daemon.run_once() == []
+    put(root, "Photos/New.pdf")
+    assert [event["path"] for event in daemon.run_once()] == [str(root / "Photos" / "New.pdf")]
+
+
+def test_a_file_stays_when_its_folder_becomes_a_project_while_others_are_moved(tmp_path, watch, monkeypatch):
+    root, move = tmp_path / "in", cli_watch.WatchDaemon._move
+    daemon = watch()
+    put(root, "a-video.mp4", "site/docs/manual.pdf")
+
+    def slowly(self, item):
+        move(self, item)
+        put(root, "site/package.json")
+
+    monkeypatch.setattr(cli_watch.WatchDaemon, "_move", slowly)
+    events = daemon.run_once()
+    assert moved(events) == ["a-video.mp4"]
+    assert [event["reason"] for event in events if event["action"] == "skipped"] == [
+        "It's in a project or app now: Node project (package.json)"]
+    (root / "site" / "package.json").unlink()
+    monkeypatch.setattr(cli_watch.WatchDaemon, "_move", move)
+    assert moved(daemon.run_once()) == ["manual.pdf"]
 
 
 def test_a_folder_that_can_be_read_later_holds_only_old_files(tmp_path, watch, monkeypatch):
@@ -664,6 +771,30 @@ def test_what_a_protected_link_leads_to_is_protected_too(tmp_path, protect):
     assert config.is_protected(str(tmp_path / "real" / "tax.pdf"))
 
 
+def test_a_protected_link_that_leads_somewhere_else_later(tmp_path, protect, monkeypatch):
+    put(tmp_path, "real/tax.pdf", "other/tax.pdf")
+    link(tmp_path / "real", tmp_path / "docs")
+    protect(tmp_path / "docs")
+    assert config.is_protected(str(tmp_path / "real" / "tax.pdf"))
+    (os.rmdir if os.name == "nt" else os.unlink)(tmp_path / "docs")
+    link(tmp_path / "other", tmp_path / "docs")
+    later = config.time.monotonic() + 60
+    monkeypatch.setattr(config.time, "monotonic", lambda: later)
+    assert config.is_protected(str(tmp_path / "other" / "tax.pdf"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows has short names")
+def test_a_protected_folder_counts_by_its_short_name(tmp_path, protect):
+    folder = tmp_path / "a folder with a long name"
+    put(folder, "tax.pdf")
+    protect(folder)
+    buffer = ctypes.create_unicode_buffer(1000)
+    ctypes.windll.kernel32.GetShortPathNameW(str(folder), buffer, 1000)
+    spellings = [f"{folder}."] + [buffer.value] * ("~" in os.path.basename(buffer.value))
+    for spelling in spellings:
+        assert config.is_protected(spelling) and config.is_protected_itself(spelling), spelling
+
+
 @pytest.mark.skipif(os.name != "nt", reason="only Windows reads one name as another")
 def test_a_name_windows_takes_for_another_one_is_left_alone(tmp_path, protect):
     put(tmp_path, "same.txt", "p/foo/.keep")
@@ -699,6 +830,37 @@ def test_a_folder_with_an_installed_app_anywhere_in_it_is_not_moved(tmp_path, pr
         "fine/notes/x.pdf", "code/web/package.json", "tool/tool.exe", "tool/tool.dll", "tool/setup/unins000.exe")
     assert offered(tmp_path) == [["code", "fine"], ["code", "fine"]]
     assert offered(tmp_path, 1)[0] == ["code/web", "fine/notes"]
+
+
+def test_a_project_file_next_to_an_installed_app_does_not_hide_it(tmp_path, protect):
+    put(tmp_path, "stuff/house.blend", "stuff/Slicer/unins000.exe", "game/UnityPlayer.dll", "game/x/unins000.exe",
+        "site/package.json", "site/node_modules/tool/uninstall.exe")
+    assert offered(tmp_path)[0] == ["site"]
+
+
+def test_a_folder_with_something_unreadable_in_it_is_not_moved(tmp_path, protect, monkeypatch):
+    put(tmp_path, "stuff/App/unins000.exe", "fine/a.pdf")
+    scandir = os.scandir
+
+    def shut(path):
+        if os.path.basename(path) == "App":
+            raise PermissionError(13, "Access is denied")
+        return scandir(path)
+
+    monkeypatch.setattr(walker.os, "scandir", shut)
+    assert walker.stays_put(str(tmp_path / "stuff")) == ("unreadable", "Nobody can tell what's in App")
+    assert walker.stays_put(str(tmp_path / "fine")) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows has names it can list but not open")
+def test_a_folder_windows_cannot_open_keeps_the_one_around_it_in_place(tmp_path, protect):
+    put(tmp_path, "stuff/x.pdf")
+    exact = f"\\\\?\\{tmp_path}\\stuff\\App."
+    os.mkdir(exact)
+    try:
+        assert offered(tmp_path) == [[], []]
+    finally:
+        os.rmdir(exact)
 
 
 @pytest.mark.parametrize("through_a_link", [False, True])

@@ -21,9 +21,9 @@ from unifile.cli_scan import (
     plan_file_action,
 )
 from unifile.config import is_protected
-from unifile.fileops import StepError, is_gone
+from unifile.fileops import StepError, is_gone, path_key
 from unifile.journal import Journal
-from unifile.walker import Skipped, every_file
+from unifile.walker import Skipped, every_file, inside_project
 
 WATCH_SCHEMA_VERSION = "1"
 DEFAULT_SETTLE_SECONDS = 0.5
@@ -33,6 +33,14 @@ DEFAULT_POLL_SECONDS = 0.25
 def _signature(path: Path) -> tuple[int, int]:
     stat = path.stat()
     return stat.st_size, stat.st_mtime_ns
+
+
+def _by_key(files: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
+    return {path_key(path): signature for path, signature in files.items()}
+
+
+class _OtherDrive(OSError):
+    """There's another drive where the watched folder used to be."""
 
 
 class WatchDaemon:
@@ -84,16 +92,19 @@ class WatchDaemon:
             for category in self.categories
         ]
         self._left_alone = Skipped()
+        # Files are told apart by path_key, since a folder can be renamed from "photos" to "Photos".
+        self._paths: dict[str, str] = {}  # how each of them is really written
         self._online: set[str] = set()  # only in the cloud right now
         self._once_downloaded: set[str] = set()  # couldn't be sorted without their content, so they get another go
-        self._away = False
+        self._away = ""  # why the folder can't be watched right now
         self._device = os.stat(source_path).st_dev
-        self._closed: set[str] = set()  # folders that couldn't be read when watching started
+        closed: set[str] = set()
         # What was there all along stays old, also when the reason it was left alone goes away. It's listed
         # first, so that a file arriving in between counts as new.
         self._before: dict[str, tuple[int, int]] = (
-            {} if include_existing else every_file(source_path, self._closed))
-        self._seen = {path: self._before[path] for path in self._snapshot() if path in self._before}
+            {} if include_existing else _by_key(every_file(source_path, closed)))
+        self._closed = {path_key(path) for path in closed}  # what couldn't be read when watching started
+        self._seen = {key: self._before[key] for key in self._snapshot() if key in self._before}
         self._pending: dict[str, dict[str, Any]] = {}
         self._journal = Journal("watch", str(source_path))  # everything one run moves is undone together
         self._stop_event = threading.Event()
@@ -101,13 +112,28 @@ class WatchDaemon:
 
     def _snapshot(self) -> dict[str, tuple[int, int]]:
         walk = _walk(self.source_path, self.destination_roots)
-        files, online = {}, set()
+        files, paths, online = {}, {}, set()
         for found in walk:
-            files[found.path] = (found.info.st_size, found.info.st_mtime_ns)
+            key = path_key(found.path)
+            files[key] = (found.info.st_size, found.info.st_mtime_ns)
+            paths[key] = found.path
             if found.cloud:
-                online.add(found.path)
-        self._left_alone, self._online = walk.skipped, online
+                online.add(key)
+        self._left_alone, self._paths, self._online = walk.skipped, paths, online
         return files
+
+    def _check_drive(self) -> None:
+        """Raise OSError when the watched folder isn't there or belongs to another drive now."""
+        if os.stat(self.source_path).st_dev != self._device:
+            raise _OtherDrive("Another drive is connected there now. Start watching again to sort what's on it.")
+
+    def _surely_gone(self, paths: set[str]) -> set[str]:
+        """Return the *paths* that are gone. A drive with a bad cable can be away while it's asked, so ask twice."""
+        for _ in range(2):
+            paths = {path for path in paths if is_gone(path)}
+            if paths:
+                self._check_drive()
+        return paths
 
     def request_stop(self, *_signal_args) -> None:
         """Request a graceful stop; the run loop flushes settled work."""
@@ -122,19 +148,21 @@ class WatchDaemon:
         """Detect arrivals and process files that have settled."""
         current_time = time.monotonic() if now is None else float(now)
         try:
+            self._check_drive()
             current = self._snapshot()
+            self._check_drive()
             missing = set(self._seen) - set(current)
-            gone = {path for path in missing if is_gone(path)}
-            if os.stat(self.source_path).st_dev != self._device:
-                gone.clear()  # the drive that was mounted here is away, not the files on it
+            gone = self._surely_gone(missing)
+            self._closed -= self._surely_gone(self._closed)
         except OSError as exc:  # a drive that went to sleep or a network that dropped comes back
-            told, self._away = self._away, True
-            return [] if told else [{
+            told, self._away = self._away, (
+                str(exc) if isinstance(exc, _OtherDrive)
+                else f"The folder can't be read right now: {exc.strerror or exc}")
+            return [] if told == self._away else [{
                 "version": WATCH_SCHEMA_VERSION, "timestamp": datetime.now().isoformat(),
-                "path": str(self.source_path), "status": "waiting", "action": "waiting",
-                "reason": f"The folder can't be read right now: {exc.strerror or exc}",
+                "path": str(self.source_path), "status": "waiting", "action": "waiting", "reason": self._away,
             }]
-        self._away = False
+        self._away = ""
 
         for path in missing:
             if path in gone:
@@ -160,6 +188,7 @@ class WatchDaemon:
             if previous != file_signature:
                 if pending is None or tuple(pending["signature"]) != file_signature:
                     self._pending[path] = {
+                        "path": self._paths[path],
                         "signature": file_signature,
                         "stable_since": current_time,
                     }
@@ -176,7 +205,7 @@ class WatchDaemon:
             pending = self._pending.pop(path, None)
             if pending is None:
                 continue
-            event = self._process(Path(path), tuple(pending["signature"]))
+            event = self._process(path, pending)
             if path in self._online:
                 event["cloud_only"] = True
                 if event["action"] == "error" or event["action"] == "classified" and not event["item"]["selected"]:
@@ -185,19 +214,19 @@ class WatchDaemon:
         return events
 
     def _open_closed(self, current: dict[str, tuple[int, int]]) -> None:
-        """Count what's in a folder that can be read at last as old, since nobody knows when it came."""
-        for folder in list(self._closed):
-            if is_gone(folder):
-                self._closed.discard(folder)
-                continue
-            closed: set[str] = set()
-            inside = {path: signature for path, signature in current.items() if path.startswith(folder + os.sep)}
-            self._before = {**inside, **every_file(folder, closed), **self._before}
-            if folder not in closed:
-                self._closed.discard(folder)
+        """Count what can be read at last as old, since nobody knows when it came."""
+        for place in list(self._closed):
+            unread: set[str] = set()
+            inside = {path: signature for path, signature in current.items()
+                      if path == place or path.startswith(place + os.sep)}
+            self._before = {**inside, **_by_key(every_file(place, unread)), **self._before}
+            closed = {path_key(path) for path in unread}
+            if place not in closed:
+                self._closed.discard(place)
                 self._closed |= closed
 
-    def _process(self, path: Path, file_signature: tuple[int, int]) -> dict[str, Any]:
+    def _process(self, key: str, pending: dict[str, Any]) -> dict[str, Any]:
+        path, file_signature = Path(self._paths.get(key, pending["path"])), tuple(pending["signature"])
         event: dict[str, Any] = {
             "version": WATCH_SCHEMA_VERSION,
             "timestamp": datetime.now().isoformat(),
@@ -210,7 +239,8 @@ class WatchDaemon:
                 event.update(status="skipped", action="skipped", reason="file disappeared")
                 return event
             if _signature(path) != file_signature:
-                self._pending[str(path)] = {
+                self._pending[key] = {
+                    "path": str(path),
                     "signature": _signature(path),
                     "stable_since": time.monotonic(),
                 }
@@ -232,6 +262,12 @@ class WatchDaemon:
                 return event
             if not self.apply_rules:
                 event.update(status="pending", action="classified")
+                return event
+            # Moving the files before this one can have taken minutes.
+            project = inside_project(str(path), str(self.source_path))
+            if project:
+                self._seen.pop(key, None)  # new again if that changes
+                event.update(status="skipped", action="skipped", reason=f"It's in a project or app now: {project.why}")
                 return event
             self._move(item)
             event.update(status="done", action="moved")
@@ -263,7 +299,7 @@ class WatchDaemon:
 
     def _defer_unsettled(self) -> list[dict[str, Any]]:
         events = []
-        for path in sorted(self._pending, key=str.casefold):
+        for path in sorted((pending["path"] for pending in self._pending.values()), key=str.casefold):
             events.append({
                 "version": WATCH_SCHEMA_VERSION,
                 "timestamp": datetime.now().isoformat(),

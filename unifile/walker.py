@@ -55,6 +55,8 @@ _PROJECT_ENDINGS = {
     ".vcxproj": "Visual Studio project", ".xcodeproj": "Xcode project", ".uproject": "Unreal project",
     ".blend": "Blender project",
 }
+# Tools fill these by the thousands, and nobody installs an app in one.
+_PROJECT_PARTS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv"}
 _UNINSTALLER = re.compile(r"unins\d{3}|uninst(all(er)?)?")
 _UNINSTALLER_OF = re.compile(r"uninst(?:all(?:er)?)?[ _-]+(.+)")  # "Uninstall Slack"
 # Programs among more of these than program files are stray downloads.
@@ -108,11 +110,24 @@ def find_project(names: Iterable[str]) -> Project | None:
     return None
 
 
+def inside_project(path: str, root: str) -> Project | None:
+    """The project or app the file *path* is in by now, looking no further up than *root*."""
+    allowed = {path_key(project) for project in load_allowed_projects()}
+    folder, top = os.path.dirname(path), path_key(root)
+    while path_key(folder) != top and folder != os.path.dirname(folder):
+        if path_key(folder) not in allowed:
+            project = find_project(os.listdir(folder))
+            if project:
+                return project
+        folder = os.path.dirname(folder)
+    return None
+
+
 def stays_put(path: str) -> tuple[str, str] | None:
     """Why a folder can't be moved as one item, as a reason and its detail, or None.
 
     An installed app stops working when it moves, however deep in the folder it is. Projects may move
-    as a whole, so there's no need to go through one.
+    as a whole, but the folder with the project file can hold an app too.
     """
     if holds_protected(path):
         return "protected", "There's a protected folder in it"
@@ -124,20 +139,28 @@ def stays_put(path: str) -> tuple[str, str] | None:
         try:
             with os.scandir(folder) as listing:
                 entries = list(listing)
-        except OSError:
-            continue
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) and len(folder) < _LONGEST_PATH:
+                continue  # deleted a moment ago
+            return "unreadable", f"Nobody can tell what's in {os.path.relpath(folder, path)}"
         project = None if path_key(folder) in allowed else find_project(entry.name for entry in entries)
         if project and project.installed:
             return "project", project.why + ("" if folder == path else f" in {os.path.relpath(folder, path)}")
         kept = next((entry.name for entry in entries if os.path.normcase(entry.name) in names), None)
         if kept:
             return "protected", f"There's something protected in it ({kept})"
-        if project and not project.unpacked and not names:
-            continue
         for entry in entries:
-            info = entry.stat(follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode) and not leads_elsewhere(info) and not _misread(entry.name):
-                pending.append(os.path.join(folder, entry.name))
+            if entry.name.lower() in _PROJECT_PARTS and not names:
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) or leads_elsewhere(info):
+                continue
+            if _misread(entry.name):
+                return "unreadable", f"Windows can't open {os.path.relpath(os.path.join(folder, entry.name), path)}"
+            pending.append(os.path.join(folder, entry.name))
     return None
 
 
@@ -356,18 +379,25 @@ def every_file(root: str | os.PathLike[str], closed: set[str] | None = None) -> 
     """Size and change time of every file under *root*, also those no scan picks up.
 
     For telling what was there before watching started from what arrives later, whatever becomes of
-    the reason it was left alone. The folders that couldn't be read are added to *closed*.
+    the reason it was left alone. What couldn't be read is added to *closed*. *root* can be a file too.
     """
     found: dict[str, tuple[int, int]] = {}
+    unread = set() if closed is None else closed
     pending = [os.path.normpath(os.fspath(root))]
     while pending:
         folder = pending.pop()
         try:
             with os.scandir(folder) as listing:
                 entries = list(listing)
+        except NotADirectoryError:
+            try:
+                info = os.lstat(folder)
+                found[folder] = (info.st_size, info.st_mtime_ns)
+            except OSError:
+                unread.add(folder)
+            continue
         except OSError:
-            if closed is not None:
-                closed.add(folder)
+            unread.add(folder)
             continue
         for entry in entries:
             path = os.path.join(folder, entry.name)
@@ -375,7 +405,10 @@ def every_file(root: str | os.PathLike[str], closed: set[str] | None = None) -> 
                 continue
             try:
                 info = os.lstat(path)
+            except FileNotFoundError:
+                continue
             except OSError:
+                unread.add(path)
                 continue
             if leads_elsewhere(info):
                 continue

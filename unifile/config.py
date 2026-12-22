@@ -657,7 +657,7 @@ def save_font_size(size: int) -> None:
 
 _PROTECTED_PATHS_FILE = os.path.join(_APP_DATA_DIR, 'protected_paths.json')
 _cached_protected_paths: dict | None = None
-_protection_cache: tuple = (None, set(), set())
+_protection_cache: tuple = (None, set(), set(), 0.0)  # the list, its names and places, until when they're trusted
 _real_folder: tuple = ("", "", 0.0)  # the last folder asked about, where it really is, until when that's trusted
 
 def _default_protected_paths() -> list:
@@ -725,7 +725,9 @@ def save_protected_paths(custom: list, enabled: bool = True, allowed_projects: l
 def _protection_rules(prot: dict) -> tuple[set, set]:
     """Return the protected names and the protected full paths, normalized."""
     global _protection_cache
-    if _protection_cache[0] is not prot:
+    # A drive letter or a link on the list can lead somewhere else by now.
+    if _protection_cache[0] is not prot or time.monotonic() > _protection_cache[3]:
+        began = time.monotonic()
         names, paths = set(), set()
         for entry in prot['system'] + prot['custom']:
             try:
@@ -737,7 +739,9 @@ def _protection_rules(prot: dict) -> tuple[set, set]:
                     names.add(os.path.normcase(entry))
             except (ValueError, TypeError):
                 continue
-        _protection_cache = (prot, names, paths)
+        now = time.monotonic()
+        # A mapped drive whose server is off takes seconds to say so. That mustn't happen all the time.
+        _protection_cache = (prot, names, paths, now + max(3, 100 * (now - began)))
     return _protection_cache[1], _protection_cache[2]
 
 def _is_place(entry: str) -> bool:
@@ -758,10 +762,19 @@ def real_path(path: str) -> str:
         return '\\\\' + real[8:]
     return real[4:] if real.startswith('\\\\?\\') else real
 
+def _long_name(path: str) -> str:
+    """The name Windows shows for something that's asked for by its short one. Empty when there's nothing."""
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(32768)
+    ctypes.windll.kernel32.GetLongPathNameW(os.path.abspath(path), buffer, len(buffer))
+    return os.path.basename(buffer.value)
+
 def _real_place(path: str) -> str:
     """Like real_path, but a link stays the link. A scan asks for every file, so the last folder is kept."""
     global _real_folder
     folder, name = os.path.split(path)
+    if os.name == 'nt' and ('~' in name or name.endswith(('.', ' '))):  # "TAXPAP~1" and "taxes." are other spellings
+        name = _long_name(path) or name
     asked, real, until = _real_folder
     if asked != folder or time.monotonic() > until:
         real = real_path(folder)
