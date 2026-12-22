@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import sys
@@ -39,6 +40,15 @@ def archive_name(version: str) -> str:
 def _write_file(zf: zipfile.ZipFile, source: Path, archive_path: str) -> None:
     """Add a file with a normalized forward-slash archive path."""
     zf.write(source, archive_path.replace("\\", "/"))
+
+
+def write_checksum(archive: Path) -> Path:
+    """Write ``<archive name>.sha256`` beside the archive."""
+    with archive.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    sidecar = archive.with_name(f"{archive.name}.sha256")
+    sidecar.write_text(f"{digest}  {archive.name}\n", encoding="utf-8", newline="\n")
+    return sidecar
 
 
 def build_portable_zip(
@@ -94,10 +104,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         output = build_portable_zip(args.source, args.output, args.version)
+        checksum = write_checksum(output)
     except Exception as exc:
         print(f"portable ZIP build failed: {exc}", file=sys.stderr)
         return 1
     print(f"portable ZIP build passed: {output}")
+    print(f"sha256: {checksum}")
     return 0
 
 

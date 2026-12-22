@@ -7,7 +7,7 @@ name = "unifile-sdk"
 version = "9.3.34"
 description = "PyQt-free UniFile classification, tagging, semantic search, and learning engine"
 readme = { text = "PyQt-free UniFile classification, tagging, semantic search, and learning engine.", content-type = "text/plain" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "SysAdminDoc" }]
 keywords = ["file-organizer", "classification", "tag-library", "semantic-search", "learning"]
@@ -16,12 +16,12 @@ classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-dependencies = ["SQLAlchemy>=2.0"]
+dependencies = ["SQLAlchemy>=2.1.10"]
 
 [project.optional-dependencies]
 docs = ["Sphinx>=7.2,<9"]

@@ -10,9 +10,13 @@ from pathlib import Path
 from unifile.bootstrap import HAS_MAGIC, HAS_RAPIDFUZZ
 
 try:
-    import magic as _magic  # noqa: F401  -- availability probe for content-type detection
+    import magic as _magic
 except ImportError:
     pass
+try:
+    import puremagic as _puremagic
+except ImportError:
+    _puremagic = None
 try:
     from rapidfuzz import fuzz as _rfuzz
 except ImportError:
@@ -20,6 +24,8 @@ except ImportError:
 
 from unifile.config import _APP_DATA_DIR, _PC_SCAN_CACHE_DB
 from unifile.sqlite_policy import connect_sqlite
+
+HAS_CONTENT_DETECTION = HAS_MAGIC or _puremagic is not None
 
 _PC_CATEGORIES_DB = os.path.join(_APP_DATA_DIR, 'pc_categories.json')
 
@@ -368,7 +374,7 @@ _JUNK_PATTERNS = re.compile(
 _JUNK_SUFFIXES = {'.tmp', '.bak', '.swp', '.swo', '.crdownload', '.part', '.partial'}
 
 
-# ── MIME type → category mapping (content-based detection via python-magic) ──
+# ── MIME type → category mapping (content-based detection) ───────────────────
 _MIME_CATEGORY_MAP = {
     # Images
     'image/jpeg': 'Images', 'image/png': 'Images', 'image/gif': 'Images',
@@ -395,6 +401,7 @@ _MIME_CATEGORY_MAP = {
     # Archives
     'application/zip': 'Archives', 'application/x-rar-compressed': 'Archives',
     'application/x-7z-compressed': 'Archives', 'application/gzip': 'Archives',
+    'application/x-gzip': 'Archives', 'application/vnd.rar': 'Archives',
     'application/x-tar': 'Archives', 'application/x-bzip2': 'Archives',
     'application/x-xz': 'Archives', 'application/x-iso9660-image': 'Archives',
     # Code (text types)
@@ -404,7 +411,7 @@ _MIME_CATEGORY_MAP = {
     'text/x-java': 'Code', 'text/x-shellscript': 'Code',
     # Executables
     'application/x-executable': 'Executables', 'application/x-dosexec': 'Executables',
-    'application/x-msi': 'Executables',
+    'application/x-msi': 'Executables', 'application/vnd.microsoft.portable-executable': 'Executables',
     # Fonts
     'font/ttf': 'Fonts', 'font/otf': 'Fonts', 'font/woff': 'Fonts',
     'font/woff2': 'Fonts', 'application/vnd.ms-fontobject': 'Fonts',
@@ -457,12 +464,23 @@ def _extract_filename_date(name: str) -> dict:
     return {}
 
 
+def _content_mime(filepath: str) -> str:
+    """Return the MIME type that the file's own bytes point to, or an empty string."""
+    if HAS_MAGIC:
+        return _magic.from_file(filepath, mime=True) or ''
+    if _puremagic is None:
+        return ''
+    # Below 0.3 a match rests on one or two bytes, which any file can have by chance.
+    return next((match.mime_type for match in _puremagic.magic_file(filepath)
+                 if match.mime_type and match.confidence >= 0.3), '')
+
+
 def _detect_mime_category(filepath: str) -> tuple:
     """Detect file category via MIME type. Returns (category, confidence, method_tag) or (None, 0, '')."""
-    # Try python-magic first (content-based, most reliable)
-    if HAS_MAGIC:
+    # The content is the most reliable sign
+    if HAS_CONTENT_DETECTION:
         try:
-            mime = _magic.from_file(filepath, mime=True)
+            mime = _content_mime(filepath)
             if mime:
                 cat = _MIME_CATEGORY_MAP.get(mime)
                 if cat:

@@ -19,6 +19,14 @@ All notable changes to UniFile will be documented in this file.
 - Every scan says what it left alone and why: links, protected folders, unfinished downloads, Office lock files, projects and apps. `unifile scan` prints it and has it in its `--json` output.
 - `--tray` starts UniFile in the system tray, and Folder Rules has a switch to start it there when you sign in to Windows.
 
+### Changed
+- UniFile needs Python 3.11 or newer when you run it from source. The Windows app brings its own.
+- The libraries that open photos, PDFs, archives and Photoshop files start at newer, fixed versions.
+- The portable ZIP is about half the size, 323 MB instead of 627 MB.
+- The packaged Windows app is under GPL v3 because it contains PyQt6. The source code is still MIT. The ZIP has a `licenses` folder with the license of everything inside it.
+- The ZIP's checksum file has the same name as the ZIP, with `.sha256` at the end.
+- With Docker, only UniFile and the computer it runs on can reach Ollama. Set `OLLAMA_BIND=0.0.0.0` if you want to share it. The Ollama version is fixed too, so it won't change by itself.
+
 ### Fixed
 - Scanning a folder turned its HEIC and WebP photos into JPGs, deleted the originals and overwrote any JPG with the same name. Scans don't change files any more, and the two settings behind it are gone.
 - `--dry-run` really moved folders in the Categorize and Smart Rename modes. It moves nothing in any mode now and prints what would go where. The files stay in the list, so you can still apply them.
@@ -48,6 +56,9 @@ All notable changes to UniFile will be documented in this file.
 - Labels inside cards no longer have a box drawn around each of them.
 - Reading video details and adding the Send To shortcut no longer flash a console window.
 - Exit in the tray menu always closes the app.
+- Place names for photos and movie and show details from file names work in the portable app. Their data files were missing.
+- Cleanup finds broken shortcuts after a normal install. It needed a package that was never installed.
+- Files with an unknown extension are recognized by their content after a normal install on Python 3.12 or newer. That used to need a package nobody was told to install.
 
 ## [v9.3.34] - Roadmap Drain
 

@@ -2,7 +2,7 @@
 
 ![Version](https://img.shields.io/badge/version-9.3.34-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
 ![Status](https://img.shields.io/badge/status-active-success)
 ![AI Powered](https://img.shields.io/badge/AI-Ollama%20LLM-e879f9)
@@ -563,11 +563,16 @@ dry-run, confidence, and limit options as the CLI. Verification is opt-in with
 `{"verify": true}`; ordinary scans do not write the file-health ledger.
 Leave `UNIFILE_ALLOW_UNAUTHENTICATED=0` in shared deployments.
 The container acknowledges its wildcard bind explicitly, but UniFile does not
-terminate TLS; expose it through an HTTPS reverse proxy and do not publish the
-Ollama port beyond the trusted host. API request bodies default to 1 MiB,
+terminate TLS; expose it through an HTTPS reverse proxy. API request bodies default to 1 MiB,
 responses to 2 MiB, and each client to 120 requests per 60 seconds. Set
 `MAX_CONTENT_LENGTH`, `MAX_RESPONSE_BYTES`, `RATE_LIMIT_REQUESTS`, and
 `RATE_LIMIT_WINDOW_SECONDS` to tighten those limits.
+
+Ollama has no login, so only UniFile and the computer running Docker can reach
+it. To let other computers use it too, set `OLLAMA_BIND=0.0.0.0` the same way
+you set `UNIFILE_API_KEY`, then run `docker compose up -d` again. Anyone who can
+reach that computer can then use your models, so only do this on a network you
+trust.
 
 `unifile verify` and the authenticated `/verify` endpoint maintain a
 library-local `.unifile/file_health.json` ledger. The first verification
@@ -647,7 +652,7 @@ approval queue / a CI job):
 
 ## Prerequisites
 
-- **Python 3.10+**
+- **Python 3.11+** (the portable ZIP brings its own)
 - **8 GB RAM** minimum (for Ollama LLM models)
 - **~5 GB disk space** for the default `qwen2.5:7b` model
 - **Internet connection** only when you choose to install dependencies or download AI models
@@ -690,10 +695,11 @@ make release-audit  # artifact-scoped SBOM/license/vulnerability gate for curren
 make release-contract  # synchronized version surfaces + live CLI/API scan contract
 make complexity  # bounded orchestration-module complexity budgets
 make benchmark-search  # reproducible disposable-library search and cancellation benchmark
-make build       # clean PyInstaller build + frozen --version/classify/GUI smoke + SHA-256
+make lock        # refresh requirements-windows.lock, the exact packages in the Windows app (needs uv)
+make build       # build the Windows app in a fresh environment from the lock file, then smoke-test it (needs uv)
 make build-smoke # rerun frozen smoke/checksum against an existing dist/UniFile/UniFile.exe
 python tools/build_msi.py  # build the unsigned per-machine WiX MSI from dist/UniFile
-python tools/build_portable_zip.py  # build UniFile-portable-vX.Y.Z.zip
+python tools/build_portable_zip.py  # build UniFile-portable-vX.Y.Z.zip and its .sha256 file
 make sdk  # build the PyQt-free unifile-sdk wheel under dist/sdk
 ```
 
@@ -741,4 +747,7 @@ desktop UI modules are not part of its public surface.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE) for details.
+UniFile's source code is under the MIT License. See [LICENSE](LICENSE).
+
+The packaged Windows app is under GPL v3, because it contains PyQt6. The ZIP has
+a `licenses` folder with that license and the license of every package inside.

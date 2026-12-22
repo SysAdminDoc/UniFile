@@ -42,11 +42,15 @@ Core + optional dependencies are listed in `requirements.txt` and
 | Pillow  | MIT-CMU |
 | rapidfuzz | MIT |
 | send2trash | BSD-3 |
-| mutagen | GPL-2.0 |
+| mutagen | GPL-2.0-or-later |
 | pypdf   | BSD-3 |
+| puremagic | MIT |
+| pypdfium2 (with PDFium) | BSD-3 / Apache-2.0 |
 | guessit | LGPL-3 |
 
-Note: **PyQt6 is GPL-licensed.** Distributing UniFile as a bundled application
-(PyInstaller exe) inherits that obligation. If you redistribute binaries,
-make source available to end users. UniFile's own source is MIT so this is
-satisfied by keeping the GitHub repository public.
+UniFile's own source code is MIT. **The packaged Windows app is distributed
+under GPL v3**, because it contains PyQt6, which Riverbank offers under GPL v3
+or a commercial license. The ZIP has a `licenses` folder with the GPL v3 text,
+the license of every package inside it and links to their source code. If you
+pass the packaged app on, do it under GPL v3 and keep that folder and the
+source links with it.

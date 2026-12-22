@@ -205,6 +205,23 @@ def test_classifier_pc_item_classifies_pdf(tmp_path):
 
 # ── cleanup.py: broken-file scanner works end-to-end ──────────────────────────
 
+@pytest.mark.parametrize(("head", "expected"), [
+    (b"\x89PNG\r\n\x1a\n" + bytes(64), "Images"),
+    (b"%PDF-1.7\n%text\n", "Documents"),
+    (b"MZ\x90\x00\x03" + bytes(200), "Executables"),
+    (b"\x00\x01\x02\x03" * 50, None),
+])
+def test_a_file_without_a_known_extension_is_recognized_by_its_content(tmp_path, head, expected):
+    files = pytest.importorskip("unifile.files")
+    if not files.HAS_CONTENT_DETECTION:
+        pytest.skip("needs puremagic")
+    path = tmp_path / "file.unknown"
+    path.write_bytes(head)
+    category, _confidence, method = files._detect_mime_category(str(path))
+    assert category == expected
+    assert (method.startswith("mime:")) is bool(expected)
+
+
 def test_scan_broken_files_flags_invalid_jpeg(tmp_path):
     """A file with .jpg extension but no JPEG magic bytes is flagged."""
     from unifile.cleanup import scan_broken_files

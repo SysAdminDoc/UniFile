@@ -3,7 +3,7 @@
 
 PY ?= python
 
-.PHONY: help install dev deps-check test cov lint typecheck docs audit format translations build build-smoke portable sdk release-audit release-contract complexity benchmark-search clean run
+.PHONY: help install dev deps-check test cov lint typecheck docs audit format translations lock build build-smoke portable sdk release-audit release-contract complexity benchmark-search clean run
 
 help:
 	@echo "UniFile developer targets:"
@@ -22,9 +22,10 @@ help:
 	@echo "  complexity    Enforce bounded main-window, worker, and controller module budgets"
 	@echo "  benchmark-search  Measure bounded Tag Library search and cancellation on a disposable fixture"
 	@echo "  format      Auto-fix ruff issues"
-	@echo "  build       Clean, build, smoke-test, and checksum the PyInstaller exe"
+	@echo "  lock        Refresh requirements-windows.lock, the exact packages of the packaged app"
+	@echo "  build       Clean, then build and smoke-test the app in a fresh environment made from the lock file"
 	@echo "  build-smoke Smoke-test dist/UniFile/UniFile.exe and write SHA-256 sidecar"
-	@echo "  portable    Build the self-contained portable ZIP from dist/UniFile"
+	@echo "  portable    Build the self-contained portable ZIP from dist/UniFile, with its SHA-256 file"
 	@echo "  sdk         Build the PyQt-free unifile-sdk wheel"
 	@echo "  run         Launch the GUI"
 	@echo "  clean       Remove build artefacts and caches"
@@ -63,10 +64,11 @@ audit:
 format:
 	$(PY) -m ruff check --fix unifile tests
 
+lock:
+	uv pip compile pyproject.toml --extra full --extra onnx --extra build --python-version 3.12 --python-platform windows --generate-hashes --upgrade --custom-compile-command "make lock" -o requirements-windows.lock
+
 build: clean
-	$(PY) -m pip install pyinstaller
-	$(PY) -m PyInstaller --clean --noconfirm UniFile.spec
-	$(PY) tools/smoke_pyinstaller_build.py
+	$(PY) tools/build_app.py
 
 build-smoke:
 	$(PY) tools/smoke_pyinstaller_build.py

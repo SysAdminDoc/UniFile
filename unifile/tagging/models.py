@@ -5,7 +5,7 @@ from pathlib import Path
 
 try:
     from typing import override
-except ImportError:  # Python 3.10/3.11 compatibility
+except ImportError:  # Python 3.11 compatibility
     try:
         from typing_extensions import override
     except ImportError:

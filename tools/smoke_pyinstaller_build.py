@@ -5,14 +5,25 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EXE = ROOT / "dist" / "UniFile" / ("UniFile.exe" if os.name == "nt" else "UniFile")
 GUI_SMOKE_EXIT_ENV = "UNIFILE_GUI_SMOKE_EXIT_MS"
+GUI_SMOKE_FOLDER_RULES_ENV = "UNIFILE_GUI_SMOKE_FOLDER_RULES"
+# Packages earlier builds picked up from the build machine. Nothing in UniFile uses them.
+LEFTOVERS = (
+    "IPython", "MySQLdb", "asyncpg", "av", "boto3", "botocore", "hypothesis", "imageio_ffmpeg", "llvmlite",
+    "matplotlib", "mypy", "numba", "oracledb", "pandas", "psycopg", "psycopg2", "pymysql", "pyodbc", "pytest",
+    "sklearn",
+)
+FFMPEG_FILE = re.compile(r"ffmpeg|^(avcodec|avformat|avutil|swresample|swscale)\b", re.IGNORECASE)
+NEEDED = ("isbnlib", "puremagic", "pypdfium2", "win32com")
 
 
 def default_executable() -> Path:
@@ -82,11 +93,72 @@ def _extract_json_object(text: str) -> dict:
 
 
 def smoke_gui(exe: Path, *, timeout: int) -> None:
-    env = os.environ.copy()
-    env.setdefault("QT_QPA_PLATFORM", "offscreen")
-    env.setdefault(GUI_SMOKE_EXIT_ENV, "1200")
-    result = _run([str(exe)], timeout=timeout, env=env)
-    _assert_ok("GUI startup smoke", result)
+    with tempfile.TemporaryDirectory(prefix="unifile-smoke-") as temp_dir:
+        picture = Path(temp_dir) / "folder-rules.png"
+        env = os.environ.copy()
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
+        env.setdefault(GUI_SMOKE_EXIT_ENV, "1200")
+        env[GUI_SMOKE_FOLDER_RULES_ENV] = str(picture)
+        result = _run([str(exe)], timeout=timeout, env=env)
+        _assert_ok("GUI startup smoke", result)
+        if not picture.is_file():
+            raise RuntimeError("GUI startup smoke could not open Folder Rules")
+
+
+def smoke_isbn(exe: Path, *, timeout: int) -> None:
+    with tempfile.TemporaryDirectory(prefix="unifile-smoke-") as temp_dir:
+        with zipfile.ZipFile(Path(temp_dir) / "book.epub", "w") as book:
+            book.writestr(
+                "content.opf",
+                '<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>Book</dc:title>'
+                "<dc:identifier>ISBN 0-306-40615-2</dc:identifier></metadata></package>",
+            )
+        result = _run([str(exe), "books", "scan", temp_dir, "--json"], timeout=timeout)
+    _assert_ok("ISBN smoke", result)
+    if "9780306406157" not in result.stdout:
+        raise RuntimeError(f"ISBN smoke did not read the ISBN: {result.stdout!r}")
+
+
+def smoke_scan(exe: Path, *, timeout: int) -> None:
+    with tempfile.TemporaryDirectory(prefix="unifile-smoke-") as temp_dir:
+        (Path(temp_dir) / "invoice.pdf").write_bytes(b"%PDF-1.4\n")
+        (Path(temp_dir) / "song.mp3").write_bytes(b"ID3")
+        (Path(temp_dir) / "picture.unknown").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(64))
+        result = _run([str(exe), "scan", temp_dir, "--json"], timeout=timeout)
+    _assert_ok("scan smoke", result)
+    if "invoice.pdf" not in result.stdout or "song.mp3" not in result.stdout:
+        raise RuntimeError(f"scan smoke did not list the files: {result.stdout!r}")
+    if '"method": "content"' not in result.stdout:
+        raise RuntimeError(f"scan smoke did not recognize a picture by its content: {result.stdout!r}")
+
+
+def bundled_modules(exe: Path) -> set[str]:
+    """Return the names of all modules packed into the executable."""
+    from PyInstaller.archive.readers import CArchiveReader
+
+    return set(CArchiveReader(str(exe)).open_embedded_archive("PYZ.pyz").toc)
+
+
+def check_contents(app_dir: Path, modules: set[str]) -> None:
+    """Refuse leftovers from the build machine, UPX and a missing licenses folder."""
+    problems = []
+    packages = {name.partition(".")[0] for name in modules}
+    problems += [f"{name} is missing" for name in NEEDED if name not in packages]
+    if not (app_dir / "licenses" / "GPL-3.0.txt").is_file():
+        problems.append("the licenses folder is missing")
+    packages.update(path.name.removesuffix(".libs") for path in (app_dir / "_internal").glob("*"))
+    if "torchvision" in packages and not list(app_dir.glob("_internal/torchvision/_C*.pyd")):
+        problems.append("torchvision's native part is missing, so EasyOCR can't load")
+    for path in app_dir.rglob("*"):
+        if path.suffix.lower() in {".exe", ".dll", ".pyd"}:
+            if FFMPEG_FILE.search(path.name):
+                problems.append(f"{path.name} is FFmpeg")
+            with path.open("rb") as handle:
+                if b"UPX0" in handle.read(4096):
+                    problems.append(f"{path.name} is packed with UPX")
+    problems += [f"{name} should not be bundled" for name in LEFTOVERS if name in packages]
+    if problems:
+        raise RuntimeError("bundle contents check failed: " + "; ".join(problems))
 
 
 def write_sha256_sidecar(exe: Path, sidecar: Path | None = None) -> Path:
@@ -115,8 +187,11 @@ def check_qt_binding_isolation() -> None:
 def run_smoke(exe: Path, *, timeout: int, skip_gui: bool = False, checksum: Path | None = None) -> Path:
     if not exe.is_file():
         raise FileNotFoundError(f"frozen executable not found: {exe}")
+    check_contents(exe.parent, bundled_modules(exe))
     smoke_version(exe, timeout=timeout)
     smoke_classify(exe, timeout=timeout)
+    smoke_scan(exe, timeout=timeout)
+    smoke_isbn(exe, timeout=timeout)
     if not skip_gui:
         smoke_gui(exe, timeout=timeout)
     return write_sha256_sidecar(exe, checksum)
@@ -136,7 +211,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         check_qt_binding_isolation()
-        sidecar = run_smoke(args.exe, timeout=args.timeout, skip_gui=args.skip_gui, checksum=args.checksum)
+        with tempfile.TemporaryDirectory(prefix="unifile-smoke-data-") as app_data:
+            os.environ["APPDATA"] = app_data  # keeps the real settings and rules out of the test
+            sidecar = run_smoke(args.exe, timeout=args.timeout, skip_gui=args.skip_gui, checksum=args.checksum)
     except Exception as exc:
         print(f"build smoke failed: {exc}", file=sys.stderr)
         return 1

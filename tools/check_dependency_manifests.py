@@ -9,16 +9,12 @@ from __future__ import annotations
 import ast
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PYPROJECT = ROOT / "pyproject.toml"
@@ -27,17 +23,17 @@ BOOTSTRAP = ROOT / "unifile" / "bootstrap.py"
 EXPECTED_REQUIREMENTS = ["-e .[full,media,ocr,dev]"]
 REQUIRED_DEV = {"pytest", "pytest-qt", "ruff", "pip-audit", "packaging"}
 PARSER_MINIMUMS = {
-    "pillow": "12.2.0",
-    "pillow-heif": "1.4.0",
+    "pillow": "13.0.0",
+    "pillow-heif": "1.9.0",
     "exifread": "3.5.1",
     "mutagen": "1.48.1",
-    "pypdf": "6.14.2",
+    "pypdf": "7.4.2",
     "python-docx": "1.2.0",
     "python-pptx": "1.0.2",
     "openpyxl": "3.1.5",
-    "psd-tools": "1.17.4",
-    "rarfile": "4.2",
-    "py7zr": "1.1.3",
+    "psd-tools": "1.28.0",
+    "rarfile": "4.5",
+    "py7zr": "1.1.4",
     "opencv-python-headless": "4.13.0.92",
     "guessit": "4.0.2",
     "pyyaml": "6.0.3",
@@ -46,14 +42,14 @@ PARSER_MINIMUMS = {
     "pytesseract": "0.3.13",
     "easyocr": "1.7.2",
     "pdfminer-six": "20260107",
-    "pymupdf": "1.28.0",
+    "pypdfium2": "5.12.1",
     "pdf2image": "1.17.0",
     "isbnlib2": "3.11.7",
 }
 REQUIRED_EXTRA_PACKAGES = {
     "full": set(PARSER_MINIMUMS),
     "media": {"mutagen", "pyacoustid", "musicbrainzngs"},
-    "ocr": {"pytesseract", "easyocr", "pdfminer-six", "pymupdf", "pdf2image"},
+    "ocr": {"pytesseract", "easyocr", "pdfminer-six", "pypdfium2", "pdf2image"},
 }
 
 

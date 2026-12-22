@@ -1,26 +1,45 @@
 # -*- mode: python ; coding: utf-8 -*-
+# Run through `make build`, which gives it a fresh environment holding only requirements-windows.lock.
+import os
+import sys
 
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
-_face_data = []
-try:
-    _face_data = collect_data_files('face_recognition_models')
-except Exception:
-    pass
+sys.path.insert(0, os.path.join(SPECPATH, 'tools'))
+from build_portable_zip import project_version
+from bundle_licenses import write_licenses
+from smoke_pyinstaller_build import LEFTOVERS
 
 a = Analysis(
     ['run.py'],
     pathex=[],
     binaries=[],
-    datas=[('unifile', 'unifile')] + _face_data,
-    hiddenimports=['unifile.bootstrap', 'unifile.credentials', 'keyring', 'keyring.backends.Windows', 'unifile.watch_jobs', 'unifile.scheduler', 'unifile.headless', 'unifile.mobile', 'unifile.collaboration', 'unifile.file_health', 'unifile.tagstudio', 'unifile.books', 'isbnlib', 'unifile.config', 'unifile.main_window', 'unifile.tagging.db', 'unifile.tagging.models', 'unifile.tagging.library', 'unifile.dialogs.tag_library', 'unifile.dialogs.media_lookup', 'unifile.dialogs.cleanup', 'unifile.dialogs.duplicates', 'unifile.dialogs.editors', 'unifile.dialogs.settings', 'unifile.dialogs.theme', 'unifile.dialogs.tools', 'unifile.dialogs.advanced_settings', 'unifile.dialogs.settings_hub', 'unifile.dialogs.project_audit', 'unifile.dialogs.file_health', 'unifile.diagnostics', 'unifile.media.providers', 'unifile.nexa_backend', 'unifile.scan_mixin', 'unifile.script', 'unifile.plugin_manifest', 'yaml', 'flask', 'unifile.apply_mixin', 'unifile.theme_mixin', 'unifile.undo_mixin', 'unifile.filter_mixin', 'unifile.tray_mixin', 'unifile.dialogs_mixin', 'unifile.workers', 'unifile.widgets', 'unifile.ui_helpers', 'unifile.classifier', 'unifile.categories', 'unifile.engine', 'unifile.naming', 'unifile.metadata', 'unifile.ollama', 'unifile.photos', 'unifile.files', 'unifile.cache', 'unifile.models', 'unifile.plugins', 'unifile.profiles', 'unifile.cleanup', 'unifile.duplicates', 'unifile.semantic', 'unifile.embedding_backends', 'unifile.clip_duplicates', 'unifile.embedding', 'sqlalchemy.dialects.sqlite'],
+    datas=[
+        ('unifile/translations', 'unifile/translations'),
+        ('icon.ico', '.'),
+        ('icon.png', '.'),
+        # Packages PyInstaller has no hook for.
+        *collect_data_files('babelfish'),
+        *collect_data_files('guessit'),
+        *collect_data_files('puremagic'),
+        *collect_data_files('reverse_geocoder'),
+    ],
+    hiddenimports=[
+        *collect_submodules('unifile'),
+        *collect_submodules('babelfish.converters'),
+        *collect_submodules('isbnlib'),
+        # EasyOCR can't load without it, and PyInstaller's hook only knows its old name.
+        'torchvision._C_stable',
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=['unifile/pyinstaller_runtime.py'],
-    excludes=[],
+    excludes=[*LEFTOVERS, 'tkinter'],
     noarchive=False,
     optimize=0,
 )
+# UniFile only reads pictures with OpenCV, never video.
+a.binaries = [entry for entry in a.binaries if 'videoio_ffmpeg' not in entry[0]]
 pyz = PYZ(a.pure)
 
 exe = EXE(
@@ -32,7 +51,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     icon='icon.ico',
     console=False,
     disable_windowed_traceback=False,
@@ -46,7 +65,11 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
-    upx_exclude=[],
+    upx=False,
     name='UniFile',
+)
+write_licenses(
+    [entry[1] for toc in (a.scripts, a.pure, a.binaries, a.datas) for entry in toc],
+    os.path.join(DISTPATH, 'UniFile'),
+    project_version(),
 )

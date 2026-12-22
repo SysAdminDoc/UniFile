@@ -7,7 +7,7 @@ from collections import Counter
 
 from PyQt6.QtCore import QTimer
 
-from unifile.bootstrap import HAS_MAGIC, HAS_RAPIDFUZZ
+from unifile.bootstrap import HAS_RAPIDFUZZ
 from unifile.cache import compute_file_fingerprint
 from unifile.categories import is_generic_aep
 from unifile.classifier import _SCAN_FILTERS
@@ -15,6 +15,7 @@ from unifile.confidence import AUTO_APPLY, SKIP
 from unifile.config import _LAST_CONFIG_FILE
 from unifile.duplicates import ConflictResolver
 from unifile.engine import CategoryBalancer, RenameTemplateEngine
+from unifile.files import HAS_CONTENT_DETECTION
 from unifile.metadata import MetadataExtractor
 from unifile.models import CategorizeItem, FileItem, RenameItem
 from unifile.naming import _beautify_name, _extract_name_hints, _smart_name
@@ -591,8 +592,8 @@ class ScanMixin:
         self._log(f"PC File Scan: {src}")
         # Log classification capabilities
         signals = ['extension']
-        if HAS_MAGIC:
-            signals.append('content(python-magic)')
+        if HAS_CONTENT_DETECTION:
+            signals.append('content')
         signals.append('filename_patterns')
         if HAS_RAPIDFUZZ:
             signals.append('keyword_fuzzy')
@@ -609,8 +610,8 @@ class ScanMixin:
                          'xlsx': 'openpyxl'}
             hints = [f"{k} ({libs_hint.get(k, '?')})" for k in missing]
             self._log(f"  Missing: {', '.join(hints)} — install for richer metadata")
-        if not HAS_MAGIC:
-            self._log("  Tip: pip install python-magic-bin — enables content-based MIME detection")
+        if not HAS_CONTENT_DETECTION:
+            self._log("  Tip: pip install puremagic (Python 3.12 or newer) to recognize files by their content")
         # Log active rename templates
         tmpl_cats = [c['name'] for c in self._pc_categories if c.get('rename_template')]
         if tmpl_cats:

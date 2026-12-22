@@ -30,7 +30,17 @@ def test_parser_minimums_are_declared_in_relevant_extras():
 
 
 def test_parser_floor_validation_rejects_unbounded_or_old_specs():
-    assert manifests._has_required_floor("Pillow>=12.2.0", "12.2.0")
-    assert manifests._has_required_floor("Pillow==12.2.0", "12.2.0")
-    assert not manifests._has_required_floor("Pillow", "12.2.0")
-    assert not manifests._has_required_floor("Pillow>=11.3.0", "12.2.0")
+    assert manifests._has_required_floor("Pillow>=13.0.0", "13.0.0")
+    assert manifests._has_required_floor("Pillow==13.0.0", "13.0.0")
+    assert not manifests._has_required_floor("Pillow", "13.0.0")
+    assert not manifests._has_required_floor("Pillow>=12.2.0", "13.0.0")
+
+
+def test_no_extra_pulls_in_pymupdf():
+    """PyMuPDF is AGPL and would put its terms on the GPL v3 packaged app."""
+    base, extras = manifests._pyproject_packages()
+    required, optional = manifests._bootstrap_packages()
+    declared = set(base) | set(required) | set(optional)
+    for packages in extras.values():
+        declared |= set(packages)
+    assert "pymupdf" not in declared

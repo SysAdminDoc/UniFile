@@ -1,6 +1,7 @@
 """Regression tests for portable-mode detection and ZIP packaging."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import zipfile
 from pathlib import Path
@@ -36,6 +37,15 @@ def test_portable_zip_contains_marker_payload_and_docs(tmp_path):
     assert "UniFile-portable-v1.2.3/README.md" in names
     assert "UniFile-portable-v1.2.3/LICENSE" in names
     assert all(not name.endswith("UniFile.exe.sha256") for name in names)
+
+
+def test_checksum_file_is_named_after_the_zip(tmp_path):
+    module = _load_module(ROOT / "tools" / "build_portable_zip.py", "build_portable_zip_checksum_test")
+    archive = tmp_path / "UniFile-portable-v1.2.3.zip"
+    archive.write_bytes(b"zip")
+    sidecar = module.write_checksum(archive)
+    assert sidecar.name == "UniFile-portable-v1.2.3.zip.sha256"
+    assert sidecar.read_text(encoding="utf-8") == f"{hashlib.sha256(b'zip').hexdigest()}  {archive.name}\n"
 
 
 def test_portable_zip_rejects_missing_frozen_executable(tmp_path):

@@ -166,16 +166,16 @@ class OcrWorker(QThread):
 
     def _render_pdf_page(self, pdf_path: str, out_png: str) -> bool:
         """Render first page of a PDF to a PNG. Returns True on success."""
-        # PyMuPDF (fitz) — fastest
         try:
-            import fitz  # PyMuPDF
-            doc = fitz.open(pdf_path)
-            if len(doc) == 0:
-                return False
-            pix = doc[0].get_pixmap(dpi=150)
-            from PIL import Image
-            img = Image.frombytes('RGB', [pix.width, pix.height], pix.samples)
-            img.save(out_png)
+            import pypdfium2
+            doc = pypdfium2.PdfDocument(pdf_path)
+            try:
+                if len(doc) == 0:
+                    return False
+                doc.init_forms()  # draws filled-in form fields too
+                doc[0].render(scale=150 / 72).to_pil().save(out_png)
+            finally:
+                doc.close()
             return True
         except Exception:
             pass

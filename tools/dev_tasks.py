@@ -53,13 +53,7 @@ def _audit():
 @task("build")
 def _build():
     _clean()
-    rc = _run(PY, "-m", "pip", "install", "pyinstaller")
-    if rc != 0:
-        return rc
-    rc = _run(PY, "-m", "PyInstaller", "--clean", "--noconfirm", "UniFile.spec")
-    if rc != 0:
-        return rc
-    return _run(PY, "tools/smoke_pyinstaller_build.py")
+    return _run(PY, "tools/build_app.py")
 
 
 @task("build-smoke")

@@ -47,8 +47,8 @@ def _bootstrap():
 
     # Friendly error for source-run users on older Python (pip enforces this via
     # requires-python, but git-clone users don't hit that gate).
-    if sys.version_info < (3, 10):  # noqa: UP036
-        print("Python 3.10+ required"); sys.exit(1)
+    if sys.version_info < (3, 11):  # noqa: UP036
+        print("Python 3.11+ required"); sys.exit(1)
 
     if not auto_install_enabled():
         return
@@ -65,25 +65,24 @@ def _bootstrap():
         'requests-cache': 'requests_cache',
         'pyyaml': 'yaml',
         'pyacoustid': 'acoustid',
-        'pymupdf': 'fitz',
         'pdfminer.six': 'pdfminer',
         'tomli-w': 'tomli_w',
         'isbnlib2': 'isbnlib',
     }
-    required = ['PyQt6>=6.5', 'SQLAlchemy>=2.0', 'keyring>=25.7.0']
+    required = ['PyQt6>=6.5', 'SQLAlchemy>=2.1.10', 'keyring>=25.7.0']
     optional = [
-        'Pillow>=12.2.0', 'piexif>=1.1.3', 'pillow-heif>=1.4.0', 'exifread>=3.5.1',
-        'mutagen>=1.48.1', 'pypdf>=6.14.2', 'python-docx>=1.2.0',
-        'python-pptx>=1.0.2', 'openpyxl>=3.1.5', 'psd-tools>=1.17.4',
-        'rarfile>=4.2', 'py7zr>=1.1.3', 'rapidfuzz>=3.14.5',
+        'Pillow>=13.0.0', 'piexif>=1.1.3', 'pillow-heif>=1.9.0', 'exifread>=3.5.1',
+        'mutagen>=1.48.1', 'pypdf>=7.4.2', 'python-docx>=1.2.0',
+        'python-pptx>=1.0.2', 'openpyxl>=3.1.5', 'psd-tools>=1.28.0',
+        'rarfile>=4.5', 'py7zr>=1.1.4', 'rapidfuzz>=3.14.5',
         'unidecode>=1.4.0', 'reverse_geocoder>=1.5.1',
-        'opencv-python-headless>=4.13.0.92', 'send2trash>=2.1.0',
-        'guessit>=4.0.2', 'requests>=2.34.2', 'requests-cache>=1.3.2',
-        'Flask>=3.1.0',
+        'opencv-python-headless>=4.13.0.92,<5', 'send2trash>=2.2.0',
+        'guessit>=4.0.2', 'requests>=2.34.2', 'requests-cache>=1.4.0',
+        'Flask>=3.1.3',
         'babelfish>=0.6.1', 'pydantic>=2.13.4', 'platformdirs>=4.10.0',
-        'PyYAML>=6.0.3', 'tomli>=2.4.1', 'tomli-w>=1.2.0',
+        'PyYAML>=6.0.3', 'tomli-w>=1.2.0',
         'pyacoustid>=1.3.1', 'musicbrainzngs>=0.7.1', 'pytesseract>=0.3.13',
-        'easyocr>=1.7.2', 'pdfminer.six>=20260107', 'pymupdf>=1.28.0',
+        'easyocr>=1.7.2', 'pdfminer.six>=20260107', 'pypdfium2>=5.12.1',
         'pdf2image>=1.17.0', 'cmake', 'dlib', 'face_recognition', 'nexaai',
         'isbnlib2>=3.11.7',
     ]

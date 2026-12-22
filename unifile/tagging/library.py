@@ -1893,10 +1893,7 @@ class TagLibrary:
         ext = os.path.splitext(filepath)[1].lower()
         if ext == '.toml':
             try:
-                try:
-                    import tomllib
-                except ImportError:
-                    import tomli as tomllib  # type: ignore[no-redef]
+                import tomllib
                 with open(filepath, 'rb') as f:
                     pack = tomllib.load(f)
             except Exception:

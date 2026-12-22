@@ -1661,6 +1661,10 @@ def main():
 
     smoke_exit_ms = os.environ.get("UNIFILE_GUI_SMOKE_EXIT_MS")
     if smoke_exit_ms:
+        rules_picture = os.environ.get("UNIFILE_GUI_SMOKE_FOLDER_RULES")
+        if rules_picture:
+            window._open_folder_rules()
+            window._folder_rules_dialog.grab().save(rules_picture)
         try:
             QTimer.singleShot(max(0, int(smoke_exit_ms)), app.quit)
         except ValueError:
