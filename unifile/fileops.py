@@ -75,6 +75,17 @@ def leads_elsewhere(info: os.stat_result) -> bool:
             or getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1))
 
 
+def is_gone(path: str) -> bool:
+    """Return whether there's certainly nothing at *path*. A place that can't be read doesn't count."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def is_folder(path: str) -> bool:
     return os.path.isdir(path) and not is_link(path)
 

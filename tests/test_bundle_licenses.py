@@ -73,6 +73,14 @@ def test_names_the_parts_inside_packages_and_where_the_source_code_is(bundler, t
     assert "geonames.org" in (folder / "GeoNames-cities.txt").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("name", ["libcrypto-3-x64.dll", "libcrypto.so.3", "libcrypto.3.dylib"])
+def test_openssl_is_named_whatever_its_file_is_called(bundler, tmp_path, name):
+    site = tmp_path / "site"
+    folder = bundler.write_licenses(
+        [_package(site, "PyQt6", "GPL"), str(site / name)], tmp_path / "app", "1.2.3", [str(site)])
+    assert (folder / "OpenSSL-3.txt").is_file()
+
+
 def test_a_bundled_package_without_a_license_stops_the_build(bundler, tmp_path):
     site = tmp_path / "site"
     sources = [_package(site, "PyQt6", "GPL"), _package(site, "Bare", None)]

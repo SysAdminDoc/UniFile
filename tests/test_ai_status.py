@@ -100,9 +100,12 @@ def test_a_running_server_with_the_model_is_ready_without_a_local_ollama(ollama,
     assert MODEL in tip
 
 
-def test_a_model_name_without_a_tag_matches_an_installed_one(ollama):
-    assert look(ollama, "qwen2.5")[0] == "ready"
-    assert look(ollama, "qwen2")[0] == "no_model"
+def test_a_model_name_is_read_the_way_ollama_reads_it(ollama):
+    ollama.models = ["qwen2.5:7b", "llama3:latest", "hf.co/someone/Model:latest"]
+    assert look(ollama, "qwen2.5")[0] == "no_model"  # Ollama looks for qwen2.5:latest and answers 404
+    assert look(ollama, "Qwen2.5:7B")[0] == "ready"
+    assert look(ollama, "llama3")[0] == "ready"
+    assert look(ollama, "hf.co/someone/model")[0] == "ready"
 
 
 def test_a_missing_model_says_how_to_get_it(ollama, installed):
@@ -126,6 +129,20 @@ def test_a_stopped_server_elsewhere_names_its_address(installed, monkeypatch):
     tip = workers.OllamaCheckWorker("http://nas.local:11434", MODEL).look()[2]
     assert "http://nas.local:11434" in tip
     assert "ollama serve" not in tip
+
+
+@pytest.mark.usefixtures("installed")
+def test_an_address_that_makes_no_sense_reads_ai_off():
+    state, _badge, tip = workers.OllamaCheckWorker("http://[::1:11434", MODEL).look()
+    assert state == "off" and "http://[::1:11434" in tip
+
+
+def test_a_server_elsewhere_is_reached_the_way_every_other_request_is(monkeypatch):
+    from unifile import ollama
+
+    monkeypatch.setattr(ollama.socket, "create_connection", lambda *_a, **_k: pytest.fail("went past the proxy"))
+    monkeypatch.setattr(ollama, "request_json", lambda *_a, **_k: {"models": [{"name": MODEL}]})
+    assert ollama.ollama_state("http://gpu-box.example:11434", MODEL) == "ready"
 
 
 def test_another_ai_provider_is_mentioned_when_ollama_is_off(ollama, installed, monkeypatch):

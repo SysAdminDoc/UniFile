@@ -39,3 +39,18 @@ def test_inbox_count_matches_recursive_sync_scope(tmp_path, monkeypatch):
     assert inbox.get_inbox_count() == 0
     inbox.save_inbox_config(str(inbox_dir), enabled=True)
     assert inbox.get_inbox_count() == 2
+
+
+def test_an_inbox_on_a_drive_that_is_away_is_not_called_empty(tmp_path, monkeypatch, qtbot):
+    from unifile.dialogs.inbox_dialog import InboxDialog
+
+    monkeypatch.setattr(inbox, "_INBOX_FILE", str(tmp_path / "inbox.json"))
+    monkeypatch.setattr(inbox, "_APP_DATA_DIR", str(tmp_path / "app"))
+    folder = tmp_path / "capture"
+    inbox.save_inbox_config(str(folder))
+    dialog = InboxDialog()
+    qtbot.addWidget(dialog)
+    assert dialog.lbl_count.text() == "The inbox folder can't be read right now."
+    folder.mkdir()
+    dialog._refresh_count()
+    assert dialog.lbl_count.text() == "Inbox is empty."

@@ -83,11 +83,14 @@ All notable changes to UniFile will be documented in this file.
 - Files with an unknown extension are recognized by their content after a normal install on Python 3.12 or newer. That used to need a package nobody was told to install.
 - Scanning in the Virtual Library always failed. It works now.
 - The preview in the Tag Library shows a thumbnail of a picture and the start of a text file. It only ever showed the file type.
-- One damaged PDF no longer stops the whole book scan.
-- `unifile watch` keeps running when its folder goes away for a moment, such as a drive that's asleep. Everything in it used to count as new once it was back.
-- Convert Photos and the book scan say so when a folder can't be read, instead of finding nothing.
+- One damaged or copy-protected book no longer stops the whole book scan.
+- `unifile watch` keeps running when its folder goes away for a moment, such as a drive that's asleep. Everything in it used to count as new once it was back. It also leaves a new file alone when its folder turns out to be a project.
+- Convert Photos, the book scan and the inbox say so when a folder can't be read, instead of finding nothing.
 - PC Files no longer offers to move a folder that has a protected folder or an installed app in it.
-- Protected folders are also left alone when you get to them through a junction or another name for the same place.
+- Protected folders are also left alone when you get to them through a junction, a mapped drive or another name for the same place.
+- Cleanup listed working shortcuts as broken when their target was on a drive or share that wasn't connected, or had a Greek, Chinese or emoji name. Only shortcuts whose file is certainly gone are listed now, and each one is checked again before it's removed.
+- Windows reads a name with a dot at the end, such as `notes.txt.`, as the name without it. UniFile leaves such files and folders alone now, so one of the two can't be taken for a copy of the other.
+- The AI status said "AI ready" for a model name without a tag, such as `qwen2.5`, when only another version of it was installed. Ollama refuses that name, so the status now says the model is missing.
 - An empty folder that got a file after the scan isn't removed by Cleanup.
 - The archive index downloaded archives that were only in the cloud. It leaves them alone now and indexes them once they're on your PC.
 - An archive that couldn't be read once was never tried again until it changed. Now it's read again on the next scan.

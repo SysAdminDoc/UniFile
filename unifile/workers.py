@@ -11,7 +11,6 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from PyQt6.QtCore import QMutex, QObject, QRunnable, QThread, pyqtSignal
 
@@ -46,7 +45,7 @@ from unifile.categories import (
 )
 from unifile.classifier import tiered_classify
 from unifile.cloud_storage import is_placeholder_file
-from unifile.config import holds_protected, is_protected
+from unifile.config import is_protected
 from unifile.csv_rules import check_csv_rules, preload_csv_rules
 from unifile.duplicates import _PHASH_IMAGE_EXTS, ProgressiveDuplicateDetector
 from unifile.engine import RenameTemplateEngine, RuleEngine, apply_rule_delta
@@ -95,6 +94,7 @@ from unifile.ollama import (
     _ollama_pull_model,
     _ollama_pull_model_streaming,
     _prepare_image_base64,
+    is_local,
     load_ollama_settings,
     normalize_llm_batch_size,
     normalize_vision_batch_size,
@@ -121,7 +121,7 @@ from unifile.raw_photos import (
     family_for_path,
 )
 from unifile.scan_throttle import ScanThrottle
-from unifile.walker import Skipped, Walk, project_at
+from unifile.walker import Skipped, Walk, stays_put
 
 _OLLAMA_PULL_MODEL_COMPAT = _ollama_pull_model
 
@@ -359,14 +359,12 @@ def _collect_scan_folders(root: Path, scan_depth: int = 0,
 
 
 def _whole_folders(paths: list[str], skipped: Skipped) -> list[Path]:
-    """Return the folders that can be moved as one item. An installed app stops working when it moves."""
+    """Return the folders that can be moved as one item."""
     movable = []
     for path in paths:
-        project = project_at(path)
-        if project and project.installed:
-            skipped.add(path, "project", project.why)
-        elif holds_protected(path):
-            skipped.add(path, "protected", "There's a protected folder in it")
+        why_not = stays_put(path)
+        if why_not:
+            skipped.add(path, *why_not)
         else:
             movable.append(Path(path))
     return movable
@@ -1101,7 +1099,7 @@ class OllamaCheckWorker(QThread):
             return state, "AI model missing", (
                 f"Ollama is on, but it doesn't have {self.model}. Download it in Tools > Ollama LLM, "
                 f"or run: ollama pull {self.model}")
-        here = (urlsplit(self.url).hostname or '') in ('localhost', '127.0.0.1', '::1')
+        here = is_local(self.url)
         if here and not _find_ollama_binary():
             tip = "Ollama isn't installed. Get it from ollama.com and start it."
         elif here:

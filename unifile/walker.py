@@ -10,7 +10,14 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 
 from unifile.cloud_storage import is_cloud_only
-from unifile.config import is_protected, is_protected_itself, load_allowed_projects
+from unifile.config import (
+    holds_protected,
+    is_protected,
+    is_protected_itself,
+    load_allowed_projects,
+    own_protected_names,
+    real_path,
+)
 from unifile.fileops import TEMP_SUFFIX, leads_elsewhere, path_key
 from unifile.ignore import IgnoreFilter
 
@@ -76,6 +83,7 @@ def is_unfinished(name: str, info: os.stat_result, *, only_fresh: bool = False) 
 class Project:
     why: str
     installed: bool = False  # moving it breaks it, even as a whole
+    unpacked: bool = False  # a program, which can have its uninstaller in a folder inside
 
 
 def find_project(names: Iterable[str]) -> Project | None:
@@ -96,18 +104,46 @@ def find_project(names: Iterable[str]) -> Project | None:
         return Project("Unity project (ProjectSettings)")
     libraries = sum(low.endswith(".dll") for low in lowered)
     if programs and libraries and personal <= len(programs) + libraries:
-        return Project("App (a program with its DLL files)")
+        return Project("App (a program with its DLL files)", unpacked=True)
     return None
 
 
-def project_at(path: str) -> Project | None:
-    """Like :func:`find_project`, for a folder on disk. One the user allowed isn't a project."""
-    if path_key(path) in {path_key(allowed) for allowed in load_allowed_projects()}:
-        return None
-    try:
-        return find_project(os.listdir(path))
-    except OSError:
-        return None
+def stays_put(path: str) -> tuple[str, str] | None:
+    """Why a folder can't be moved as one item, as a reason and its detail, or None.
+
+    An installed app stops working when it moves, however deep in the folder it is. Projects may move
+    as a whole, so there's no need to go through one.
+    """
+    if holds_protected(path):
+        return "protected", "There's a protected folder in it"
+    allowed = {path_key(project) for project in load_allowed_projects()}
+    names = own_protected_names()
+    pending = [path]
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as listing:
+                entries = list(listing)
+        except OSError:
+            continue
+        project = None if path_key(folder) in allowed else find_project(entry.name for entry in entries)
+        if project and project.installed:
+            return "project", project.why + ("" if folder == path else f" in {os.path.relpath(folder, path)}")
+        kept = next((entry.name for entry in entries if os.path.normcase(entry.name) in names), None)
+        if kept:
+            return "protected", f"There's something protected in it ({kept})"
+        if project and not project.unpacked and not names:
+            continue
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode) and not leads_elsewhere(info) and not _misread(entry.name):
+                pending.append(os.path.join(folder, entry.name))
+    return None
+
+
+def _misread(name: str) -> bool:
+    """Whether Windows would open something else: asked for "foo." it takes "foo"."""
+    return os.name == "nt" and name.endswith((".", " "))
 
 
 def describe(counts: Mapping[str, int]) -> str:
@@ -203,8 +239,8 @@ class Walk:
         self._leave = leave
         # Everything in a protected folder counts as protected. Whoever starts there wants to see what's
         # inside, so only what is protected in its own right stays out.
-        self._protected = is_protected_itself if protected(self.root) else protected
-        self._real = _real_root(self.root)
+        inside = protected(self.root) or protected(real_path(self.root))
+        self._protected = is_protected_itself if inside else protected
         self._cancel = cancel
         self._allowed = {path_key(path) for path in load_allowed_projects()}
 
@@ -250,6 +286,9 @@ class Walk:
 
     def _sort_out(self, entry: os.DirEntry, folder: Folder, downloads: list[str]) -> None:
         path = os.path.join(folder.path, entry.name)
+        if _misread(entry.name):
+            self._leave_alone(folder, path, "unreadable", "Windows can't open this name")
+            return
         try:
             listed = entry.stat(follow_symlinks=False)
             is_folder = stat.S_ISDIR(listed.st_mode)
@@ -273,7 +312,7 @@ class Walk:
                     self.skipped.cloud_only += cloud
                     return
         except FileNotFoundError:
-            if entry.name.endswith((".", " ")) or len(path) >= _LONGEST_PATH:
+            if len(path) >= _LONGEST_PATH:
                 self._leave_alone(folder, path, "unreadable", "Windows can't open this name")
             else:
                 folder.left.add("gone")  # since the folder was listed, or so it says
@@ -291,7 +330,7 @@ class Walk:
             return "unreadable"
         if not self._hidden and is_hidden(name, info, is_folder):
             return "hidden"
-        if self._protected(path) or self._real and self._protected(self._real + path[len(self.root):]):
+        if self._protected(path):
             return "protected"
         if self._ignore.has_rules and self._ignore.is_ignored(os.path.relpath(path, self.root), is_folder):
             return "ignored"
@@ -313,21 +352,11 @@ def is_hidden(name: str, info: os.stat_result, is_folder: bool = False) -> bool:
             or bool(attributes & stat.FILE_ATTRIBUTE_HIDDEN))
 
 
-def _real_root(root: str) -> str:
-    """Where *root* really is when it's named through a link or a long-path prefix, else ""."""
-    real = os.path.realpath(root)
-    for prefix, start in (("\\\\?\\UNC\\", "\\\\"), ("\\\\?\\", "")):
-        if real.startswith(prefix):
-            real = start + real[len(prefix):]
-            break
-    return "" if path_key(real) == path_key(root) else real
-
-
-def every_file(root: str | os.PathLike[str]) -> dict[str, tuple[int, int]]:
+def every_file(root: str | os.PathLike[str], closed: set[str] | None = None) -> dict[str, tuple[int, int]]:
     """Size and change time of every file under *root*, also those no scan picks up.
 
     For telling what was there before watching started from what arrives later, whatever becomes of
-    the reason it was left alone.
+    the reason it was left alone. The folders that couldn't be read are added to *closed*.
     """
     found: dict[str, tuple[int, int]] = {}
     pending = [os.path.normpath(os.fspath(root))]
@@ -337,9 +366,13 @@ def every_file(root: str | os.PathLike[str]) -> dict[str, tuple[int, int]]:
             with os.scandir(folder) as listing:
                 entries = list(listing)
         except OSError:
+            if closed is not None:
+                closed.add(folder)
             continue
         for entry in entries:
             path = os.path.join(folder, entry.name)
+            if _misread(entry.name):
+                continue
             try:
                 info = os.lstat(path)
             except OSError:

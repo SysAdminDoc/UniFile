@@ -4,8 +4,12 @@ import json
 import subprocess
 import sys
 import zipfile
+import zlib
 from xml.etree import ElementTree as ET
 
+import pytest
+
+from unifile import books
 from unifile.books import (
     BookMetadataClient,
     canonical_isbn,
@@ -156,3 +160,27 @@ def test_books_cli_and_profile_are_available(tmp_path):
     assert json.loads(command.stdout)["count"] == 1
     assert "Book Library" in get_profile_names()
     assert _SCAN_FILTERS["Books Only"] == {".epub", ".pdf", ".mobi", ".azw3"}
+
+
+@pytest.mark.parametrize("failure", [NotImplementedError("only Standard PDF encryption handler is available"),
+                                     zlib.error("invalid block type"), KeyError("c.opf"), RuntimeError("encrypted")],
+                         ids=lambda failure: type(failure).__name__)
+def test_a_book_that_cannot_be_read_does_not_stop_the_others(tmp_path, monkeypatch, failure):
+    def fail(path, metadata):
+        if path.name == "a damaged.epub":
+            raise failure
+        return extract(path, metadata)
+
+    extract = books._extract_epub
+    monkeypatch.setattr(books, "_extract_epub", fail)
+    _make_epub(tmp_path / "a damaged.epub")
+    _make_epub(tmp_path / "good.epub")
+    result = books.scan_book_library(tmp_path)
+    assert [book.title for book in result.books][1:] == ["Local Book"] and len(result.books) == 2
+    assert str(failure) in " ".join(result.books[0].warnings)
+
+
+def test_an_epub_that_names_a_missing_part_is_listed_by_its_file_name(tmp_path):
+    with zipfile.ZipFile(tmp_path / "Lost.epub", "w") as archive:
+        archive.writestr("META-INF/container.xml", """<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>""")
+    assert [book.title for book in books.scan_book_library(tmp_path).books] == ["Lost"]

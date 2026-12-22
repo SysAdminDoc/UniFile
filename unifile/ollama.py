@@ -1531,20 +1531,29 @@ def _is_ollama_server_running(url: str = None) -> bool:
 _STATE_TIMEOUT = 4  # less than the main window waits for a worker when it closes
 
 
+def is_local(url: str) -> bool:
+    """Whether the address is on this PC."""
+    try:
+        return urlsplit(url).hostname in ('localhost', '127.0.0.1', '::1')
+    except ValueError:  # such as an IPv6 address without its second bracket
+        return False
+
+
 def ollama_state(url: str, model: str) -> str:
     """'ready', 'no_model', or 'off' when nothing usable answers. One short request."""
     try:
-        # Windows keeps trying a closed port for seconds. This worker is waited for when the window closes.
-        address = urlsplit(url)
-        here = address.hostname in ('localhost', '127.0.0.1', '::1')
-        port = address.port or (443 if address.scheme == 'https' else 80)
-        socket.create_connection((address.hostname, port), timeout=0.3 if here else 2).close()
+        if is_local(url):
+            # Windows keeps trying a closed port for seconds. This worker is waited for when the window closes.
+            address = urlsplit(url)
+            port = address.port or (443 if address.scheme == 'https' else 80)
+            socket.create_connection((address.hostname, port), timeout=0.3).close()
         data = request_json(f"{url}/api/tags", timeout=_STATE_TIMEOUT, provider="ollama", allow_local=True)
         models = [m['name'] for m in data.get('models') or []]
     except Exception:
         return 'off'
-    # Exact match: "qwen3.5:9b" in models, or untagged "qwen3.5" matches "qwen3.5:latest"
-    return 'ready' if any(m == model or m.startswith(model + ':') for m in models) else 'no_model'
+    # Ollama reads a name without a tag as "latest" and doesn't look at the case.
+    wanted = model if ':' in model.rpartition('/')[2] else f"{model}:latest"
+    return 'ready' if wanted.casefold() in {name.casefold() for name in models} else 'no_model'
 
 
 def _ollama_has_model(model: str, url: str = None) -> bool:

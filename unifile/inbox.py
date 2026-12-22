@@ -64,7 +64,7 @@ def get_inbox_count() -> int:
 def iter_inbox_files(*, recursive: bool = True, skipped: Skipped | None = None) -> list[str]:
     """Return configured inbox files without following directory symlinks."""
     path = get_inbox_path()
-    if not is_inbox_enabled() or not os.path.isdir(path):
+    if not is_inbox_enabled():
         return []
 
     def _is_metadata_sidecar(path: str) -> bool:
@@ -76,7 +76,9 @@ def iter_inbox_files(*, recursive: bool = True, skipped: Skipped | None = None) 
     try:
         files = [found.path for found in Walk(path, depth=None if recursive else 0, skipped=skipped)
                  if not _is_metadata_sidecar(found.path)]
-    except OSError:
+    except OSError as exc:  # the inbox itself, on a drive that's away for example
+        if skipped is not None:
+            skipped.add(path, "unreadable", exc.strerror or "")
         return []
     return sorted(files, key=os.path.normcase)
 

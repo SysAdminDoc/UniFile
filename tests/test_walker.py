@@ -263,10 +263,10 @@ def test_folders_are_offered_whole_and_installed_apps_are_not(tmp_path, protect)
         worker = workers.ScanFilesWorker(str(tmp_path), "", [], scan_depth=scan_depth, include_files=False)
         return {path.name for path, _is_folder in worker._collect(tmp_path)}
 
-    assert offered(0) == {"code", "trip", "stuff"}
+    assert offered(0) == {"code", "trip"}  # "stuff" holds an app that would stop working
     assert offered(2) == {"code", "trip", "more", "lib"}  # "stuff" was opened, so its folders stand for themselves
     log = []
-    assert {path.name for path in workers._collect_scan_folders(tmp_path, 0, log.append)} == {"code", "trip", "stuff"}
+    assert {path.name for path in workers._collect_scan_folders(tmp_path, 0, log.append)} == {"code", "trip"}
     assert "Installed app (unins000.exe)" in log[1]
     # One level down: nothing inside the project or the app is offered.
     assert {path.name for path in workers._collect_scan_folders(tmp_path, 1)} == {"more", "lib"}
@@ -532,3 +532,182 @@ def test_the_virtual_library_scans_in_its_own_thread(tmp_path, protect, qtbot):
     assert "Left alone: 1 project or app" in panel.lbl_status.text()
     panel._worker.wait()
     panel._lib.close()
+
+
+@pytest.fixture
+def watch(tmp_path, protect, history):
+    """Start watching tmp_path / "in", which holds one old file."""
+    put(tmp_path / "in", "old.pdf")
+
+    def watch(**options):
+        return cli_watch.WatchDaemon(tmp_path / "in", destination=tmp_path / "Sorted", apply_rules=True,
+                                     **{"settle_seconds": 0, "poll_seconds": 0.05, **options})
+    return watch
+
+
+def moved(events):
+    return sorted(os.path.basename(event["path"]) for event in events if event["action"] == "moved")
+
+
+def test_a_drive_that_goes_away_halfway_through_a_look_makes_no_old_file_new(tmp_path, watch, monkeypatch):
+    root, away, scandir = tmp_path / "in", tmp_path / "away", os.scandir
+    put(root, "sub/a.pdf", "sub/b.pdf")
+    daemon = watch()
+
+    def pulled_out(path):
+        if os.path.basename(path) == "sub":
+            os.rename(root, away)
+        return scandir(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(walker.os, "scandir", pulled_out)
+        assert [event["status"] for event in daemon.poll_once()] == ["waiting"]
+    os.rename(away, root)
+    assert daemon.run_once() == []
+    put(root, "sub/new.pdf")
+    assert moved(daemon.run_once()) == ["new.pdf"]
+
+
+def test_an_empty_mount_point_makes_no_old_file_new(tmp_path, watch, monkeypatch):
+    daemon = watch()
+    os.rename(tmp_path / "in", tmp_path / "away")
+    (tmp_path / "in").mkdir()
+    with monkeypatch.context() as patched:
+        patched.setattr(daemon, "_device", -1)
+        assert daemon.poll_once() == []
+    (tmp_path / "in").rmdir()
+    os.rename(tmp_path / "away", tmp_path / "in")
+    assert daemon.run_once() == []
+
+
+def test_a_folder_that_can_be_read_later_holds_only_old_files(tmp_path, watch, monkeypatch):
+    root, scandir = tmp_path / "in", os.scandir
+    put(root, "sub/a.pdf", "sub/deep/b.pdf")
+
+    def shut(path):
+        if os.path.basename(path) == "sub":
+            raise PermissionError(13, "Access is denied")
+        return scandir(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(walker.os, "scandir", shut)
+        daemon = watch()
+        assert daemon.run_once() == []
+    assert daemon.run_once() == []
+    put(root, "sub/deep/new.pdf")
+    assert moved(daemon.run_once()) == ["new.pdf"]
+
+
+def test_a_file_stays_when_its_folder_turns_out_to_be_a_project_before_its_turn(tmp_path, watch):
+    root = tmp_path / "in"
+    daemon = watch(settle_seconds=1)
+    put(root, "site/manual.pdf")
+    assert daemon.poll_once(now=0) == []
+    put(root, "site/package.json")
+    assert daemon.poll_once(now=0.5) + daemon.poll_once(now=5) == []
+    (root / "site" / "package.json").unlink()
+    assert daemon.poll_once(now=6) == []
+    assert moved(daemon.poll_once(now=8)) == ["manual.pdf"]
+
+
+def test_a_file_that_arrives_while_watching_starts_is_new(tmp_path, watch, monkeypatch):
+    def before_the_next_listing(look):
+        def look_and_wait(*given):
+            listed = look(*given)
+            if not (tmp_path / "in" / "arrives.pdf").exists():
+                put(tmp_path / "in", "arrives.pdf")
+            return listed
+        return look_and_wait
+
+    monkeypatch.setattr(cli_watch, "every_file", before_the_next_listing(cli_watch.every_file))
+    monkeypatch.setattr(cli_watch.WatchDaemon, "_snapshot", before_the_next_listing(cli_watch.WatchDaemon._snapshot))
+    assert moved(watch().run_once()) == ["arrives.pdf"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows attributes")
+def test_a_downloaded_file_is_tried_again_after_its_folder_was_a_project_for_a_while(tmp_path, watch):
+    set_attributes, root = ctypes.windll.kernel32.SetFileAttributesW, tmp_path / "in"
+    daemon = watch()
+    put(root, "box/mystery.qqq")
+    assert set_attributes(str(root / "box" / "mystery.qqq"), 0x1000)
+    assert [event["cloud_only"] for event in daemon.run_once()] == [True]
+    put(root, "box/package.json")
+    assert daemon.run_once() == []
+    (root / "box" / "package.json").unlink()
+    assert daemon.run_once() == []
+    assert set_attributes(str(root / "box" / "mystery.qqq"), 0x80)
+    assert len(daemon.run_once()) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive letters")
+def test_protected_paths_count_on_a_drive_letter_that_stands_for_their_folder(tmp_path, protect):
+    put(tmp_path, "in/locked/tax.pdf", "in/open/a.pdf")
+    protect(tmp_path / "in" / "locked")
+    letter = next(letter for letter in "QRUVW" if not os.path.exists(f"{letter}:\\"))
+    define, root = ctypes.windll.kernel32.DefineDosDeviceW, f"{letter}:\\"
+    assert define(8, f"{letter}:", str(tmp_path / "in"))
+    try:
+        walk = Walk(root)
+        assert [found.path for found in walk] == [f"{root}open\\a.pdf"]
+        assert walk.skipped.counts == {"protected": 1}
+        assert config.is_protected(f"{root}locked\\tax.pdf") and not config.is_protected(f"{root}open\\a.pdf")
+        assert config.holds_protected(root)
+    finally:
+        assert define(2 | 4 | 8, f"{letter}:", str(tmp_path / "in"))
+
+
+def test_what_a_protected_link_leads_to_is_protected_too(tmp_path, protect):
+    put(tmp_path, "real/tax.pdf", "open/a.pdf")
+    link(tmp_path / "real", tmp_path / "docs")
+    protect(tmp_path / "docs")
+    assert [found.name for found in Walk(tmp_path)] == ["a.pdf"]
+    assert config.is_protected(str(tmp_path / "real" / "tax.pdf"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows reads one name as another")
+def test_a_name_windows_takes_for_another_one_is_left_alone(tmp_path, protect):
+    put(tmp_path, "same.txt", "p/foo/.keep")
+    (tmp_path / "p" / "foo" / ".keep").unlink()
+    exact = f"\\\\?\\{tmp_path}\\"
+    os.mkdir(f"{exact}p\\foo.")
+    try:
+        for name in ("same.txt.", "p\\foo.\\keep.txt"):
+            with open(exact + name, "wb") as file:
+                file.write(b"something")
+        walk = Walk(tmp_path)
+        assert [found.path for found in walk] == [str(tmp_path / "same.txt")]
+        assert walk.skipped.counts == {"unreadable": 2}
+        assert [item.path for item in cleanup.scan_empty_folders(str(tmp_path))] == [str(tmp_path / "p" / "foo")]
+        parent = cleanup.CleanupItem(str(tmp_path / "p"), category="empty_folder")
+        assert cleanup.quarantine_items([parent], recovery_dir=str(tmp_path / "kept"))[:2] == (0, 1)
+        assert os.path.exists(f"{exact}p\\foo.\\keep.txt")
+    finally:
+        for name in ("same.txt.", "p\\foo.\\keep.txt"):
+            os.remove(exact + name)
+        os.rmdir(f"{exact}p\\foo.")
+
+
+def offered(root, depth=0):
+    scan = workers.ScanFilesWorker(str(root), "", [], scan_depth=depth)
+    named = workers._collect_scan_folders(root, depth)
+    whole = [path for path, is_folder in scan._collect(root) if is_folder]
+    return [sorted(os.path.relpath(path, root).replace(os.sep, "/") for path in paths) for paths in (named, whole)]
+
+
+def test_a_folder_with_an_installed_app_anywhere_in_it_is_not_moved(tmp_path, protect):
+    put(tmp_path, "suite/app/unins000.exe", "suite/app/run.dat", "a/b/c/app/unins000.exe", "a/b/c/app/run.dat",
+        "fine/notes/x.pdf", "code/web/package.json", "tool/tool.exe", "tool/tool.dll", "tool/setup/unins000.exe")
+    assert offered(tmp_path) == [["code", "fine"], ["code", "fine"]]
+    assert offered(tmp_path, 1)[0] == ["code/web", "fine/notes"]
+
+
+@pytest.mark.parametrize("through_a_link", [False, True])
+def test_a_folder_with_something_the_user_protected_in_it_is_not_moved(tmp_path, protect, through_a_link):
+    root = tmp_path / "real"
+    put(root, "deep/er/locked/x.pdf", "name/d/Keep/y.pdf", "fine/desktop.ini", "fine/.git/config")
+    protect(root / "deep" / "er" / "locked", "keep")
+    config._cached_protected_paths["system"] = [".git", "desktop.ini"]
+    if through_a_link:
+        link(root, tmp_path / "way in")
+        root = tmp_path / "way in"
+    assert offered(root)[0] == ["fine"]

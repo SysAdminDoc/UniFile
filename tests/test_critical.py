@@ -303,6 +303,69 @@ def test_shortcuts_are_checked_from_every_thread(tmp_path):
             assert pool.submit(scan).result() == ["broken.lnk"]
 
 
+def _shortcut(path, target):
+    import pythoncom
+    from win32com.shell import shell
+
+    pythoncom.CoInitialize()
+    try:
+        link = pythoncom.CoCreateInstance(
+            shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+        link.SetPath(str(target))
+        link.QueryInterface(pythoncom.IID_IPersistFile).Save(str(path), 0)
+        del link
+    finally:
+        pythoncom.CoUninitialize()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shortcuts")
+def test_only_shortcuts_that_certainly_lead_nowhere_are_offered(tmp_path):
+    import string
+
+    from unifile import cleanup
+    pytest.importorskip("win32com.shell")
+    links, there = tmp_path / "links", tmp_path / "there"
+    links.mkdir()
+    there.mkdir()
+    free = next(letter for letter in reversed(string.ascii_uppercase) if not os.path.exists(f"{letter}:\\"))
+    names = {"greek": "\u03b1\u03b2\u03b3.txt", "chinese": "\u6587\u4ef6.txt", "emoji": "party \U0001f389.txt"}
+    targets = {name: there / file for name, file in names.items()}
+    for target in targets.values():
+        target.write_text("x", "utf-8")
+    targets.update({
+        "offline": r"\\localhost\no-such-share-unifile\file.txt", "unplugged": rf"{free}:\Photos\a.jpg",
+        "system": r"%SystemRoot%\notepad.exe", "folder": there,
+        "gone": there / "gone.txt", "gone from the system": r"%SystemRoot%\no-such-unifile.exe"})
+    for name, target in targets.items():
+        _shortcut(links / f"{name}.lnk", target)
+    (links / "text.lnk").write_text("not a shortcut", "utf-8")
+    found = cleanup.scan_orphaned_shortcuts(str(links))
+    assert sorted(os.path.basename(item.path) for item in found) == ["gone from the system.lnk", "gone.lnk"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shortcuts")
+@pytest.mark.parametrize("way", ["delete_items", "quarantine_items"])
+def test_what_is_fine_again_since_the_scan_is_kept(tmp_path, monkeypatch, history, way):
+    from unifile import cleanup
+    pytest.importorskip("win32com.shell")
+    monkeypatch.setattr(cleanup, "is_protected", lambda _path: False)
+    root = tmp_path / "in"
+    root.mkdir()
+    for name in ("back", "gone"):
+        _shortcut(root / f"{name}.lnk", tmp_path / f"{name}.txt")
+    (root / "filled.txt").touch()
+    (root / "empty.txt").touch()
+    items = [*cleanup.scan_orphaned_shortcuts(str(root)), *cleanup.scan_empty_files(str(root))]
+    assert len(items) == 4
+    (tmp_path / "back.txt").write_text("x", "utf-8")
+    (root / "filled.txt").write_text("x", "utf-8")
+    options = {"use_trash": False} if way == "delete_items" else {"recovery_dir": str(tmp_path / "recovery")}
+    said = []
+    assert getattr(cleanup, way)(items, progress_cb=said.append, **options)[:2] == (2, 2)
+    assert sorted(os.listdir(root)) == ["back.lnk", "filled.txt"]
+    assert any("It may work again." in line for line in said)
+
+
 def test_a_new_place_starts_no_other_processes(monkeypatch):
     from unifile import photos
 

@@ -106,6 +106,9 @@ class InboxDialog(QDialog):
     def _refresh_count(self):
         skipped = Skipped()
         count = len(iter_inbox_files(skipped=skipped))
+        if any(item.path == get_inbox_path() for item in skipped.items):
+            self.lbl_count.setText("The inbox folder can't be read right now.")
+            return
         if count == 0:
             self.lbl_count.setText("Inbox is empty." if get_inbox_path() else "No inbox folder configured.")
         elif count == 1:

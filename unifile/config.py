@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import sys
+import time
 import weakref
 from datetime import datetime
 
@@ -657,6 +658,7 @@ def save_font_size(size: int) -> None:
 _PROTECTED_PATHS_FILE = os.path.join(_APP_DATA_DIR, 'protected_paths.json')
 _cached_protected_paths: dict | None = None
 _protection_cache: tuple = (None, set(), set())
+_real_folder: tuple = ("", "", 0.0)  # the last folder asked about, where it really is, until when that's trusted
 
 def _default_protected_paths() -> list:
     """Platform-aware default protected system paths."""
@@ -727,13 +729,44 @@ def _protection_rules(prot: dict) -> tuple[set, set]:
         names, paths = set(), set()
         for entry in prot['system'] + prot['custom']:
             try:
-                if entry:
-                    is_path = os.sep in entry or '/' in entry or '\\' in entry
-                    (paths if is_path else names).add(os.path.normcase(os.path.normpath(entry)))
+                if entry and _is_place(entry):
+                    paths.add(os.path.normcase(os.path.normpath(entry)))
+                    if not entry.startswith(('\\\\', '//')):  # a server that's off would hold this up for seconds
+                        paths.add(os.path.normcase(real_path(entry)))
+                elif entry:
+                    names.add(os.path.normcase(entry))
             except (ValueError, TypeError):
                 continue
         _protection_cache = (prot, names, paths)
     return _protection_cache[1], _protection_cache[2]
+
+def _is_place(entry: str) -> bool:
+    """Tell a full path on the protected list from a name that's protected wherever it is."""
+    return os.sep in entry or '/' in entry or '\\' in entry
+
+def own_protected_names() -> set[str]:
+    """The names the user protected, without the built-in ones that nearly every project folder holds."""
+    prot = load_protected_paths()
+    if not prot['enabled']:
+        return set()
+    return {os.path.normcase(entry) for entry in prot['custom'] if entry and not _is_place(entry)}
+
+def real_path(path: str) -> str:
+    """Where *path* is without links, mapped or SUBST drives and long-path prefixes on the way."""
+    real = os.path.realpath(path)
+    if real.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + real[8:]
+    return real[4:] if real.startswith('\\\\?\\') else real
+
+def _real_place(path: str) -> str:
+    """Like real_path, but a link stays the link. A scan asks for every file, so the last folder is kept."""
+    global _real_folder
+    folder, name = os.path.split(path)
+    asked, real, until = _real_folder
+    if asked != folder or time.monotonic() > until:
+        real = real_path(folder)
+        _real_folder = (folder, real, time.monotonic() + 1)
+    return os.path.normcase(os.path.join(real, name))
 
 def is_protected_itself(path: str) -> bool:
     """Like is_protected, but not for something that is only inside a protected folder."""
@@ -742,7 +775,7 @@ def is_protected_itself(path: str) -> bool:
         return False
     norm = os.path.normcase(os.path.normpath(path))
     names, paths = _protection_rules(prot)
-    return norm in paths or os.path.basename(norm) in names
+    return norm in paths or os.path.basename(norm) in names or _real_place(norm) in paths
 
 def _is_drive(path: str) -> bool:
     """Like os.path.ismount, which takes milliseconds on Windows and is asked for every file of a scan."""
@@ -761,12 +794,13 @@ def holds_protected(path: str) -> bool:
     prot = load_protected_paths()
     if not path or not prot['enabled']:
         return False
-    inside = os.path.normcase(os.path.normpath(path)) + os.sep
+    inside = tuple(os.path.normcase(place) + os.sep for place in (os.path.normpath(path), real_path(path)))
     return any(entry.startswith(inside) for entry in _protection_rules(prot)[1])
 
 def is_protected(path: str) -> bool:
     """Check if a path (file or folder) is protected from operations.
-    Matches by exact path, basename, or if the path is inside a protected directory.
+    Matches by exact path, basename, or if the path is inside a protected directory,
+    also when it's named through a link or a mapped drive.
     Filesystem roots (C:\\, D:\\, /) are always protected."""
     if not path:
         return False
@@ -780,10 +814,11 @@ def is_protected(path: str) -> bool:
     if _is_drive(norm):
         return True
     names, paths = _protection_rules(prot)
+    places = {norm, _real_place(norm)}
     # Any segment counts, so ".git/config" is protected by the entry ".git".
-    if not names.isdisjoint(norm.replace('\\', '/').split('/')):
+    if any(not names.isdisjoint(place.replace('\\', '/').split('/')) for place in places):
         return True
-    return norm in paths or any(norm.startswith(entry + os.sep) for entry in paths)
+    return any(place in paths or any(place.startswith(entry + os.sep) for entry in paths) for place in places)
 
 
 # ── File path constants ────────────────────────────────────────────────────────

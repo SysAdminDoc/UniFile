@@ -332,8 +332,8 @@ def extract_book_metadata(path: str | os.PathLike[str]) -> BookMetadata:
             _extract_epub(book_path, metadata)
         elif suffix == ".pdf":
             _extract_pdf(book_path, metadata)
-    except (BookMetadataError, OSError, ValueError, zipfile.BadZipFile, ET.ParseError) as exc:
-        metadata.warnings.append(f"local metadata unavailable: {exc}")
+    except Exception as exc:  # copy protection or damage makes the readers raise nearly anything
+        metadata.warnings.append(f"local metadata unavailable: {exc or type(exc).__name__}")
     if not metadata.isbn:
         metadata.isbn = canonical_isbn(book_path.name)
     metadata.authors = list(dict.fromkeys(author for author in metadata.authors if author))

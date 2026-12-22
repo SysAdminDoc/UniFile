@@ -4811,6 +4811,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                                        QSystemTrayIcon.MessageIcon.Information, 2000)
                 event.ignore()
                 return
+        self._ai_check_again = False
         if not self._controllers.close():
             self._log("Cannot close cleanly while a worker is still running; try again after cancellation")
             event.ignore()

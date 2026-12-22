@@ -3,8 +3,11 @@ temp files, broken/corrupt files, and big file finder.
 
 Inspired by Czkawka, DropIt, File Juggler, and Duplicate Cleaner Pro."""
 
+import ctypes
 import os
 import re
+import stat
+import sys
 import tarfile
 import time
 import zipfile
@@ -14,7 +17,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from unifile.config import _APP_DATA_DIR, is_protected, is_protected_itself
-from unifile.fileops import StepError
+from unifile.fileops import StepError, is_gone, leads_elsewhere
 from unifile.journal import Journal
 from unifile.walker import Skipped, Walk
 
@@ -481,40 +484,12 @@ def scan_duplicate_folders(root: str, *, depth: int = 3,
 def scan_orphaned_shortcuts(root: str, *, depth: int = 99,
                             progress_cb: Callable = None, item_cb: Callable = None,
                             skipped: Skipped | None = None) -> list[CleanupItem]:
-    """Find .lnk shortcuts pointing to non-existent targets (Windows only)."""
-    import sys
-    if sys.platform != 'win32':
-        return []
-
-    try:
-        import pythoncom
-        import win32com.client
-    except ImportError:
-        return []
-    pythoncom.CoInitialize()  # every thread that uses COM needs its own
-    try:
-        shell = win32com.client.Dispatch("WScript.Shell")
-        return _orphaned_shortcuts(root, shell, depth, progress_cb, item_cb, skipped)
-    except pythoncom.com_error as exc:  # Windows Script Host can be turned off
-        if progress_cb:
-            progress_cb(f"Shortcuts couldn't be checked: {exc.strerror}")
-        return []
-    finally:
-        shell = None
-        pythoncom.CoUninitialize()
-
-
-def _orphaned_shortcuts(root: str, shell, depth: int, progress_cb: Callable | None, item_cb: Callable | None,
-                        skipped: Skipped | None) -> list[CleanupItem]:
+    """Find .lnk shortcuts whose target is certainly gone (Windows only)."""
     results = []
+    drives: dict[str, bool] = {}
     for found in _walk(root, depth=depth, skipped=skipped):
-        if not found.name.lower().endswith('.lnk'):
-            continue
-        try:
-            target = shell.CreateShortCut(found.path).TargetPath
-        except Exception:
-            continue
-        if not target or os.path.exists(target):
+        target = _missing_target(found.path, drives) if found.name.lower().endswith('.lnk') else ""
+        if not target:
             continue
         item = CleanupItem(path=found.path, size=found.info.st_size, reason=f"Target missing: {target}",
                            category="orphaned_shortcut", modified=found.info.st_mtime)
@@ -525,6 +500,55 @@ def _orphaned_shortcuts(root: str, shell, depth: int, progress_cb: Callable | No
             item_cb(item)
 
     return results
+
+
+def _missing_target(shortcut: str, drives: dict[str, bool]) -> str:
+    """Return what a shortcut leads to when that's certainly gone, else "".
+
+    Nothing can be said about a file on a share that's offline or a drive that isn't plugged in.
+    *drives* remembers which are there, since an offline server takes seconds to not answer.
+    """
+    targets = _shortcut_targets(shortcut)
+    for target in targets:
+        drive = os.path.splitdrive(target)[0] + os.sep
+        if drive not in drives:
+            drives[drive] = _is_fixed(drive)
+        # Windows cuts off targets that are too long for a shortcut.
+        if not drives[drive] or len(target) >= 259 or not is_gone(target):
+            return ""
+    return targets[0] if targets else ""
+
+
+def _shortcut_targets(shortcut: str) -> list[str]:
+    """Where a .lnk leads, as it's written down and as Windows finds it. Empty when it isn't a file."""
+    if sys.platform != 'win32':
+        return []
+    try:
+        import pythoncom
+        from win32com.shell import shell
+    except ImportError:
+        return []
+    pythoncom.CoInitialize()  # every thread that uses COM needs its own
+    link = None
+    try:
+        link = pythoncom.CoCreateInstance(
+            shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+        link.QueryInterface(pythoncom.IID_IPersistFile).Load(shortcut)
+        found = [os.path.expandvars(link.GetPath(how)[0]) for how in (shell.SLGP_RAWPATH, 0)]
+    except pythoncom.com_error:  # not a real shortcut
+        return []
+    finally:
+        link = None
+        pythoncom.CoUninitialize()
+    return [target for target in dict.fromkeys(found) if target]
+
+
+def _is_fixed(drive: str) -> bool:
+    """Whether a drive or share is there and always the same one, unlike a card reader's or a USB stick's."""
+    if sys.platform != 'win32':
+        return False
+    removable, optical = 2, 5
+    return ctypes.windll.kernel32.GetDriveTypeW(drive) not in (removable, optical) and os.path.exists(drive)
 
 
 # ── Combined cleanup sweep ───────────────────────────────────────────────────
@@ -631,10 +655,25 @@ def _still_empty(folder: str) -> bool:
     while pending:
         with os.scandir(pending.pop()) as listing:
             for entry in listing:
-                if not entry.is_dir(follow_symlinks=False) or entry.is_junction():
+                info = entry.stat(follow_symlinks=False)
+                # Windows would look into "foo" when asked for "foo.", so that one can't be checked.
+                if not stat.S_ISDIR(info.st_mode) or leads_elsewhere(info) or entry.name.endswith((".", " ")):
                     return False
                 pending.append(entry.path)
     return True
+
+
+def _check_again(item: CleanupItem) -> None:
+    """Raise StepError when what the scan said about *item* isn't so any more."""
+    try:
+        if item.category == "empty_folder" and not _still_empty(item.path):
+            raise StepError("There's something in it now.")
+        if item.category == "empty_file" and os.lstat(item.path).st_size:
+            raise StepError("There's something in it now.")
+        if item.category == "orphaned_shortcut" and not _missing_target(item.path, {}):
+            raise StepError("It may work again.")
+    except OSError as exc:
+        raise StepError(f"It can't be checked right now: {exc.strerror or exc}") from exc
 
 
 def delete_items(items: list[CleanupItem], *, use_trash: bool = True,
@@ -683,9 +722,8 @@ def delete_items(items: list[CleanupItem], *, use_trash: bool = True,
                 progress_cb(f"Skipped (protected): {item.path}")
             continue
         try:
+            _check_again(item)
             if item.category == "empty_folder":
-                if not _still_empty(item.path):
-                    raise StepError("There's something in it now.")
                 if _send2trash:
                     _send2trash(item.path)
                 else:
@@ -749,8 +787,7 @@ def quarantine_items(items: list[CleanupItem], *, recovery_dir: str = None,
             try:
                 if not os.path.lexists(source):
                     raise StepError("It isn't there any more.")
-                if item.category == "empty_folder" and not _still_empty(source):
-                    raise StepError("There's something in it now.")
+                _check_again(item)
                 journal.move(source, destination, category=item.category,
                              cleanup_recovery=True, reason=item.reason)
             except StepError as exc:

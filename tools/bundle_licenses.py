@@ -1,6 +1,7 @@
 """Put the license text of every bundled package next to the packaged app."""
 from __future__ import annotations
 
+import fnmatch
 import importlib.metadata
 import os
 import platform
@@ -26,9 +27,9 @@ SOURCE_CODE = {
     "torch": "https://github.com/pytorch/pytorch/tree/v{version}",
     "torchvision": "https://github.com/pytorch/vision/tree/v{version}",
 }
-# Parts that come inside a package or Python and aren't named in its license: file, name, license, link, text.
+# Parts that come inside a package or Python and aren't named in its license: files, name, license, link, text.
 PARTS = [
-    ("libcrypto-3.dll", "OpenSSL 3", "Apache-2.0", "https://github.com/openssl/openssl", APACHE),
+    ("libcrypto*", "OpenSSL 3", "Apache-2.0", "https://github.com/openssl/openssl", APACHE),
     ("rg_cities1000.csv", "GeoNames cities", "CC BY 4.0", "https://download.geonames.org/export/dump/",
      "The list of cities is from GeoNames (https://www.geonames.org), shortened to the name, region and\n"
      "position of each place by reverse_geocoder. It's under the Creative Commons Attribution 4.0 license:\n"
@@ -131,7 +132,7 @@ def write_licenses(
 
     bundled = {os.path.basename(source).lower() for source in sources if source}
     for file, name, license_name, link, text in PARTS:
-        if file in bundled:
+        if fnmatch.filter(bundled, file):
             (target / f"{name.replace(' ', '-')}.txt").write_text(text, encoding="utf-8", newline="\n")
             lines.append(f"{name} ({license_name})\n    {link}\n")
 
