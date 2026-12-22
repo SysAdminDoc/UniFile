@@ -17,6 +17,7 @@ from io import BytesIO
 from pathlib import Path
 
 from unifile import __version__
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import _APP_DATA_DIR
 from unifile.network import NetworkSession
 
@@ -341,6 +342,8 @@ def cover_art_status(filepath: str) -> CoverArtStatus:
         return CoverArtStatus(path, False, False, message='container does not support embedded cover art')
     if not os.path.isfile(path):
         return CoverArtStatus(path, True, False, message='media file is missing')
+    if is_placeholder_file(path):
+        return CoverArtStatus(path, True, False, extension[1:].upper(), 'only in the cloud')
     try:
         has_artwork = _status_for_audio(path, extension)
         return CoverArtStatus(

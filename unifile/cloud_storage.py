@@ -405,6 +405,25 @@ def is_placeholder_file(path: str | os.PathLike[str]) -> bool:
     return is_cloud_only(candidate.name, attributes, bool(attributes & _FILE_ATTRIBUTE_DIRECTORY))
 
 
+def sync_root(path: str | os.PathLike[str]) -> int | None:
+    """Identify the folder a sync app looks after that *path* is in, or None when it isn't in one.
+
+    OneDrive, Dropbox, iCloud Drive and every other app with online-only files registers its folder
+    with Windows.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        query = ctypes.WinDLL("cldapi").CfGetSyncRootInfoByPath
+    except (AttributeError, OSError):
+        return None  # Windows before 10 1709
+    query.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+    query.restype = ctypes.c_long
+    file_id = ctypes.c_longlong()  # CF_SYNC_ROOT_BASIC_INFO holds only the folder's file number
+    failed = query(os.path.abspath(path), 0, ctypes.byref(file_id), ctypes.sizeof(file_id), None)
+    return None if failed else file_id.value
+
+
 def local_cloud_status(path: str | os.PathLike[str], sample_limit: int = 256) -> dict[str, Any]:
     """Return a non-hydrating status summary for a local sync folder."""
     root = Path(path)

@@ -7,6 +7,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta
 
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import _APP_DATA_DIR
 from unifile.library_context import active_library_settings_path
 
@@ -51,8 +52,11 @@ def extract_file_text(path: str) -> str:
     """Best-effort text extraction from a file (no OCR, no LLM).
 
     Supports plain text files and digital PDFs (via pdfminer). Returns empty
-    string when the format is unsupported or extraction fails.
+    string when the format is unsupported, extraction fails, or the file is
+    only in the cloud and would have to be downloaded.
     """
+    if is_placeholder_file(path):
+        return ''
     ext = os.path.splitext(path)[1].lower()
     if ext in _TEXT_EXTS:
         try:

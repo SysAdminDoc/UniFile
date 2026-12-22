@@ -6,6 +6,8 @@ import colorsys
 import re
 from pathlib import Path
 
+from unifile.cloud_storage import is_placeholder_file
+
 IMAGE_EXTENSIONS = frozenset({
     ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jfif",
     ".jpeg", ".jpg", ".png", ".svg", ".tif", ".tiff", ".webp",
@@ -104,7 +106,7 @@ def extract_color_palette(
     bins before the palette is reduced to one row per coarse color name.
     """
     path = Path(filepath)
-    if path.suffix.lower() not in IMAGE_EXTENSIONS or not path.is_file():
+    if path.suffix.lower() not in IMAGE_EXTENSIONS or not path.is_file() or is_placeholder_file(path):
         return []
     try:
         from PyQt6.QtCore import Qt

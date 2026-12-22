@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
 )
 
 from unifile.accessibility import ensure_accessible_metadata
+from unifile.cloud_storage import is_placeholder_file
 from unifile.color_extraction import COLOR_SWATCHES, parse_color_query
 from unifile.config import get_active_theme
 from unifile.tagging.library import SearchCancelled, TagLibrary
@@ -781,7 +782,7 @@ class TagLibraryPanel(QWidget):
                 self._preview_thumb.setPixmap(scaled)
             else:
                 self._preview_thumb.setText(suffix.upper())
-        elif suffix in self._TEXT_EXTS and os.path.exists(full_path):
+        elif suffix in self._TEXT_EXTS and os.path.exists(full_path) and not is_placeholder_file(full_path):
             try:
                 with open(full_path, encoding='utf-8', errors='replace') as f:
                     excerpt = f.read(500)

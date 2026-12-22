@@ -21,6 +21,7 @@ except ImportError:
 
 from unifile.bootstrap import HAS_RAPIDFUZZ
 from unifile.categories import get_all_category_names
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import _APP_DATA_DIR
 from unifile.library_context import active_library_settings_path
 
@@ -604,7 +605,7 @@ def _find_vision_model(url: str = None, auto_upgrade: bool = True) -> str:
 def _prepare_image_base64(file_path: str, max_pixels: int = 1024) -> str:
     """Open an image, resize if needed, JPEG-encode, and return base64 string.
     Returns empty string on failure."""
-    if not HAS_PILLOW:
+    if not HAS_PILLOW or is_placeholder_file(file_path):
         return ''
     try:
         img = _PILImage.open(file_path)
@@ -646,6 +647,8 @@ def _gather_evidence(folder_path, url=None, log_cb=None) -> dict:
             for f in files:
                 ext = os.path.splitext(f)[1].lower()
                 fp = os.path.join(root, f)
+                if ext != '.pdf' and is_placeholder_file(fp):
+                    continue  # only the names of PDFs are used
                 if ext in _EVIDENCE_IMAGE_EXTS and len(images) < 5:
                     try:
                         sz = os.path.getsize(fp)

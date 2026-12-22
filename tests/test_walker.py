@@ -12,7 +12,7 @@ from unifile.file_health import FileHealthMonitor
 from unifile.folder_rules import model, planner
 from unifile.walker import Skipped, Walk, find_project
 
-LEFT_ALONE = {"link": 1, "protected": 1, "cloud": 1, "unfinished": 2, "project": 1}
+LEFT_ALONE = {"link": 1, "protected": 1, "unfinished": 2, "project": 1}
 
 
 def link(target, path):
@@ -79,6 +79,7 @@ def pc_files(root):
     log = []
     worker.log.connect(log.append)
     found = [str(path) for path, _is_folder in worker._collect(root)]
+    assert "  Cloud only: 1 sorted by name and date, without downloading" in log
     return found, LEFT_ALONE if f"  Left alone: {walker.describe(LEFT_ALONE)}" in log else {"log": log}
 
 
@@ -126,12 +127,17 @@ SCANS = [folder_rules, command_line, watching, pc_files, duplicates, health, pho
          cleaner(cleanup.scan_sweep)]
 
 
+SORT_BY_NAME = [command_line, watching, pc_files, plain_words]  # what's in the cloud counts as well
+
+
 @pytest.mark.parametrize("scan", SCANS, ids=lambda scan: scan.__name__)
 def test_every_scan_leaves_the_same_things_alone(mess, scan):
     found, counts = scan(mess)
-    assert dict(counts) == LEFT_ALONE
+    by_name = scan in SORT_BY_NAME
+    assert dict(counts) == (LEFT_ALONE if by_name else {**LEFT_ALONE, "cloud": 1})
     if found is not None:
-        assert [os.path.basename(path) for path in found] == ["report.pdf"]
+        in_cloud = [name for name in os.listdir(mess) if name.startswith("holiday.jpg")]
+        assert [os.path.basename(path) for path in found] == (in_cloud if by_name else []) + ["report.pdf"]
 
 
 def test_the_reasons_name_the_paths(mess):

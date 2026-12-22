@@ -18,6 +18,8 @@ from functools import lru_cache
 from itertools import count
 from typing import Any
 
+from unifile.cloud_storage import is_cloud_only, sync_root
+
 TEMP_SUFFIX = ".unifile-part"
 DATE_SLACK_NS = 2_000_000_000  # FAT drives round dates to two seconds
 _WINDOWS = os.name == "nt"
@@ -363,9 +365,49 @@ def _crosses_drives(exc: OSError) -> bool:
     return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
 
 
+def _in_cloud(info: os.stat_result) -> bool:
+    return is_cloud_only("", getattr(info, "st_file_attributes", 0), stat.S_ISDIR(info.st_mode))
+
+
+def _holds_cloud_only(folder: str) -> bool:
+    pending = [folder]
+    while pending:
+        for entry in _entries(pending.pop()):
+            info = entry.stat(follow_symlinks=False)
+            if leads_elsewhere(info):
+                continue
+            if _in_cloud(info):
+                return True
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(entry.path)
+    return False
+
+
+def _keep_in_cloud_folder(src: str, dst: str) -> None:
+    """Refuse to take files that are only in the cloud out of the folder their sync app looks after.
+
+    Windows would download a single file for that. In a folder it moves the empty stand-ins without a
+    word, and nothing can fill them any more.
+    """
+    info = os.lstat(src)
+    folder = stat.S_ISDIR(info.st_mode)
+    if leads_elsewhere(info) or not folder and not _in_cloud(info):
+        return
+    home, parent = sync_root(src), os.path.dirname(dst)
+    if home == sync_root(parent) if home is not None else info.st_dev == os.stat(parent).st_dev:
+        return
+    if not folder:
+        raise StepError("It's only in the cloud, and moving it out of its sync folder would download it. "
+                        "Make it available offline first.")
+    if _in_cloud(info) or _holds_cloud_only(src):
+        raise StepError("It holds files that are only in the cloud, and they'd be lost outside their sync "
+                        "folder. Make them available offline first.")
+
+
 def move_file(src: str, dst: str) -> None:
     """Move a file to *dst*, which must be free and in a folder that exists."""
     try:
+        _keep_in_cloud_folder(src, dst)
         if os.stat(src).st_dev == os.stat(os.path.dirname(dst)).st_dev:
             try:
                 _rename_new(src, dst)
@@ -393,6 +435,7 @@ def move_file(src: str, dst: str) -> None:
 def rename_folder(src: str, dst: str) -> None:
     """Move a folder, or a link of any kind, in one step on the drive it's already on."""
     try:
+        _keep_in_cloud_folder(src, dst)
         _rename_new(src, dst)
     except OSError as exc:
         if _crosses_drives(exc):

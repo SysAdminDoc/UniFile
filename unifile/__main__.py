@@ -202,6 +202,8 @@ def _cmd_scan(args) -> int:
         counts = result["left_alone"]["counts"]
         if counts:
             print(f"  left alone:  {describe(counts)}")
+        if result["cloud_only"]:
+            print(f"  cloud only:  {result['cloud_only']} (sorted by name and date, not downloaded)")
         for item in result["left_alone"]["items"]:
             if item["reason"] == "project":
                 print(f"  kept whole:  {item['path']} ({item['detail']})")

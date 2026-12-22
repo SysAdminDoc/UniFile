@@ -17,12 +17,13 @@ All notable changes to UniFile will be documented in this file.
 - Tools > Convert Photos to JPG turns HEIC and WebP photos into JPGs when you ask for it. It never replaces a file, leaves animated and transparent pictures alone, sends the originals to the Recycle Bin and can be undone.
 - Projects and installed apps stay in one piece. A folder with a Git repository, a `package.json`, a Visual Studio, Python, Unity, Unreal, Godot or Blender project, or an uninstaller in it is never sorted file by file. Allow any of them one by one in Tools > Protected Paths > Projects and Apps.
 - Every scan says what it left alone and why: links, protected folders, unfinished downloads, Office lock files, projects and apps. `unifile scan` prints it and has it in its `--json` output.
+- Files that are only in the cloud (OneDrive, Dropbox, iCloud Drive and others) are sorted by name and date, and scans say how many there were. They stay online only. Moving one out of its sync folder is refused, with the reason.
 - `--tray` starts UniFile in the system tray, and Folder Rules has a switch to start it there when you sign in to Windows.
 
 ### Changed
 - UniFile needs Python 3.11 or newer when you run it from source. The Windows app brings its own.
 - The libraries that open photos, PDFs, archives and Photoshop files start at newer, fixed versions.
-- The portable ZIP is about half the size, 323 MB instead of 627 MB.
+- The portable ZIP is about half the size, 325 MB instead of 627 MB.
 - The packaged Windows app is under GPL v3 because it contains PyQt6. The source code is still MIT. The ZIP has a `licenses` folder with the license of everything inside it.
 - The ZIP's checksum file has the same name as the ZIP, with `.sha256` at the end.
 - With Docker, only UniFile and the computer it runs on can reach Ollama. Set `OLLAMA_BIND=0.0.0.0` if you want to share it. The Ollama version is fixed too, so it won't change by itself.
@@ -39,6 +40,8 @@ All notable changes to UniFile will be documented in this file.
 - When a Natural Language Rules plan failed and some files couldn't go back, their holding folder was deleted with the files in it. It stays now, and the window has a button that opens it.
 - Read-only files can be moved to another drive.
 - Undo no longer moves a file that you changed after the move. It leaves that file where it is, lists the reason and undoes the rest. History from older versions opens and undoes too.
+- Scans, duplicate checks and previews no longer download files that are only in the cloud just to look at them.
+- Moving a folder out of OneDrive or another sync folder could leave online-only files behind as empty shells that never open again. UniFile stops and tells you to make them available offline first.
 - Every tool goes through folders the same way now. Unfinished downloads and Office lock files are never sorted, junctions and links to other folders are never followed, and protected folders are left out. Some tools used to miss one or more of these.
 - PC Files listed a folder and also the files inside it when the scan depth was 1 or more. Applying moved the folder first and then failed on each file. A folder is only listed when nothing inside it is.
 - A duplicate scan that failed said "No duplicates found". It shows the error now.

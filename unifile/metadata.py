@@ -40,6 +40,7 @@ from unifile.bootstrap import (  # noqa: E402  -- constants block above needs to
     HAS_PYTHON_PPTX,
     HAS_RARFILE,
 )
+from unifile.cloud_storage import is_placeholder_file  # noqa: E402
 from unifile.config import _APP_DATA_DIR  # noqa: E402
 from unifile.credentials import get_credential, set_credential  # noqa: E402
 from unifile.network import request_json  # noqa: E402
@@ -113,6 +114,8 @@ def _read_zone_identifier_url(filepath: str) -> str:
 def extract_prproj_metadata(filepath: str) -> list:
     """Extract sequence/clip names from .prproj files (gzipped XML).
     Returns list of name strings useful for categorization."""
+    if is_placeholder_file(filepath):
+        return []
     names = []
     try:
         with gzip.open(filepath, 'rt', encoding='utf-8', errors='ignore') as f:
@@ -140,7 +143,7 @@ def extract_prproj_metadata(filepath: str) -> list:
 def extract_psd_metadata(filepath: str) -> list:
     """Extract layer names and metadata from .psd files via psd-tools.
     Falls back gracefully if psd-tools not installed."""
-    if not HAS_PSD_TOOLS:
+    if not HAS_PSD_TOOLS or is_placeholder_file(filepath):
         return []
     names = []
     try:
@@ -372,6 +375,8 @@ def _extract_file_content(file_path: str, max_chars: int = 800) -> str:
     Never raises exceptions. Supports PDF, Word, Excel, PowerPoint, PSD, audio, HTML,
     and plain text/code files.
     """
+    if is_placeholder_file(file_path):
+        return ''
     try:
         fsize = os.path.getsize(file_path)
         if fsize == 0 or fsize > _CONTENT_MAX_FILE_SIZE:
@@ -514,8 +519,11 @@ class MetadataExtractor:
 
         On Windows, Shell properties (title, author, keywords, rating,
         etc.) are merged in after the format-specific extraction.
+        A file that's only in the cloud has none, since reading any would download it.
         """
         meta = {}
+        if is_placeholder_file(filepath):
+            return meta
         try:
             ext = os.path.splitext(filepath)[1].lower()
             if ext in _META_IMAGE_EXTS:
@@ -1016,6 +1024,8 @@ class ArchivePeeker:
     def peek(filepath) -> dict:
         """Returns {'file_count': N, 'total_size': N, 'extensions': Counter, 'names': list[:20]}"""
         result = {'file_count': 0, 'total_size': 0, 'extensions': Counter(), 'names': []}
+        if is_placeholder_file(filepath):
+            return result
         ext = os.path.splitext(filepath)[1].lower()
         try:
             if ext == '.zip':

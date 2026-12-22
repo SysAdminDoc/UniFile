@@ -22,6 +22,7 @@ try:
 except ImportError:
     _rfuzz = None
 
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import _APP_DATA_DIR, _PC_SCAN_CACHE_DB
 from unifile.sqlite_policy import connect_sqlite
 
@@ -466,6 +467,8 @@ def _extract_filename_date(name: str) -> dict:
 
 def _content_mime(filepath: str) -> str:
     """Return the MIME type that the file's own bytes point to, or an empty string."""
+    if is_placeholder_file(filepath):
+        return ''
     if HAS_MAGIC:
         return _magic.from_file(filepath, mime=True) or ''
     if _puremagic is None:

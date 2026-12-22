@@ -315,7 +315,7 @@ def expand_destination_template(template: str, path: str, root: str) -> str:
 
 
 def _iter_rule_files(root: str, skipped: Skipped):
-    for found in Walk(root, skipped=skipped):
+    for found in Walk(root, cloud=True, skipped=skipped):
         if _real_path_within(found.path, root):
             yield os.path.abspath(found.path)
 

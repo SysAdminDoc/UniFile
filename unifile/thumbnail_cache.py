@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import _APP_DATA_DIR
 from unifile.sqlite_policy import connect_sqlite
 
@@ -297,6 +298,8 @@ def get_thumbnail_cache() -> ThumbnailCache:
 
 def encode_thumbnail(path: str, size: int) -> bytes | None:
     """Load and PNG-encode a source image for synchronous panel previews."""
+    if is_placeholder_file(path):
+        return None
     try:
         from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
         from PyQt6.QtGui import QImage

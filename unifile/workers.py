@@ -44,6 +44,7 @@ from unifile.categories import (
     _score_aep,
 )
 from unifile.classifier import tiered_classify
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import is_protected
 from unifile.csv_rules import check_csv_rules, preload_csv_rules
 from unifile.duplicates import _PHASH_IMAGE_EXTS, ProgressiveDuplicateDetector
@@ -1809,8 +1810,9 @@ class ScanFilesWorker(QThread):
                     except Exception as e:
                         self.log.emit(f"    [RULE] Evaluation error on {name}: {e}")
 
-                # Plugin classifiers
-                if not is_folder:
+                # Plugin classifiers. They get the file itself, and reading it would download it.
+                in_cloud = not is_folder and is_placeholder_file(fpath_str)
+                if not is_folder and not in_cloud:
                     try:
                         plug_result = PluginManager.run_classifiers(fpath_str, item_meta)
                         if plug_result:
@@ -1834,8 +1836,8 @@ class ScanFilesWorker(QThread):
                     except Exception as e:
                         self.log.emit(f"    [LEARNED] Prediction error on {name}: {e}")
 
-                # Store in cache for next scan
-                if not is_folder and fsize > 0:
+                # Store in cache for next scan. Once a cloud file is here, there's more to go by.
+                if not is_folder and fsize > 0 and not in_cloud:
                     cache.store(fpath_str, fmtime, fsize, cat, conf, method, item_meta)
 
             pair_suffix = " + JPEG pair" if raw_family and raw_family.is_paired else ""
@@ -1889,8 +1891,8 @@ class ScanFilesWorker(QThread):
         ignore = IgnoreFilter.from_directory(str(src))
         if ignore.has_rules:
             self.log.emit(f"  Loaded .unifile_ignore ({len(ignore.patterns)} patterns)")
-        walk = Walk(src, depth=self.scan_depth, ignore=ignore, leave=self._is_junk, protected=is_protected,
-                    cancel=lambda: self._cancelled)
+        walk = Walk(src, depth=self.scan_depth, cloud=True, ignore=ignore, leave=self._is_junk,
+                    protected=is_protected, cancel=lambda: self._cancelled)
         try:
             for folder in walk.folders():
                 if self.include_files:
@@ -2052,6 +2054,10 @@ class VisionRunnable(QRunnable):
     def run(self):
         result = {}
         fname = os.path.basename(self.filepath)
+        if is_placeholder_file(self.filepath):
+            self.signals.log.emit(f"    [VISION] {fname}: only in the cloud")
+            self.signals.result_ready.emit(self.index, result)
+            return
         try:
             # ── Vision description via Ollama ────────────────────────────────
             if self.vision_model and self.ollama_url:
@@ -2650,7 +2656,8 @@ class ScanFilesLLMWorker(QThread):
                 result['vision_suggested_name'] = content_data.get('suggested_name', '')
 
             # ── Store in cache for next scan ─────────────────────────────────
-            if not bd['is_folder'] and bd['fsize'] > 0 and bd.get('fmtime', 0) > 0:
+            if (not bd['is_folder'] and bd['fsize'] > 0 and bd.get('fmtime', 0) > 0
+                    and not is_placeholder_file(str(bd['item_path']))):
                 cache_meta = dict(item_meta)
                 cache_meta['_cached_detail'] = reason or ''
                 if vision_data:
@@ -2674,9 +2681,7 @@ class ScanFilesLLMWorker(QThread):
             ext = os.path.splitext(str(item_path))[1].lower()
             if ext not in _PHASH_IMAGE_EXTS:
                 return False
-            if fsize > vision_max_bytes:
-                return False
-            return True
+            return fsize <= vision_max_bytes and not is_placeholder_file(str(item_path))
 
         def _vision_fuzzy_match_category(raw_text, cat_names_list):
             """Try to find a category name mentioned in free-text vision output."""

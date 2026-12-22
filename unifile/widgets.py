@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import (
     _APP_DATA_DIR,
     append_watch_event,
@@ -255,6 +256,8 @@ class ThumbnailLoader(QRunnable):
         self.setAutoDelete(True)
 
     def run(self):
+        if is_placeholder_file(self.file_path):
+            return
         try:
             img = QImage(self.file_path)
             if img.isNull():
@@ -914,7 +917,7 @@ class FilePreviewPanel(QWidget):
         # Text excerpt for text-like files
         text_exts = {'.txt', '.md', '.py', '.js', '.ts', '.html', '.css', '.json', '.xml',
                      '.yaml', '.yml', '.csv', '.log', '.ini', '.cfg', '.sh', '.bat'}
-        if ext in text_exts:
+        if ext in text_exts and not is_placeholder_file(filepath):
             try:
                 with open(filepath, encoding='utf-8', errors='replace') as f:
                     excerpt = f.read(500)

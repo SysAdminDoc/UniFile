@@ -117,6 +117,7 @@ class Skipped:
     """What a walk left alone, and why."""
     counts: Counter = field(default_factory=Counter)
     items: list[LeftAlone] = field(default_factory=list)
+    cloud_only: int = 0  # files that weren't left alone, but may only be sorted by name, size and date
 
     def add(self, path: str, reason: str, detail: str = "") -> None:
         self.counts[reason] += 1
@@ -130,10 +131,11 @@ class Skipped:
 
     def lines(self) -> list[str]:
         """The summary, then each project with the reason, for a scan's log."""
-        if not self.counts:
-            return []
-        return [f"Left alone: {self.summary()}"] + [
-            f"  Kept whole: {item.path} - {item.detail}" for item in self.items if item.reason == "project"]
+        lines = [f"Left alone: {self.summary()}"] if self.counts else []
+        lines += [f"  Kept whole: {item.path} - {item.detail}" for item in self.items if item.reason == "project"]
+        if self.cloud_only:
+            lines.append(f"Cloud only: {self.cloud_only:,} sorted by name and date, without downloading")
+        return lines
 
     def to_dict(self, limit: int = 200) -> dict:
         return {"counts": {reason: self.counts[reason] for reason in LABELS if self.counts[reason]},
@@ -233,23 +235,22 @@ class Walk:
             is_folder = stat.S_ISDIR(listed.st_mode)
             cloud = is_cloud_only(entry.name, getattr(listed, "st_file_attributes", 0), is_folder)
             reason = self._reason(path, entry.name, listed, is_folder)
-            if reason is None and cloud:
+            if reason is None and cloud and (is_folder or not self._cloud):
                 reason = "cloud"
-                if self._cloud and not is_folder:
-                    # Its listing is all there is to go by. Asking for more could fetch it.
-                    folder.files.append(Found(path, listed, cloud=True))
             if reason is None and is_folder:
                 folder.folders.append(path)
                 return
             if reason is None:
-                # A listing can be behind for a file with a second name or one being written.
-                info = os.lstat(path)
+                # A listing can be behind for a file with a second name or one being written. For a file
+                # that's only in the cloud it's all there is to go by.
+                info = listed if cloud else os.lstat(path)
                 if self._unfinished(entry.name, info, downloads):
                     reason = "unfinished"
                 else:
                     reason = self._leave(path, entry.name, False) if self._leave else None
                 if reason is None:
-                    folder.files.append(Found(path, info))
+                    folder.files.append(Found(path, info, cloud))
+                    self.skipped.cloud_only += cloud
                     return
         except FileNotFoundError:
             return  # gone since the folder was listed

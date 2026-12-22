@@ -9,6 +9,7 @@ import subprocess
 from collections import defaultdict
 
 from unifile.bootstrap import HAS_PILLOW
+from unifile.cloud_storage import is_placeholder_file
 
 # PIL/cv2 availability is tracked via HAS_PILLOW (imported from bootstrap);
 # the earlier try-imports here never set a flag and went unused.
@@ -372,6 +373,11 @@ class ProgressiveDuplicateDetector:
         self.dup_map.clear()
         self._group_counter = 0
         self._cancel = cancel
+        in_cloud = {entry[0] for entry in file_entries if is_placeholder_file(entry[0])}
+        if in_cloud:
+            file_entries = [entry for entry in file_entries if entry[0] not in in_cloud]
+            if log_cb:
+                log_cb(f"  [DEDUP] {len(in_cloud)} cloud only, not compared")
         entries, links, stamps = physical_files(file_entries)
         hidden = len(file_entries) - len(entries) - sum(len(names) for names in links.values())
         if log_cb and hidden:

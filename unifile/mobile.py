@@ -8,6 +8,8 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
 
+from unifile.cloud_storage import is_placeholder_file
+
 _MOBILE_PAGE = """<!doctype html>
 <html lang="en">
 <head>
@@ -306,6 +308,8 @@ def register_mobile_routes(app, service) -> None:
         try:
             path = service._allowed_file(payload["absolute_path"])
         except (OSError, PermissionError, ValueError):
+            abort(404)
+        if is_placeholder_file(path):
             abort(404)
         if path.stat().st_size > 12 * 1024 * 1024:
             abort(413)

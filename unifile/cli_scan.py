@@ -105,7 +105,7 @@ def _walk(source: Path, destination_roots: list[Path]) -> Walk:
     def leave(path: str, _name: str, is_folder: bool) -> str | None:
         return "destination" if is_folder and any(_inside(path, root) for root in destination_roots) else None
 
-    return Walk(source, protected=is_protected, leave=leave)
+    return Walk(source, cloud=True, protected=is_protected, leave=leave)
 
 
 def _apply_rule_classification(
@@ -285,6 +285,7 @@ def scan_directory(
         "failed": failed,
         "errors": errors,
         "left_alone": walk.skipped.to_dict(),
+        "cloud_only": walk.skipped.cloud_only,
     }
     if apply_rules:
         if dry_run:

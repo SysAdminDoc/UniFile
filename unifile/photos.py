@@ -23,6 +23,7 @@ try:
 except ImportError:
     pass
 
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import _APP_DATA_DIR, _FACE_DB_FILE
 
 _PHOTO_SETTINGS_FILE = os.path.join(_APP_DATA_DIR, 'photo_settings.json')
@@ -206,6 +207,8 @@ def _get_haar_face_cascade():
 def _detect_faces_full(filepath: str, face_db: 'FaceDB') -> dict:
     """Full face recognition via face_recognition library.
     Returns {'face_count': int, 'persons': [str], 'primary_person': str}."""
+    if is_placeholder_file(filepath):
+        return {'face_count': 0, 'persons': [], 'primary_person': ''}
     try:
         from PIL import Image as _PILImage
         img = _face_recognition.load_image_file(filepath)
@@ -250,7 +253,7 @@ def _detect_faces_full(filepath: str, face_db: 'FaceDB') -> dict:
 def _detect_faces_count_only(filepath: str) -> int:
     """Haar cascade fallback for face count only. Returns count, -1 on error."""
     cascade = _get_haar_face_cascade()
-    if cascade is None:
+    if cascade is None or is_placeholder_file(filepath):
         return -1
     try:
         img = _cv2.imread(filepath)
@@ -294,7 +297,7 @@ def _reverse_geocode(lat: float, lon: float) -> dict:
 
 def _compute_blur_score(filepath: str) -> float:
     """Compute blur score via Laplacian variance. Lower = blurrier. Returns -1 on error."""
-    if not HAS_CV2:
+    if not HAS_CV2 or is_placeholder_file(filepath):
         return -1.0
     try:
         img = _cv2.imread(filepath, _cv2.IMREAD_GRAYSCALE)

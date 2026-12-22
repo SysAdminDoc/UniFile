@@ -45,6 +45,7 @@ from PyQt6.QtWidgets import (
     QTableView,
 )
 
+from unifile.cloud_storage import is_placeholder_file
 from unifile.confidence import ConfidenceTiers, confidence_tier_text
 from unifile.thumbnail_cache import get_thumbnail_cache, thumbnail_key
 
@@ -636,6 +637,8 @@ class _ThumbnailLoader(QRunnable):
         self.signals = _ThumbnailSignals()
 
     def run(self) -> None:
+        if is_placeholder_file(self.path):
+            return
         try:
             image = QImage(self.path)
             if image.isNull():

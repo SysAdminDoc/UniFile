@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
 )
 from sqlalchemy.orm import Session
 
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import get_active_stylesheet, get_active_theme
 
 _IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.tiff', '.tif', '.bmp', '.webp', '.gif'}
@@ -75,6 +76,8 @@ class OcrWorker(QThread):
                 ext  = Path(file_path).suffix.lower()
                 text = ''
                 try:
+                    if is_placeholder_file(file_path):
+                        continue
                     if ext in _PDF_EXTS:
                         text = self._ocr_pdf(file_path, has_tess, has_easy)
                     elif ext in _IMAGE_EXTS:
