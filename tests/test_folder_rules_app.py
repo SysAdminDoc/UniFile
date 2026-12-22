@@ -643,6 +643,9 @@ def test_saving_and_reading_at_the_same_time_never_loses_rules(box, other_progra
         reader.start()
     try:
         assert all(box.service.store.save(document) for _ in range(60))
+        late = time.monotonic() + 60
+        while len(counts) <= 20 and time.monotonic() < late:  # a busy PC gives the readers fewer turns
+            assert box.service.store.save(document)
     finally:
         stop.append(True)
         for reader in readers:
