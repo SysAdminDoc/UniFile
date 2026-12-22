@@ -905,8 +905,14 @@ class RuleEditorDialog(QDialog):
                'path_contains', 'name_regex', 'content', 'has_ocr_text',
                'camera_model', 'width', 'height',
                'duration', 'artist', 'album']
-    _OPS = ['eq', 'neq', 'gt', 'lt', 'gte', 'lte', 'contains', 'not_contains',
-            'matches', 'startswith', 'endswith']
+    _OPS = {
+        'eq': 'is', 'neq': 'is not', 'contains': 'contains', 'not_contains': "doesn't contain",
+        'startswith': 'starts with', 'endswith': 'ends with', 'matches': 'matches pattern (regex)',
+        'in_list': 'is one of (a, b, c)', 'not_in_list': 'is none of (a, b, c)',
+        'gt': 'is more than', 'lt': 'is less than', 'gte': 'is at least', 'lte': 'is at most',
+        'size_gt_mb': 'is larger than (MB)', 'size_lt_mb': 'is smaller than (MB)',
+        'older_than_days': 'is older than (days)', 'newer_than_days': 'is newer than (days)',
+    }
 
     def __init__(self, categories, parent=None):
         super().__init__(parent)
@@ -1001,7 +1007,31 @@ class RuleEditorDialog(QDialog):
         self.lst_conditions = QListWidget()
         self.lst_conditions.setAlternatingRowColors(True)
         self.lst_conditions.setMaximumHeight(120)
+        self.lst_conditions.currentRowChanged.connect(self._load_condition)
         right.addWidget(self.lst_conditions)
+        self._current_conditions = []
+        self.row_condition = QWidget()
+        cond_edit = QHBoxLayout(self.row_condition)
+        cond_edit.setContentsMargins(0, 0, 0, 0)
+        self.cmb_cond_field = QComboBox()
+        self.cmb_cond_field.setAccessibleName("Condition field")
+        for field in self._FIELDS:
+            self.cmb_cond_field.addItem(field.replace('_', ' '), field)
+        self.cmb_cond_op = QComboBox()
+        self.cmb_cond_op.setAccessibleName("Condition comparison")
+        for op, label in self._OPS.items():
+            self.cmb_cond_op.addItem(label, op)
+        self.txt_cond_value = QLineEdit()
+        self.txt_cond_value.setAccessibleName("Condition value")
+        self.txt_cond_value.setPlaceholderText("Value to compare with")
+        cond_edit.addWidget(self.cmb_cond_field, 1)
+        cond_edit.addWidget(self.cmb_cond_op, 1)
+        cond_edit.addWidget(self.txt_cond_value, 2)
+        self.row_condition.setEnabled(False)
+        self.cmb_cond_field.currentIndexChanged.connect(self._edit_condition)
+        self.cmb_cond_op.currentIndexChanged.connect(self._edit_condition)
+        self.txt_cond_value.textChanged.connect(self._edit_condition)
+        right.addWidget(self.row_condition)
         cond_btns = QHBoxLayout()
         self.btn_add_cond = QPushButton("Add Condition")
         self.btn_add_cond.setProperty("class", "toolbar")
@@ -1054,7 +1084,6 @@ class RuleEditorDialog(QDialog):
         lay.addWidget(right_panel, 2)
         root.addLayout(lay, 1)
         self._refresh_list()
-        self._current_conditions = []
 
     def _refresh_list(self):
         self.lst_rules.clear()
@@ -1086,7 +1115,7 @@ class RuleEditorDialog(QDialog):
         if idx >= 0:
             self.cmb_category.setCurrentIndex(idx)
         self.txt_rename.setText(rule.get('action_rename', ''))
-        self._current_conditions = list(rule.get('conditions', []))
+        self._current_conditions = [dict(cond) for cond in rule.get('conditions', [])]
         self._refresh_conditions()
         self.lbl_editor_hint.setText(
             f"Editing '{rule.get('name', 'Unnamed')}'. Review conditions first, then confirm the category and optional rename."
@@ -1094,10 +1123,39 @@ class RuleEditorDialog(QDialog):
         self.btn_delete_rule.setEnabled(True)
         self.btn_clone_rule.setEnabled(True)
 
+    def _condition_text(self, cond):
+        op = cond.get('op', '?')
+        return f"{str(cond.get('field', '?')).replace('_', ' ')} {self._OPS.get(op, op)} \"{cond.get('value', '')}\""
+
+    def _load_condition(self, row):
+        """Show the selected condition in the edit row."""
+        chosen = 0 <= row < len(self._current_conditions)
+        self.row_condition.setEnabled(chosen)
+        cond = self._current_conditions[row] if chosen else {}
+        for widget in (self.cmb_cond_field, self.cmb_cond_op, self.txt_cond_value):
+            widget.blockSignals(True)
+        self.cmb_cond_field.setCurrentIndex(self.cmb_cond_field.findData(cond.get('field')))
+        self.cmb_cond_op.setCurrentIndex(self.cmb_cond_op.findData(cond.get('op')))
+        self.txt_cond_value.setText(str(cond.get('value', '')))
+        for widget in (self.cmb_cond_field, self.cmb_cond_op, self.txt_cond_value):
+            widget.blockSignals(False)
+
+    def _edit_condition(self):
+        """Write the edit row back into the selected condition."""
+        row = self.lst_conditions.currentRow()
+        if not 0 <= row < len(self._current_conditions):
+            return
+        cond = self._current_conditions[row]
+        cond['value'] = self.txt_cond_value.text()
+        for key, box in (('field', self.cmb_cond_field), ('op', self.cmb_cond_op)):
+            if box.currentData():  # an imported field this editor doesn't list stays as it was
+                cond[key] = box.currentData()
+        self.lst_conditions.item(row).setText(self._condition_text(cond))
+
     def _refresh_conditions(self):
         self.lst_conditions.clear()
         for c in self._current_conditions:
-            self.lst_conditions.addItem(f"{c.get('field', '?')} {c.get('op', '?')} \"{c.get('value', '')}\"")
+            self.lst_conditions.addItem(self._condition_text(c))
         count = len(self._current_conditions)
         self.lbl_conditions_hint.setText(
             f"{count} condition{'s' if count != 1 else ''} configured."
@@ -1109,7 +1167,10 @@ class RuleEditorDialog(QDialog):
     def _add_condition(self):
         self._current_conditions.append({'field': 'extension', 'op': 'eq', 'value': '.txt'})
         self._refresh_conditions()
-        self.lbl_editor_hint.setText("Condition added. Update it before saving the rule.")
+        self.lst_conditions.setCurrentRow(len(self._current_conditions) - 1)
+        self.txt_cond_value.setFocus()
+        self.txt_cond_value.selectAll()
+        self.lbl_editor_hint.setText("Condition added. Change it in the row below the list, then save the rule.")
 
     def _remove_condition(self):
         row = self.lst_conditions.currentRow()
@@ -1164,5 +1225,6 @@ class RuleEditorDialog(QDialog):
         )
 
     def _close_and_save(self):
+        self._save_current()
         RuleEngine.save_rules(self.rules)
         self.accept()
