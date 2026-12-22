@@ -33,3 +33,28 @@ def test_the_window_stays_open_with_the_reasons(history, tmp_path, qtbot):
     assert cache.load_operation_batches()[-1]["status"] == "partial"
     window.reject()
     assert not window.isVisible()
+
+
+def test_the_search_for_unfinished_runs_never_holds_up_closing(qtbot, monkeypatch):
+    import threading
+
+    from PyQt6 import sip
+
+    from unifile import journal, undo_mixin
+    go, crashes, answers = threading.Event(), [], []
+    monkeypatch.setattr(threading, "excepthook", crashes.append)
+    monkeypatch.setattr(journal, "recover", lambda: go.wait(20) and ["run"])
+
+    search = undo_mixin._Recovery()
+    search.found.connect(answers.append)
+    search.start()
+    go.set()
+    qtbot.waitUntil(lambda: answers == [["run"]])
+
+    go.clear()
+    search.start()
+    [thread] = [item for item in threading.enumerate() if item.name == "unifile-recovery"]
+    sip.delete(search)  # the window closed while a drive was slow to answer
+    go.set()
+    thread.join(20)
+    assert not thread.is_alive() and crashes == []

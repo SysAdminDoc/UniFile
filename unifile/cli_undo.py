@@ -43,8 +43,8 @@ def _list(batches: list[dict[str, Any]], as_json: bool) -> int:
 
 
 def run(args: Any) -> int:
-    from unifile.cache import load_operation_batches, replay_operation_log
-    from unifile.journal import recover
+    from unifile.cache import iter_operation_log_reverse, load_operation_batches, replay_operation_log
+    from unifile.journal import can_undo, recover
 
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):  # a file name the console can't show must not stop an undo
@@ -56,12 +56,15 @@ def run(args: Any) -> int:
         batches = load_operation_batches(batch_ids=[args.run])
     if not args.last and args.run is None:
         return _list(batches, args.json)
-    # A run whose other files can't be found any more must not keep --last from the one before it.
-    batch = next((item for item in reversed(batches) if _undoable(item) and (item["left"] or not args.last)), None)
-    if batch is None:
+    batches = [item for item in reversed(batches) if _undoable(item)]
+    if not batches:
         print("error: there's nothing to undo" if args.last else f"error: run {args.run} can't be undone",
               file=sys.stderr)
         return EXIT_USAGE
+    # A run whose files were edited or moved on since must not keep --last from the one before it. When that
+    # goes for all of them, trying the newest one says why.
+    batch = next((item for item in batches if args.last and can_undo(
+        list(iter_operation_log_reverse(batch_ids=[item["operation_batch_id"]])))), batches[0])
     result = replay_operation_log(batch_ids=[batch["operation_batch_id"]])
     if args.json:
         print(json.dumps({**_summary(batch), "restored": result["restored"], "problems": result["problems"]},

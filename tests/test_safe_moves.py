@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from unifile import cache, fileops
+from unifile import cache, cli_undo, fileops
 from unifile.fileops import NameTaken, StepError
 from unifile.journal import Journal, recover
 from unifile.models import RenameItem
@@ -180,7 +180,7 @@ def test_a_merge_that_fails_halfway_is_put_back_and_says_what_stayed(history, tm
 
 CRASH = """
 import os, sys
-from unifile import cache, fileops
+from unifile import cache, cli_undo, fileops
 from unifile.journal import Journal
 
 cache._UNDO_STACK_FILE, home = sys.argv[1], sys.argv[2]
@@ -495,6 +495,118 @@ def test_ctrl_c_right_after_a_move_still_leaves_it_undoable(place, monkeypatch):
     assert tree(place) == {"in/a.txt": "text"}
 
 
+@pytest.mark.skipif(os.name != "nt", reason="only Windows can keep others from reading a file")
+def test_a_file_in_use_puts_off_the_check_and_not_the_start(place):
+    src = cut_off(place)
+    moved = str(place / "out" / "a.txt")
+    fileops.copy_file(moved, str(src))
+    handle = fileops._open_shared(moved, 0xC0000000, 0)
+    try:
+        assert recover() == []
+    finally:
+        os.close(handle)
+    assert src.exists() and os.path.exists(moved)
+    recover()
+    assert src.exists() and not os.path.exists(moved)
+
+
+def test_a_finished_move_is_kept_when_its_drive_is_away_and_the_old_name_is_taken(place, monkeypatch):
+    src = cut_off(place)
+    write(src, "a second download")
+    os.rename(place / "out", place / "away")
+    with monkeypatch.context() as unplugged:
+        unplugged.setattr("unifile.journal._drive_away", lambda path: "Q:" if "out" in path else "")
+        assert len(recover()) == 1
+    os.rename(place / "away", place / "out")
+    src.unlink()
+    assert cache.replay_operation_log()["restored"] == 1
+    assert src.read_text() == "first"
+
+
+# Moves to another drive -------------------------------------------------------------------
+
+@pytest.mark.parametrize("how", ["write", "replace"])
+def test_a_save_during_a_move_to_another_drive_is_never_lost(place, two_drives, monkeypatch, how):
+    src, dst = write(place / "c" / "log.txt", "line 1"), place / "d" / "log.txt"
+    dst.parent.mkdir()
+    real, told = fileops._rename_new, []
+
+    def save_meanwhile(source, target):
+        real(source, target)
+        try:  # another program saves right after the copy is complete
+            if how == "write":
+                src.write_text("line 1, line 2")
+            else:
+                os.replace(write(place / "c" / "log.tmp", "line 1, line 2"), src)
+        except OSError:
+            told.append("in use")
+
+    monkeypatch.setattr(fileops, "_rename_new", save_meanwhile)
+    try:
+        fileops.move_file(str(src), str(dst))
+    except StepError as exc:
+        assert "changed while it was being moved" in str(exc)
+        assert src.read_text() == "line 1, line 2" and not dst.exists()
+    else:
+        assert told == ["in use"], "the other program was told that it couldn't save"
+        assert dst.read_text() == "line 1" and not src.exists()
+
+
+def test_an_undo_that_was_cut_off_can_be_finished(place, two_drives):
+    before = {"c/a.txt": "one", "c/b.txt": "two", "c/c.txt": "three"}
+    for path, text in before.items():
+        write(place / path, text)
+    with Journal("test") as journal:
+        for name in ("a.txt", "b.txt", "c.txt"):
+            journal.move(str(place / "c" / name), str(place / "d" / name))
+    # It stopped after bringing b back, while a was still there twice and c was being copied.
+    fileops.copy_file(str(place / "d" / "a.txt"), str(place / "c" / "a.txt"))
+    fileops.move_file(str(place / "d" / "b.txt"), str(place / "c" / "b.txt"))
+    write(Path(fileops.temp_name(str(place / "c"))), "thr")
+    result = cache.replay_operation_log()
+    assert (result["restored"], result["problems"]) == (3, [])
+    assert tree(place) == before
+
+
+# Somebody else's things -------------------------------------------------------------------
+
+def test_undo_never_moves_another_folder_with_the_same_name(place):
+    for name in ("AE 1", "AE 2"):
+        write(place / name / "main.aep", name)
+    runs = []
+    for src, dst in (("AE 1", "Logo"), ("Logo", "Sorted"), ("AE 2", "Logo")):
+        with Journal("test") as journal:
+            journal.move(str(place / src), str(place / dst))
+        runs.append(journal.batch_id)
+    after = tree(place)
+
+    result = cache.replay_operation_log(batch_ids=[runs[0]])
+    assert (result["restored"], result["skipped"]) == (0, 1)
+    assert tree(place) == after
+
+    for run in reversed(runs):
+        assert cache.replay_operation_log(batch_ids=[run])["restored"] == 1
+    assert tree(place) == {"AE 1/main.aep": "AE 1", "AE 2/main.aep": "AE 2"}
+
+
+@pytest.mark.parametrize("kind", ["folder", "file"])
+def test_undoing_everything_leaves_what_took_a_name_in_the_middle(place, kind):
+    inside = "/text.txt" if kind == "folder" else ""
+    write(place / f"A{inside}", "real")
+    for src, dst in (("A", "B"), ("B", "C")):
+        with Journal("test") as journal:
+            journal.move(str(place / src), str(place / dst))
+    write(place / f"B{inside}", "somebody's own")
+
+    assert cache.replay_operation_log()["restored"] == 0
+    assert tree(place) == {f"B{inside}": "somebody's own", f"C{inside}": "real"}
+
+    os.rename(place / "B", place / "mine")
+    ids = [batch["operation_batch_id"] for batch in cache.load_operation_batches()]
+    assert cache.replay_operation_log(batch_ids=ids)["restored"] == 2
+    assert tree(place) == {f"A{inside}": "real", f"mine{inside}": "somebody's own"}
+
+
 # Trying again ------------------------------------------------------------------------------
 
 def test_undoing_an_older_run_first_can_be_tried_again(place):
@@ -576,3 +688,40 @@ def test_undo_from_the_command_line_says_what_it_left(tmp_path):
     assert undone.returncode == 1
     assert "report.pdf: it was changed after the move" in undone.stderr
     assert moved.read_text() == "edited since then"
+
+
+def undo_last():
+    return cli_undo.run(SimpleNamespace(last=True, run=None, json=False))
+
+
+@pytest.mark.parametrize("trouble", ["edited", "name taken", "gone"])
+def test_a_run_that_cannot_be_undone_does_not_keep_last_from_the_one_before(place, capsys, trouble):
+    for name in ("old", "new"):
+        write(place / f"{name}.txt", name)
+        with Journal("test") as journal:
+            journal.move(str(place / f"{name}.txt"), str(place / name / f"{name}.txt"))
+    moved = place / "new" / "new.txt"
+    if trouble == "gone":
+        moved.unlink()
+    else:
+        write(moved if trouble == "edited" else place / "new.txt", "somebody's own")
+
+    assert undo_last() == 0
+    assert (place / "old.txt").read_text() == "old"
+    assert undo_last() == 1, "nothing is left that can go back"
+    assert "new.txt: " in capsys.readouterr().err
+
+
+def test_last_comes_back_to_a_run_that_can_be_undone_by_now(place, capsys):
+    write(place / "zero.txt", "zero")
+    write(place / "a.txt", "text")
+    runs = []
+    for src, dst in (("zero.txt", "z/zero.txt"), ("a.txt", "mid/a.txt"), ("mid/a.txt", "end/a.txt")):
+        with Journal("test") as journal:
+            journal.move(str(place / src), str(place / dst))
+        runs.append(journal.batch_id)
+    assert cli_undo.run(SimpleNamespace(last=False, run=runs[1], json=False)) == 1
+    assert undo_last() == 0
+    assert (place / "mid" / "a.txt").exists()
+    assert undo_last() == 0
+    assert (place / "a.txt").exists() and not (place / "zero.txt").exists()

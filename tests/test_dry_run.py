@@ -71,3 +71,13 @@ def test_dry_run_moves_nothing_and_the_real_run_does(tmp_path, mode):
     real.wait_until(lambda: tree(source) != before)
     assert tree(source) != before, real.out.read_text(encoding="utf-8")
     assert len(tree(tmp_path)) >= len(before)
+
+
+def test_a_dry_run_window_never_starts_watching_folders(qtbot):
+    from types import SimpleNamespace
+
+    from unifile.folder_rules_mixin import FolderRulesController
+    watched = {"paused": False, "sets": [{"id": "1", "enabled": True, "watch": True, "folder": "x"}]}
+    controller = FolderRulesController(service=SimpleNamespace(document=lambda: watched), dry_run=True)
+    assert controller.sync() is False
+    assert not controller.watching

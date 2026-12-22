@@ -16,9 +16,10 @@ class FolderRulesController(QObject):
 
     event = pyqtSignal(str, object)  # carries watcher events over to the window's thread
 
-    def __init__(self, parent: QObject | None = None, service: FolderRules | None = None):
+    def __init__(self, parent: QObject | None = None, service: FolderRules | None = None, *, dry_run: bool = False):
         super().__init__(parent)
         self._service = service
+        self._dry_run = dry_run
         self._watcher: FolderWatcher | None = None
         self._stopping: list[FolderWatcher] = []
 
@@ -54,6 +55,8 @@ class FolderRulesController(QObject):
 
     def sync(self) -> bool:
         """Start or stop the watcher to fit the saved rules. Returns whether it runs."""
+        if self._dry_run:
+            return False  # a window that was opened to look must not sort anything by itself
         document = self.read()
         if document is None:
             return self.watching
@@ -88,7 +91,7 @@ class FolderRulesMixin:
 
     def _folder_rules_controller(self) -> FolderRulesController:
         if self._folder_rules is None:
-            self._folder_rules = FolderRulesController(self)
+            self._folder_rules = FolderRulesController(self, dry_run=bool(getattr(self, "_cli_dry_run", False)))
             self._folder_rules.event.connect(self._on_folder_rules_event)
             QApplication.instance().aboutToQuit.connect(self._folder_rules.shutdown)
         return self._folder_rules

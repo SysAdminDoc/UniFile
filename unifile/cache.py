@@ -500,12 +500,12 @@ def load_operation_batches(db_path=None, *, limit=None, batch_ids=None) -> list[
             batch = {
                 'operation_batch_id': row[0], 'timestamp': row[1],
                 'source_dir': row[2], 'mode': row[3], 'status': row[4],
-                'count': row[5], 'ops': [], 'left': 0,  # how many undo hasn't tried yet
+                'count': row[5], 'ops': [],
             }
             if isinstance(metadata, dict):
                 batch.update(metadata)
             for op_row in conn.execute(
-                'SELECT e.operation_json, e.status FROM operation_entries e '
+                'SELECT e.operation_json FROM operation_entries e '
                 f'WHERE e.batch_id=? AND {_IS_OPERATION} ORDER BY e.position', (row[0],)
             ):
                 try:
@@ -514,7 +514,6 @@ def load_operation_batches(db_path=None, *, limit=None, batch_ids=None) -> list[
                     continue
                 if isinstance(operation, dict):
                     batch['ops'].append(operation)
-                    batch['left'] += op_row[1] == 'applied'
             batches.append(batch)
         return batches
     except Exception:

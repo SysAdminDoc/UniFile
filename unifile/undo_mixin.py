@@ -1,19 +1,31 @@
 """The undo side of the main window: Undo History, and runs that were cut off."""
+import threading
 from datetime import datetime
 
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QObject, pyqtSignal
 
 from unifile.cache import load_operation_batches
 from unifile.dialogs import UndoTimelineDialog
 
 
-class _RecoveryWorker(QThread):
-    """Look for runs that never ended. Off the UI thread, because a drive may be slow to answer."""
+class _Recovery(QObject):
+    """Look for runs that never ended. Off the UI thread, because a drive may be slow to answer.
+
+    It may compare big files, and it can be cut off at any point and done again. So it runs in a
+    thread that never holds up closing the window.
+    """
     found = pyqtSignal(list)
 
-    def run(self):
+    def start(self):
+        threading.Thread(target=self._look, name="unifile-recovery", daemon=True).start()
+
+    def _look(self):
         from unifile.journal import recover
-        self.found.emit(recover())
+        runs = recover()
+        try:
+            self.found.emit(runs)
+        except RuntimeError:
+            pass  # the window closed in the meantime
 
 
 class UndoMixin:
@@ -50,9 +62,9 @@ class UndoMixin:
 
     def find_unfinished_runs(self):
         """Check once, after start, whether UniFile stopped in the middle of a run."""
-        self._recovery_worker = _RecoveryWorker(self)
-        self._recovery_worker.found.connect(self._on_unfinished_runs)
-        self._recovery_worker.start()
+        self._recovery = _Recovery(self)
+        self._recovery.found.connect(self._on_unfinished_runs)
+        self._recovery.start()
 
     def _on_unfinished_runs(self, runs):
         if not runs:

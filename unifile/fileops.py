@@ -14,10 +14,12 @@ import struct
 import uuid
 from collections.abc import Container, Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from itertools import count
 from typing import Any
 
 TEMP_SUFFIX = ".unifile-part"
+DATE_SLACK_NS = 2_000_000_000  # FAT drives round dates to two seconds
 _WINDOWS = os.name == "nt"
 _CHUNK = 1024 * 1024
 
@@ -59,17 +61,50 @@ def path_key(path: str) -> str:
 def is_link(path: str) -> bool:
     """Return whether *path* is a symbolic link, a junction or a drive mounted as a folder."""
     try:
-        info = os.lstat(path)
+        return leads_elsewhere(os.lstat(path))
     except OSError:
         return False
-    if stat.S_ISLNK(info.st_mode):
-        return True
-    # Cloud placeholders are reparse points too, but only these two lead somewhere else.
-    return getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+
+
+def leads_elsewhere(info: os.stat_result) -> bool:
+    """Like :func:`is_link`, for something already looked at."""
+    # Cloud placeholders are reparse points too, but only links and mount points lead somewhere else.
+    return (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1))
 
 
 def is_folder(path: str) -> bool:
     return os.path.isdir(path) and not is_link(path)
+
+
+def identity(path: str) -> str:
+    """Return what a folder keeps when it's renamed, to tell it from a newer one with the same name."""
+    info = os.lstat(path)
+    if not _WINDOWS or _numbers_files(path):
+        return str(info.st_ino)
+    return f"made {getattr(info, 'st_birthtime_ns', info.st_ctime_ns)}"
+
+
+def _numbers_files(path: str) -> bool:
+    """Return whether the drive gives a file one number for life. On FAT a rename changes it."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32")
+    root = ctypes.create_unicode_buffer(32768)
+    flags = wintypes.DWORD()
+    return bool(kernel.GetVolumePathNameW(ctypes.c_wchar_p(path), root, len(root))
+                and kernel.GetVolumeInformationW(root, None, 0, None, None, ctypes.byref(flags), None, 0)
+                and flags.value & 0x01000000)  # FILE_SUPPORTS_OPEN_BY_FILE_ID
+
+
+def full_name(path: str) -> str:
+    """Write out short names such as PHOTOS~1, which is how the Recycle Bin remembers a file."""
+    if not _WINDOWS or "~" not in path:
+        return path
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.WinDLL("kernel32").GetLongPathNameW(ctypes.c_wchar_p(path), buffer, len(buffer))
+    return buffer.value if size else path
 
 
 def make_folders(path: str) -> list[str]:
@@ -205,6 +240,21 @@ def stamp(path: str) -> tuple[int, int]:
     return info.st_size, info.st_mtime_ns
 
 
+def copy_creation_date(src: str, dst: str) -> None:
+    if not _WINDOWS:
+        return
+    import ctypes
+    import msvcrt
+    info = os.stat(src)
+    made = ctypes.c_ulonglong(getattr(info, "st_birthtime_ns", info.st_ctime_ns) // 100 + 116_444_736_000_000_000)
+    handle = _open_shared(dst, 0x100)  # FILE_WRITE_ATTRIBUTES
+    try:
+        ctypes.WinDLL("kernel32").SetFileTime(ctypes.c_void_p(msvcrt.get_osfhandle(handle)), ctypes.byref(made),
+                                              None, None)
+    finally:
+        os.close(handle)
+
+
 def make_own(path: str, mtime_ns: int) -> None:
     """Give a copy made from another file its own date back, without that file's write protection."""
     if _WINDOWS:
@@ -222,6 +272,91 @@ def copy_file(src: str, dst: str) -> None:
             raise
     except OSError as exc:
         _raise_readable(exc, src)
+
+
+def _open_shared(path: str, access: int, share: int = 7) -> int:
+    """Open a file on Windows with exactly this access, and say what others may do with it meanwhile."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                       wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    handle = create(path, access, share, None, 3, 0, None)  # OPEN_EXISTING
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(handle, os.O_RDONLY)
+
+
+class _Leaving:
+    """A file on its way to another drive. While it's open here, Windows lets nobody else write to it."""
+
+    def __init__(self, path: str):
+        self._path = path
+        self._handle = (_open_shared(path, 0x80000000, 1 | 4) if _WINDOWS  # read; others may read and delete
+                        else os.open(path, os.O_RDONLY))
+        self._before = os.fstat(self._handle)
+
+    def __enter__(self) -> _Leaving:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        os.close(self._handle)
+
+    def _check(self, now: os.stat_result) -> None:
+        before = self._before
+        if not os.path.samestat(now, before) or (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            raise StepError("The file changed while it was being moved, so it was left alone.")
+
+    def remove(self) -> None:
+        """Remove the file, unless it was changed or another one has its name by now."""
+        if not _WINDOWS:
+            self._check(os.stat(self._path))
+            os.remove(self._path)
+            return
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        set_information = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+        set_information.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        handle = _open_shared(self._path, 0x00010000 | 0x80)  # DELETE and FILE_READ_ATTRIBUTES
+        try:
+            self._check(os.fstat(handle))
+            flags = wintypes.DWORD(0x1 | 0x2 | 0x10)  # delete, free the name at once, even when it's read-only
+            if set_information(msvcrt.get_osfhandle(handle), 21, ctypes.byref(flags), 4):
+                return
+            with unlocked(self._path):  # FAT and network drives only know the older way
+                if not set_information(msvcrt.get_osfhandle(handle), 4, ctypes.byref(ctypes.c_byte(1)), 1):
+                    raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            os.close(handle)
+
+
+def _flush(path: str) -> None:
+    """Wait until a copy is on its drive and not just in memory, because the original goes away next."""
+    if not _WINDOWS:
+        handle = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(handle)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                raise
+        finally:
+            os.close(handle)
+        return
+    import ctypes
+    import msvcrt
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    with unlocked(path):
+        handle = _open_shared(path, 0x40000000)  # GENERIC_WRITE
+        try:
+            if not kernel.FlushFileBuffers(ctypes.c_void_p(msvcrt.get_osfhandle(handle))):
+                error = ctypes.get_last_error()
+                if error not in (1, 50):  # some network drives have no such thing
+                    raise ctypes.WinError(error)
+        finally:
+            os.close(handle)
 
 
 def _crosses_drives(exc: OSError) -> bool:
@@ -242,12 +377,16 @@ def move_file(src: str, dst: str) -> None:
         _raise_readable(exc, src)
     if is_link(src):
         raise StepError("A link can't be moved to another drive.")
-    copy_file(src, dst)
     try:
-        with unlocked(src):
-            os.remove(src)
+        with _Leaving(src) as original:
+            copy_file(src, dst)
+            try:
+                _flush(dst)
+                original.remove()
+            except (OSError, StepError):
+                _discard(dst)  # the original is still in place, so take the fresh copy away again
+                raise
     except OSError as exc:
-        _discard(dst)  # the original is still in place, so take the fresh copy away again
         _raise_readable(exc, src)
 
 
@@ -372,7 +511,8 @@ def recycle(path: str) -> None:
         raise StepError("The Recycle Bin didn't take the file, so it was left in place.")
 
 
-def _bin_record(path: str) -> tuple[str, int, int]:
+@lru_cache(maxsize=65536)
+def _bin_record(path: str, _written: int) -> tuple[str, int, int]:
     """Read one of the Recycle Bin's index files: the old path, the size and when it was deleted."""
     with open(path, "rb") as file:
         data = file.read()
@@ -384,34 +524,48 @@ def _bin_record(path: str) -> tuple[str, int, int]:
     return name.decode("utf-16-le", "replace").split("\0")[0], size, deleted
 
 
-def restore_recycled(path: str, size: int | None = None) -> None:
-    """Put the file that was last recycled from *path* back there. *size* rules out other ones."""
+def find_recycled(path: str, size: int | None = None, mtime_ns: int | None = None) -> tuple[str, str]:
+    """Find what was recycled from *path* and return the bin's index file and the file itself.
+
+    The size and date pick the right one when several files had that path. Without them it's the last one.
+    """
     if not _WINDOWS:
         raise StepError("it's in the trash. Restore it from there.")
+    path = os.path.abspath(path)
+    wanted = path_key(os.path.join(full_name(os.path.dirname(path)), os.path.basename(path)))
     found = []
-    bin_folder = os.path.join(os.path.splitdrive(os.path.abspath(path))[0] + os.sep, "$Recycle.Bin")
-    for owner in _names(bin_folder):  # other people's folders can't be read, so only one has anything
-        folder = os.path.join(bin_folder, owner)
-        for name in _names(folder):
-            if not name.upper().startswith("$I"):
+    bin_folder = os.path.join(os.path.splitdrive(path)[0] + os.sep, "$Recycle.Bin")
+    for owner in _entries(bin_folder):  # other people's folders can't be read, so only one has anything
+        for entry in _entries(owner.path):
+            if not entry.name.upper().startswith("$I"):
                 continue
-            index, content = os.path.join(folder, name), os.path.join(folder, "$R" + name[2:])
+            content = os.path.join(owner.path, "$R" + entry.name[2:])
             try:
-                old_path, old_size, deleted = _bin_record(index)
+                old_path, old_size, deleted = _bin_record(entry.path, entry.stat().st_mtime_ns)
+                if size not in (None, old_size) or path_key(old_path) != wanted:
+                    continue
+                info = os.stat(content)
             except (OSError, struct.error):
                 continue
-            if path_key(old_path) == path_key(path) and size in (None, old_size) and os.path.isfile(content):
-                found.append((deleted, index, content))
+            off = 0 if mtime_ns is None else abs(info.st_mtime_ns - mtime_ns)
+            if stat.S_ISREG(info.st_mode) and off <= DATE_SLACK_NS:
+                found.append((-off, deleted, entry.path, content))
     if not found:
         raise StepError("it isn't in the Recycle Bin any more.")
-    _deleted, index, content = max(found)
+    return max(found)[2:]
+
+
+def restore_recycled(path: str, size: int | None = None, mtime_ns: int | None = None) -> None:
+    """Put a recycled file back at *path*. See :func:`find_recycled` for how it's picked."""
+    index, content = find_recycled(path, size, mtime_ns)
     make_folders(os.path.dirname(path))
     move_file(content, path)
     _discard(index)
 
 
-def _names(folder: str) -> list[str]:
+def _entries(folder: str) -> list[os.DirEntry[str]]:
     try:
-        return os.listdir(folder)
+        with os.scandir(folder) as found:
+            return list(found)
     except OSError:
         return []
