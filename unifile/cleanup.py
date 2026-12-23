@@ -419,66 +419,6 @@ def scan_big_files(root: str, *, min_size_mb: float = 100.0, depth: int = 99,
     return results[:limit]
 
 
-# ── Duplicate Folder Scanner ─────────────────────────────────────────────────
-
-def scan_duplicate_folders(root: str, *, depth: int = 3,
-                           progress_cb: Callable = None) -> list[tuple]:
-    """Find folders with identical content (same files by hash).
-    Returns list of (canonical_folder, [duplicate_folders]) tuples."""
-    import hashlib
-    from collections import defaultdict
-
-    folder_hashes = {}  # path -> composite hash
-    root_depth = root.rstrip(os.sep).count(os.sep)
-
-    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
-        current_depth = dirpath.rstrip(os.sep).count(os.sep) - root_depth
-        if current_depth > depth:
-            continue
-
-        if not filenames:
-            continue
-
-        # Build composite hash from sorted file names + sizes
-        hasher = hashlib.sha256()
-        file_entries = []
-        try:
-            for fname in sorted(filenames):
-                fpath = os.path.join(dirpath, fname)
-                try:
-                    st = os.stat(fpath)
-                    file_entries.append((fname, st.st_size))
-                except OSError:
-                    continue
-        except PermissionError:
-            continue
-
-        if not file_entries:
-            continue
-
-        for fname, fsize in file_entries:
-            hasher.update(f"{fname}:{fsize}".encode())
-
-        folder_hashes[dirpath] = hasher.hexdigest()
-
-        if progress_cb:
-            progress_cb(f"Hashing: {dirpath}")
-
-    # Group by hash
-    hash_groups = defaultdict(list)
-    for path, h in folder_hashes.items():
-        hash_groups[h].append(path)
-
-    # Return only groups with duplicates
-    results = []
-    for h, paths in hash_groups.items():
-        if len(paths) > 1:
-            paths.sort(key=lambda p: len(p))  # shortest path = canonical
-            results.append((paths[0], paths[1:]))
-
-    return results
-
-
 # ── Orphaned Shortcut Scanner (Windows) ──────────────────────────────────────
 
 _VARIABLE = re.compile(r"%[^%\\]+%")
