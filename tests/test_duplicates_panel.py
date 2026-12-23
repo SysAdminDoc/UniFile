@@ -6,8 +6,9 @@ import sys
 import time
 
 import pytest
+from PyQt6.QtWidgets import QStyle
 
-from unifile import cache, duplicates, fileops, workers
+from unifile import cache, duplicates, fileops, keep_rules, workers
 from unifile.dialogs import duplicates as module
 from unifile.dialogs.duplicates import DuplicatePanel
 from unifile.duplicates import ProgressiveDuplicateDetector, ScanCancelled
@@ -18,6 +19,7 @@ RECYCLE, DELETE, LINK, MOVE = range(4)
 @pytest.fixture
 def home(history, tmp_path, monkeypatch):
     monkeypatch.setattr(module, "is_protected", lambda _path: False)
+    monkeypatch.setattr(keep_rules, "_RULES_FILE", str(tmp_path / "keep_rules.json"))
     monkeypatch.setattr(module.QMessageBox, "question",
                         lambda *_args: module.QMessageBox.StandardButton.Yes)
     folder = tmp_path / "home"
@@ -367,3 +369,77 @@ def test_files_another_program_has_locked_are_not_called_compared(home, panel, q
     scan(panel, qtbot, home)
     assert "couldn't be read" not in panel.lbl_status.text()
     assert sorted(rows(panel)) == ["a.txt", "b.txt"]
+
+
+def three_copies(home):
+    for number, folder in enumerate(("Photos", "Desktop", "Downloads")):
+        (home / folder).mkdir()
+        (home / folder / f"{folder}.txt").write_text("the same text")
+        os.utime(home / folder / f"{folder}.txt", (1_000 + number, 1_000 + number))
+
+
+def test_new_keep_rules_go_through_the_list_without_another_scan(home, panel, qtbot, monkeypatch):
+    three_copies(home)
+    for name in ("x.txt", "y.txt"):
+        (home / name).write_text("something else")
+        os.utime(home / name, (5_000, 5_000 + (name == "y.txt")))
+    scan(panel, qtbot, home)
+    panel._auto_select()
+    assert ticked(panel) == ["Desktop.txt", "Photos.txt", "x.txt"]
+    monkeypatch.setattr(ProgressiveDuplicateDetector, "detect", None)
+
+    panel._use_rules(keep_rules.normalize([{"kind": "folder", "on": True, "value": [str(home / "Photos")]}]))
+    texts = {name: row.text(4) for name, row in rows(panel).items()}
+    assert texts == {"Photos.txt": "KEEP", "Desktop.txt": "DUPLICATE", "Downloads.txt": "DUPLICATE",
+                     "x.txt": "DUPLICATE", "y.txt": "KEEP"}
+    assert ticked(panel) == ["x.txt"]  # the other group keeps another copy now, so its ticks were for the wrong files
+    assert sorted(group.text(1).split("decided by: ")[1] for group in panel._visible_groups()) == [
+        "Photos folder", "newest"]
+    assert "1 group now keeps another copy" in panel.lbl_status.text()
+    assert "Keeps: preferred folder, then largest" in panel.lbl_rules.text()
+    panel._auto_select()
+    assert ticked(panel) == ["Desktop.txt", "Downloads.txt", "x.txt"]
+
+    again = DuplicatePanel()
+    qtbot.addWidget(again)
+    assert again._rules == panel._rules
+
+
+def test_a_protected_copy_has_no_tick_box_and_no_action_takes_it(home, panel, qtbot):
+    three_copies(home)
+    panel._use_rules(keep_rules.normalize([
+        {"kind": "date", "on": True, "value": "newest"},
+        {"kind": "protected", "on": True, "value": [str(home / "Photos")]}]))
+    scan(panel, qtbot, home)
+    assert rows(panel)["Photos.txt"].text(4) == "PROTECTED"
+    assert rows(panel)["Photos.txt"].data(0, module.Qt.ItemDataRole.CheckStateRole) is None
+    assert "1 duplicate file " in panel.lbl_summary.text()
+    panel._auto_select()
+    assert ticked(panel) == ["Desktop.txt"]
+    panel._deselect_all()
+    assert rows(panel)["Photos.txt"].data(0, module.Qt.ItemDataRole.CheckStateRole) is None
+
+    tick(panel, "Photos.txt")  # a tick that shouldn't be there
+    apply(panel, qtbot, DELETE)
+    assert (home / "Photos" / "Photos.txt").exists()
+    assert "protected folders under Keep Rules" in rows(panel)["Photos.txt"].text(4)
+
+    panel._use_rules(keep_rules.normalize([]))
+    assert rows(panel)["Photos.txt"].data(0, module.Qt.ItemDataRole.CheckStateRole) is not None
+
+
+def test_the_tick_boxes_fit_in_their_column(panel):
+    for tree in panel._result_trees():
+        box = tree.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorWidth)
+        assert tree.columnWidth(0) >= 2 * tree.indentation() + box
+
+
+def test_the_list_picks_another_copy_when_the_one_to_keep_was_deleted_by_hand(home, panel, qtbot):
+    three_copies(home)
+    scan(panel, qtbot, home)
+    assert rows(panel)["Downloads.txt"].text(4) == "KEEP"
+    tick(panel, "Downloads.txt")
+    apply(panel, qtbot, DELETE)
+    assert {name: row.text(4) for name, row in rows(panel).items()} == {"Desktop.txt": "KEEP", "Photos.txt": "DUPLICATE"}
+    assert panel._visible_groups()[0].text(1) == "Group 1: 2 files, decided by: newest"
+    assert "1 duplicate file " in panel.lbl_summary.text()

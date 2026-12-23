@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -26,7 +27,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from unifile import fileops
+from unifile import fileops, keep_rules
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.config import get_active_stylesheet, get_active_theme, is_protected
 from unifile.fileops import StepError
@@ -38,15 +39,6 @@ from unifile.workers import format_size
 _RECYCLE, _DELETE, _LINK, _MOVE = range(4)  # the order of the entries in the Action box
 
 
-def _duplicate_match_type(info) -> str:
-    """Return the stable result type used by both duplicate surfaces."""
-    if getattr(info, "is_semantic", False):
-        return "Semantic"
-    if "(audio" in info.detail.lower():
-        return "Audio"
-    return "Visual" if info.is_perceptual else "Exact"
-
-
 def _file_size(path: str) -> int:
     try:
         return os.path.getsize(path)
@@ -55,16 +47,16 @@ def _file_size(path: str) -> int:
 
 
 def _is_spare(info) -> bool:
-    """Return whether removing this copy frees space. Hard links already share theirs."""
-    return not info.is_original and not info.linked_to
+    """Return whether this copy can go and that frees space. Hard links already share theirs."""
+    return not info.is_original and not info.linked_to and not info.protected
 
 
 def _new_duplicate_tree() -> QTreeWidget:
     tree = QTreeWidget()
     tree.setHeaderLabels(["", "File", "Size", "Modified", "Match Type"])
     tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)  # keeps the file name in sight
-    tree.setColumnWidth(0, 30)
-    tree.setColumnWidth(1, 400)
+    tree.setColumnWidth(0, 72)  # wide enough for the tick boxes, which are two levels in
+    tree.setColumnWidth(1, 470)
     tree.setColumnWidth(2, 80)
     tree.setColumnWidth(3, 140)
     tree.setColumnWidth(4, 140)
@@ -72,6 +64,28 @@ def _new_duplicate_tree() -> QTreeWidget:
     tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
     tree.setRootIsDecorated(True)
     return tree
+
+
+def _title_group(header: QTreeWidgetItem, members: list) -> None:
+    header.setText(1, f"Group {header.data(0, Qt.ItemDataRole.UserRole)}: {len(members)} files, "
+                      f"decided by: {members[0][1].reason}")
+    header.setToolTip(1, "Keep Rules picked the one to keep.")
+
+
+def _show_role(row: QTreeWidgetItem, info) -> None:
+    """Say what becomes of a file, and take the tick box away from one that always stays."""
+    role, color = (("KEEP", "#4ade80") if info.is_original else ("PROTECTED", "#4ade80") if info.protected
+                   else ("ALREADY LINKED", "#94a3b8") if info.linked_to else ("DUPLICATE", "#f87171"))
+    row.setText(4, role)
+    row.setForeground(4, QColor(color))
+    row.setToolTip(4, info.reason if info.is_original
+                   else "It's in one of the protected folders under Keep Rules." if info.protected
+                   else f"Shares its space with {info.linked_to}. Deleting it frees nothing." if info.linked_to
+                   else "")
+    if info.protected:
+        row.setData(0, Qt.ItemDataRole.CheckStateRole, None)
+    elif row.data(0, Qt.ItemDataRole.CheckStateRole) is None:
+        row.setCheckState(0, Qt.CheckState.Unchecked)
 
 
 def _populate_duplicate_tree(tree: QTreeWidget, groups: dict) -> None:
@@ -83,16 +97,15 @@ def _populate_duplicate_tree(tree: QTreeWidget, groups: dict) -> None:
         reverse=True,
     ):
         members.sort(key=lambda item: (not item[1].is_original, item[0]))
-        first = members[0]
-        match_type = _duplicate_match_type(first[1])
-        group_size = sum(_file_size(path) for path, _ in members)
+        match_type = members[0][1].kind
         header = QTreeWidgetItem([
-            "", f"Group {gid} — {len(members)} files",
-            format_size(group_size), "", match_type,
+            "", "", format_size(sum(_file_size(path) for path, _ in members)), "", match_type,
         ])
+        header.setData(0, Qt.ItemDataRole.UserRole, gid)
         header.setForeground(1, QColor("#4fc3f7"))
         header.setForeground(4, QColor("#a78bfa") if match_type != "Exact"
                              else QColor("#4ade80"))
+        _title_group(header, members)
         tree.addTopLevelItem(header)
 
         for path, info in members:
@@ -102,17 +115,11 @@ def _populate_duplicate_tree(tree: QTreeWidget, groups: dict) -> None:
             except OSError:
                 size = 0
                 modified = "-"
-            child = QTreeWidgetItem([
-                "", path, format_size(size), modified,
-                "KEEP" if info.is_original else "ALREADY LINKED" if info.linked_to else "DUPLICATE",
-            ])
+            child = QTreeWidgetItem(["", path, format_size(size), modified, ""])
             child.setCheckState(0, Qt.CheckState.Unchecked)
-            child.setForeground(4, QColor("#4ade80") if info.is_original
-                                else QColor("#94a3b8") if info.linked_to else QColor("#f87171"))
-            if info.linked_to:
-                child.setToolTip(4, f"Shares its space with {info.linked_to}. Deleting it frees nothing.")
             child.setData(0, Qt.ItemDataRole.UserRole, path)
             child.setData(1, Qt.ItemDataRole.UserRole, info)
+            _show_role(child, info)
             header.addChild(child)
         header.setExpanded(True)
 
@@ -326,6 +333,7 @@ class _DupScanWorker(QThread):
                 semantic_model_dir=self.opts.get('semantic_model_dir'),
                 semantic_provider=self.opts.get('semantic_provider', 'auto'),
                 semantic_batch_size=self.opts.get('semantic_batch_size', 32),
+                rules=self.opts.get('rules'),
             )
 
             def _prog(cur, total):
@@ -383,6 +391,8 @@ class _DupActionWorker(QThread):
     def _carry_out(self, journal, job):
         if is_protected(job.path):
             raise StepError("It's in a protected folder.")
+        if job.info.protected:
+            raise StepError("It's in one of the protected folders under Keep Rules.")
         if self.action == _MOVE:
             journal.move(job.path, os.path.join(self.destination, os.path.basename(job.path)))
             return
@@ -427,6 +437,7 @@ class DuplicatePanel(QWidget):
         self._groups = {}
         self._worker = None
         self._action_worker = None
+        self._rules = keep_rules.load_rules()
         self._build_ui()
         ensure_accessible_metadata(self, "Duplicate Finder")
 
@@ -462,14 +473,16 @@ class DuplicatePanel(QWidget):
         row1.addWidget(btn_browse)
         lay.addLayout(row1)
 
-        # ── Options row ───────────────────────────────────────────────────
-        opts = QVBoxLayout()
-        opts.setSpacing(8)
+        # ── What to look for ──────────────────────────────────────────────
+        opts = QGridLayout()
+        opts.setHorizontalSpacing(24)
+        opts.setVerticalSpacing(6)
+        opts.setColumnStretch(2, 1)
         self.chk_perceptual = QCheckBox("Similar images (perceptual hash)")
         self.chk_perceptual.setChecked(True)
         self.chk_perceptual.setToolTip("Find images that look the same even if resized, "
                                         "compressed, or watermarked")
-        opts.addWidget(self.chk_perceptual)
+        opts.addWidget(self.chk_perceptual, 0, 0)
 
         from unifile.duplicates import _find_fpcalc as _find_fpcalc_panel
         _fpcalc_panel = _find_fpcalc_panel()
@@ -488,7 +501,7 @@ class DuplicatePanel(QWidget):
             _tip += ("\n\nChromaprint (`fpcalc`) is not on PATH. Install it "
                      "from https://acoustid.org/chromaprint and restart UniFile.")
         self.chk_audio.setToolTip(_tip)
-        opts.addWidget(self.chk_audio)
+        opts.addWidget(self.chk_audio, 0, 1)
 
         self.chk_semantic = QCheckBox("Semantic duplicates (CLIP/SigLIP)")
         self.chk_semantic.setChecked(False)
@@ -496,10 +509,22 @@ class DuplicatePanel(QWidget):
             "Optional local ONNX image embeddings. Select an exported CLIP/SigLIP "
             "model below; no model is downloaded automatically."
         )
-        opts.addWidget(self.chk_semantic)
+        opts.addWidget(self.chk_semantic, 1, 0)
 
-        option_values = QHBoxLayout()
-        option_values.setSpacing(10)
+        opts.addWidget(QLabel("Min size:"), 0, 3)
+        self.spn_min = QComboBox()
+        self.spn_min.addItems(["No minimum", "1 KB", "64 KB", "1 MB", "10 MB", "100 MB"])
+        self.spn_min.setCurrentIndex(1)
+        self.spn_min.setMinimumWidth(140)
+        self.spn_min.setAccessibleName("Smallest file to compare")
+        opts.addWidget(self.spn_min, 0, 4, 2, 1, Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(opts)
+
+        self.semantic_options = QWidget()  # only there while it's needed, so the list has more room
+        self.semantic_options.setVisible(False)
+        self.chk_semantic.toggled.connect(self.semantic_options.setVisible)
+        option_values = QHBoxLayout(self.semantic_options)
+        option_values.setContentsMargins(0, 0, 0, 0)
         option_values.addWidget(QLabel("Threshold:"))
         from unifile.clip_duplicates import load_clip_settings
         clip_settings = load_clip_settings()
@@ -514,44 +539,17 @@ class DuplicatePanel(QWidget):
         )
         option_values.addWidget(self.spn_semantic_threshold)
 
-        option_values.addWidget(QLabel("Min size:"))
-        self.spn_min = QComboBox()
-        self.spn_min.addItems(["No minimum", "1 KB", "64 KB", "1 MB", "10 MB", "100 MB"])
-        self.spn_min.setCurrentIndex(1)
-        self.spn_min.setMinimumWidth(140)
-        option_values.addWidget(self.spn_min)
-        option_values.addStretch()
-        opts.addLayout(option_values)
-        lay.addLayout(opts)
-
-        semantic_model_row = QHBoxLayout()
-        semantic_model_row.addWidget(QLabel("Local image model:"))
+        option_values.addWidget(QLabel("Local image model:"))
         self.txt_semantic_model = QLineEdit(clip_settings["model_dir"])
         self.txt_semantic_model.setPlaceholderText(
             "Folder containing model.onnx or vision_model.onnx"
         )
-        semantic_model_row.addWidget(self.txt_semantic_model, 1)
+        option_values.addWidget(self.txt_semantic_model, 1)
         btn_semantic_browse = QPushButton("Browse")
         btn_semantic_browse.setFixedWidth(75)
         btn_semantic_browse.clicked.connect(self._browse_semantic_model)
-        semantic_model_row.addWidget(btn_semantic_browse)
-        lay.addLayout(semantic_model_row)
-
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(12)
-        filter_row.addWidget(QLabel("Show:"))
-        self.cmb_type_filter = QComboBox()
-        self.cmb_type_filter.addItems([
-            "All match types",
-            "Exact matches only",
-            "Visual (image) matches only",
-            "Audio matches only",
-        ])
-        self.cmb_type_filter.setFixedWidth(200)
-        self.cmb_type_filter.currentIndexChanged.connect(self._apply_type_filter)
-        filter_row.addWidget(self.cmb_type_filter)
-        filter_row.addStretch()
-        lay.addLayout(filter_row)
+        option_values.addWidget(btn_semantic_browse)
+        lay.addWidget(self.semantic_options)
 
         # ── Scan button + progress ────────────────────────────────────────
         scan_row = QHBoxLayout()
@@ -612,13 +610,25 @@ class DuplicatePanel(QWidget):
         self.lbl_summary = QLabel("")
         self.lbl_summary.setStyleSheet(f"color: {_t['sidebar_btn_active_fg']}; font-size: 12px; font-weight: 600;")
         summary_row.addWidget(self.lbl_summary, 1)
+        summary_row.addWidget(QLabel("Show:"))
+        self.cmb_type_filter = QComboBox()
+        self.cmb_type_filter.addItems([
+            "All match types",
+            "Exact matches only",
+            "Visual (image) matches only",
+            "Audio matches only",
+        ])
+        self.cmb_type_filter.setFixedWidth(200)
+        self.cmb_type_filter.setAccessibleName("Match types to show")
+        self.cmb_type_filter.currentIndexChanged.connect(self._apply_type_filter)
+        summary_row.addWidget(self.cmb_type_filter)
         lay.addLayout(summary_row)
 
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
 
         self.btn_select_dupes = QPushButton("Auto-Select Duplicates")
-        self.btn_select_dupes.setToolTip("Keep the best file in each group, select the rest")
+        self.btn_select_dupes.setToolTip("Tick every copy except the one Keep Rules picks")
         self.btn_select_dupes.setEnabled(False)
         self.btn_select_dupes.setProperty("class", "toolbar")
         self.btn_select_dupes.clicked.connect(self._auto_select)
@@ -630,7 +640,16 @@ class DuplicatePanel(QWidget):
         self.btn_select_none.clicked.connect(self._deselect_all)
         action_row.addWidget(self.btn_select_none)
 
-        action_row.addStretch()
+        self.btn_rules = QPushButton("Keep Rules...")
+        self.btn_rules.setProperty("class", "toolbar")
+        self.btn_rules.setToolTip("Choose what decides which copy stays")
+        self.btn_rules.clicked.connect(self._edit_rules)
+        action_row.addWidget(self.btn_rules)
+        self.lbl_rules = QLabel("")
+        self.lbl_rules.setWordWrap(True)
+        self.lbl_rules.setStyleSheet(f"color: {_t['muted']}; font-size: 11px;")
+        self._show_rules()
+        action_row.addWidget(self.lbl_rules, 1)
 
         action_row.addWidget(QLabel("Action:"))
         self.cmb_action = QComboBox()
@@ -660,6 +679,39 @@ class DuplicatePanel(QWidget):
         if folder:
             self.txt_semantic_model.setText(folder)
 
+    def _show_rules(self):
+        self.lbl_rules.setText(f"Keeps: {keep_rules.describe(self._rules)}")
+
+    def _edit_rules(self):
+        from unifile.dialogs.keep_rules import KeepRulesDialog
+        dialog = KeepRulesDialog(self._rules, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._use_rules(dialog.rules)
+
+    def _use_rules(self, rules):
+        """Save the rules and go through the list again with them, without another scan."""
+        self._rules = rules
+        self._show_rules()
+        saved = keep_rules.save_rules(rules)
+        changed = 0
+        for group in self._all_groups():
+            rows = self._rows(group)
+            before = [info.is_original for _row, _path, info in rows]
+            keep_rules.settle([(path, info) for _row, path, info in rows], rules)
+            other = before != [info.is_original for _row, _path, info in rows]
+            changed += other
+            _title_group(group, [(path, info) for _row, path, info in rows])
+            for row, _path, info in rows:
+                _show_role(row, info)
+                if other and not info.protected:
+                    row.setCheckState(0, Qt.CheckState.Unchecked)  # it was ticked to keep another copy
+        self._update_summary()
+        text = "" if saved else "The rules couldn't be saved, so they only count until you close UniFile. "
+        if changed:
+            text += (f"{changed} group{'' if changed == 1 else 's'} now keep{'s' if changed == 1 else ''} another "
+                     "copy and lost the old ticks.")
+        self.lbl_status.setText(text or "Rules saved.")
+
     def _get_min_size(self) -> int:
         idx = self.spn_min.currentIndex()
         return [0, 1024, 65536, 1048576, 10485760, 104857600][idx]
@@ -669,14 +721,11 @@ class DuplicatePanel(QWidget):
         if not path or not os.path.isdir(path):
             self.lbl_status.setText("Choose a valid folder to scan.")
             return
-        self.btn_scan.setEnabled(False)
+        self._set_busy(True)
         self.btn_scan.setText("Scanning…")
-        self.btn_select_dupes.setEnabled(False)
-        self.btn_apply.setEnabled(False)
+        self._set_actions_enabled(False)
         self.tree.clear()
         self.semantic_tree.clear()
-        self.progress.setVisible(True)
-        self.progress.setValue(0)
         opts = {
             'depth': 99,
             'min_size': self._get_min_size(),
@@ -685,6 +734,7 @@ class DuplicatePanel(QWidget):
             'semantic': self.chk_semantic.isChecked(),
             'semantic_threshold': self.spn_semantic_threshold.value(),
             'semantic_model_dir': self.txt_semantic_model.text().strip(),
+            'rules': self._rules,
         }
         from unifile.clip_duplicates import save_clip_settings
         save_clip_settings({
@@ -710,10 +760,9 @@ class DuplicatePanel(QWidget):
 
     def _on_scan_done(self, dup_map):
         self._dup_map = dup_map
+        self._set_busy(False)
         self.btn_scan.setText("Scan for Duplicates")
-        self.btn_scan.setEnabled(True)
         self.btn_stop.setVisible(False)
-        self.progress.setVisible(False)
         if not dup_map:
             self.lbl_status.setText(self._worker.stopped or self._nothing_found_text())
             self.lbl_summary.setText("")
@@ -723,11 +772,11 @@ class DuplicatePanel(QWidget):
             self._groups.setdefault(info.group_id, []).append((path, info))
         hash_groups = {
             gid: members for gid, members in self._groups.items()
-            if _duplicate_match_type(members[0][1]) != "Semantic"
+            if members[0][1].kind != "Semantic"
         }
         semantic_groups = {
             gid: members for gid, members in self._groups.items()
-            if _duplicate_match_type(members[0][1]) == "Semantic"
+            if members[0][1].kind == "Semantic"
         }
         _populate_duplicate_tree(self.tree, hash_groups)
         _populate_duplicate_tree(self.semantic_tree, semantic_groups)
@@ -773,6 +822,13 @@ class DuplicatePanel(QWidget):
             f"{format_size(sum(_file_size(path) for path in spare))} recoverable space"
             + (f"  •  {linked} already linked" if linked else ""))
 
+    def _set_busy(self, busy: bool):
+        """Nothing else can start while a scan or an action runs."""
+        self.btn_scan.setEnabled(not busy)
+        self.btn_rules.setEnabled(not busy)
+        self.progress.setVisible(busy)
+        self.progress.setValue(0)
+
     def _set_actions_enabled(self, enabled: bool):
         for button in (self.btn_select_dupes, self.btn_select_none, self.btn_apply):
             button.setEnabled(enabled)
@@ -816,15 +872,17 @@ class DuplicatePanel(QWidget):
     def _auto_select(self):
         for group in self._visible_groups():
             rows = self._rows(group)
-            kept = {path for _, path, info in rows if info.is_original}
-            for row, _path, info in rows:
-                spare = not info.is_original and info.linked_to not in kept
-                row.setCheckState(0, Qt.CheckState.Checked if spare else Qt.CheckState.Unchecked)
+            stays = {path for _, path, info in rows if info.is_original or info.protected}
+            for row, path, info in rows:
+                if not info.protected:
+                    spare = path not in stays and info.linked_to not in stays
+                    row.setCheckState(0, Qt.CheckState.Checked if spare else Qt.CheckState.Unchecked)
 
     def _deselect_all(self):
         for group in self._all_groups():
-            for row, _path, _info in self._rows(group):
-                row.setCheckState(0, Qt.CheckState.Unchecked)
+            for row, _path, info in self._rows(group):
+                if not info.protected:
+                    row.setCheckState(0, Qt.CheckState.Unchecked)
 
     def _result_trees(self):
         return (self.tree, self.semantic_tree)
@@ -877,9 +935,8 @@ class DuplicatePanel(QWidget):
             if not destination:
                 return
         self._handled, self._refused = [], {}
-        self.btn_scan.setEnabled(False)
+        self._set_busy(True)
         self._set_actions_enabled(False)
-        self.progress.setVisible(True)
         self.lbl_status.setText("Working…")
         self._action_worker = _DupActionWorker(action, jobs, self.txt_path.text().strip(), destination, self)
         self._action_worker.step.connect(self._on_stage_progress)
@@ -895,27 +952,31 @@ class DuplicatePanel(QWidget):
         keepers = {job.path: job.kept[0][0] for job in worker.jobs}
         for group in self._all_groups():  # the filter can change while the action runs
             for row, path, info in self._rows(group):
-                if path in self._refused:
-                    row.setText(4, f"Left alone: {self._refused[path]}")
-                    row.setToolTip(4, self._refused[path])
-                    row.setForeground(4, QColor("#fbbf24"))
-                elif path in handled and linked:
+                if path in handled and linked:
                     info.linked_to = keepers[path]
-                    row.setText(4, "ALREADY LINKED")
-                    row.setForeground(4, QColor("#94a3b8"))
                     row.setCheckState(0, Qt.CheckState.Unchecked)
                 elif path in handled:
                     group.removeChild(row)
             if group.childCount() < 2:
                 tree = group.treeWidget()
                 tree.takeTopLevelItem(tree.indexOfTopLevelItem(group))
+                continue
+            rows = self._rows(group)
+            if not any(info.is_original for _row, _path, info in rows):  # the one to keep was ticked by hand
+                keep_rules.settle([(path, info) for _row, path, info in rows], self._rules)
+            _title_group(group, [(path, info) for _row, path, info in rows])
+            for row, path, info in rows:
+                _show_role(row, info)
+                if path in self._refused:
+                    row.setText(4, f"Left alone: {self._refused[path]}")
+                    row.setToolTip(4, self._refused[path])
+                    row.setForeground(4, QColor("#fbbf24"))
         if not linked:
             self._groups = {
                 gid: left for gid, members in self._groups.items()
                 if len(left := [member for member in members if member[0] not in handled]) > 1}
         self._update_summary()
-        self.progress.setVisible(False)
-        self.btn_scan.setEnabled(True)
+        self._set_busy(False)
         self._set_actions_enabled(bool(self._groups))
         done = {_RECYCLE: "sent to the Recycle Bin", _DELETE: "deleted", _LINK: "linked", _MOVE: "moved"}[worker.action]
         text = f"{len(handled)} {done}"

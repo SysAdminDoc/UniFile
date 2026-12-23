@@ -7,7 +7,9 @@ import math
 import os
 import subprocess
 from collections import defaultdict
+from dataclasses import dataclass, replace
 
+from unifile import keep_rules
 from unifile.bootstrap import HAS_PILLOW
 from unifile.cloud_storage import is_placeholder_file
 
@@ -169,11 +171,13 @@ IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp'}
 _PHASH_IMAGE_EXTS = IMAGE_EXTS | {'.heic', '.heif', '.avif', '.jxl'}
 
 
-def _safe_size(filepath: str) -> int:
-    try:
-        return os.path.getsize(filepath)
-    except OSError:
-        return 0
+def quality(filepath: str) -> tuple[int, int]:
+    """Return how many pixels a picture has and the bitrate of a recording, 0 for what isn't known."""
+    from unifile.metadata import MetadataExtractor
+    if os.path.splitext(filepath)[1].lower() in AUDIO_EXTS:
+        return 0, MetadataExtractor._extract_audio(filepath).get('bitrate', 0)
+    meta = MetadataExtractor._extract_image(filepath)
+    return meta.get('width', 0) * meta.get('height', 0), 0
 
 
 def cluster_semantic_embeddings(embeddings: dict[str, list[float]], threshold: float = 0.92,
@@ -304,6 +308,23 @@ class ScanCancelled(Exception):
     """The scan was told to stop."""
 
 
+@dataclass(slots=True)
+class DupInfo:
+    """What a scan found out about one file of a group."""
+    group_id: int = 0
+    is_original: bool = True   # the copy that stays, picked by the keep rules
+    detail: str = ''
+    is_perceptual: bool = False
+    is_semantic: bool = False
+    linked_to: str = ''        # another name for this file, which already shares its space
+    stamp: tuple | None = None  # size and modified time when it was scanned
+    kind: str = 'Exact'
+    reason: str = ''           # the keep rules that decided
+    protected: bool = False    # it stays whatever the rules decide
+    pixels: int = 0            # only look-alikes differ in these two, 0 is unknown
+    bitrate: int = 0
+
+
 class ProgressiveDuplicateDetector:
     """Multi-stage duplicate detection pipeline for files.
 
@@ -322,25 +343,15 @@ class ProgressiveDuplicateDetector:
     PARTIAL_SIZE = 65536   # 64KB prefix/suffix
     PHASH_THRESHOLD = 4    # Hamming distance ≤4 = near-duplicate
 
-    class DupInfo:
-        __slots__ = ('group_id', 'is_original', 'detail', 'is_perceptual', 'is_semantic',
-                     'linked_to', 'stamp')
-        def __init__(self, group_id=0, is_original=True, detail='',
-                     is_perceptual=False, is_semantic=False, linked_to=''):
-            self.group_id = group_id
-            self.is_original = is_original
-            self.detail = detail
-            self.is_perceptual = is_perceptual
-            self.is_semantic = is_semantic
-            self.linked_to = linked_to  # another name for this file, which already shares its space
-            self.stamp = None           # size and modified time when it was scanned
+    DupInfo = DupInfo
 
     AUDIO_SIM_THRESHOLD = 0.85  # 85% fingerprint similarity = duplicate audio
 
     def __init__(self, enable_perceptual=True, enable_audio=True, phash_threshold=4,
                  enable_semantic=False, semantic_threshold=0.92,
                  semantic_embedder=None, semantic_model_dir=None,
-                 semantic_provider='auto', semantic_batch_size=32):
+                 semantic_provider='auto', semantic_batch_size=32, rules=None):
+        self.rules = keep_rules.normalize(rules)
         self.enable_perceptual = enable_perceptual and HAS_PILLOW
         self.enable_audio = enable_audio
         self.phash_threshold = phash_threshold
@@ -354,6 +365,7 @@ class ProgressiveDuplicateDetector:
         self.unreadable = set()  # files nothing could be read from, so they weren't compared
         self._group_counter = 0
         self._cancel = None
+        self._stamps = {}
 
     def _keep_going(self) -> None:
         if self._cancel is not None and self._cancel():
@@ -362,6 +374,22 @@ class ProgressiveDuplicateDetector:
     def _next_group(self) -> int:
         self._group_counter += 1
         return self._group_counter
+
+    def _add_group(self, paths: list, kind: str = 'Exact', match: str = '') -> None:
+        """List *paths* as copies of each other. Which one stays is settled at the end."""
+        found = {}
+        for path in paths:
+            pixels = bitrate = 0
+            if kind != 'Exact':  # exact copies are the same in both
+                self._keep_going()
+                pixels, bitrate = quality(path)
+            found[path] = self.DupInfo(kind=kind, stamp=self._stamps.get(path), is_perceptual=kind != 'Exact',
+                                       is_semantic=kind == 'Semantic', pixels=pixels, bitrate=bitrate)
+        gid = self._next_group()
+        for info in found.values():
+            info.group_id = gid
+            info.detail = f"Group {gid}" + (f" ({kind.lower()}{match})" if kind != 'Exact' else "")
+        self.dup_map.update(found)
 
     def detect(self, file_entries: list, log_cb=None, progress_cb=None, cancel=None) -> dict:
         """Run the full progressive pipeline on a list of (Path, size) tuples.
@@ -390,7 +418,7 @@ class ProgressiveDuplicateDetector:
             file_entries = [entry for entry in file_entries if entry[0] not in in_cloud]
             if log_cb:
                 log_cb(f"  [DEDUP] {len(in_cloud)} cloud only, not compared")
-        entries, links, stamps = physical_files(file_entries, self._keep_going)
+        entries, links, self._stamps = physical_files(file_entries, self._keep_going)
         hidden = len(file_entries) - len(entries) - sum(len(names) for names in links.values())
         if log_cb and hidden:
             log_cb(f"  [DEDUP] {hidden} path(s) lead to a file that's already in the list")
@@ -398,24 +426,32 @@ class ProgressiveDuplicateDetector:
             self._find_duplicates(entries, log_cb, progress_cb)
         finally:  # a stopped scan keeps what it found
             self._add_links(links)
-            for path, info in self.dup_map.items():
-                info.stamp = stamps.get(path)
+            self._settle_groups()
         if log_cb and self.unreadable:
             log_cb(f"  [DEDUP] {len(self.unreadable)} couldn't be read, not compared")
         return self.dup_map
 
+    def _settle_groups(self) -> None:
+        """Pick the copy to keep in every group."""
+        groups = defaultdict(list)
+        for path, info in self.dup_map.items():
+            groups[info.group_id].append((path, info))
+        for members in groups.values():
+            keep_rules.settle(members, self.rules)
+            kept = next(os.path.basename(path) for path, info in members if info.is_original)
+            for _path, info in members:
+                role = (f"original ({info.reason})" if info.is_original
+                        else f"already linked to {os.path.basename(info.linked_to)}" if info.linked_to
+                        else f"{'near-' if info.is_perceptual else ''}duplicate of {kept}")
+                info.detail = f"{info.detail}: {role}"
+
     def _add_links(self, links: dict) -> None:
         """List hard links next to the file they already share their space with."""
         for first, names in links.items():
-            known = self.dup_map.get(first)
-            if known is None:
-                gid = self._next_group()
-                known = self.dup_map[first] = self.DupInfo(group_id=gid, detail=f"Group {gid}: original")
+            if first not in self.dup_map:
+                self._add_group([first])
             for name in names:
-                self.dup_map[name] = self.DupInfo(
-                    group_id=known.group_id, is_original=False,
-                    detail=f"Group {known.group_id}: already linked to {os.path.basename(first)}",
-                    is_perceptual=known.is_perceptual, is_semantic=known.is_semantic, linked_to=first)
+                self.dup_map[name] = replace(self.dup_map[first], linked_to=first, stamp=self._stamps.get(name))
 
     def _find_duplicates(self, file_entries: list, log_cb=None, progress_cb=None) -> None:
         """Run every stage and fill ``dup_map``."""
@@ -497,21 +533,8 @@ class ProgressiveDuplicateDetector:
             log_cb(f"  [DEDUP] Stage 4: Full SHA-256 ({n_suffix} files)…")
         total_dup_files = 0
         for paths in self._identical(suffix_groups):
-            gid = self._next_group()
-            # First file is the "original" (keep), rest are duplicates
-            # Sort by mtime descending — newest is "original"
-            try:
-                paths_sorted = sorted(paths, key=lambda p: os.path.getmtime(p), reverse=True)
-            except OSError:
-                paths_sorted = paths
-            for i, fpath in enumerate(paths_sorted):
-                is_orig = (i == 0)
-                detail = (f"Group {gid}: original (newest)" if is_orig
-                          else f"Group {gid}: duplicate of {os.path.basename(paths_sorted[0])}")
-                self.dup_map[fpath] = self.DupInfo(
-                    group_id=gid, is_original=is_orig, detail=detail)
-                if not is_orig:
-                    total_dup_files += 1
+            self._add_group(paths)
+            total_dup_files += len(paths) - 1
 
         if log_cb:
             log_cb(f"  [DEDUP] Stage 4: {self._group_counter} duplicate groups, "
@@ -580,25 +603,10 @@ class ProgressiveDuplicateDetector:
             self._keep_going()
             neighbors = tree.query(p, self.phash_threshold)
             group = [item for item, dist in neighbors if item not in assigned or item == p]
-            if len(group) < 2:
-                continue
-            assigned.update(group)
-            gid = self._next_group()
-            # Keep the largest file as original
-            try:
-                group_sorted = sorted(group, key=lambda p: os.path.getsize(p), reverse=True)
-            except OSError:
-                group_sorted = group
-            for i, fpath in enumerate(group_sorted):
-                is_orig = (i == 0)
-                detail = (f"Group {gid} (visual): original (largest)" if is_orig
-                          else f"Group {gid} (visual): near-duplicate of "
-                               f"{os.path.basename(group_sorted[0])}")
-                self.dup_map[fpath] = self.DupInfo(
-                    group_id=gid, is_original=is_orig, detail=detail,
-                    is_perceptual=True)
-                if not is_orig:
-                    n_perceptual += 1
+            if len(group) > 1:
+                assigned.update(group)
+                self._add_group(group, 'Visual')
+                n_perceptual += len(group) - 1
 
         if log_cb and n_perceptual > 0:
             log_cb(f"  [DEDUP] Stage 5: {n_perceptual} near-duplicate images found")
@@ -656,35 +664,14 @@ class ProgressiveDuplicateDetector:
         if not embeddings:
             return
 
-        size_by_path = dict(images)
         groups = cluster_semantic_embeddings(embeddings, self.semantic_threshold, self._keep_going)
         n_semantic = 0
         for members, similarity in groups:
             members = [path for path in members if path not in self.dup_map]
             if len(members) < 2:
                 continue
-            gid = self._next_group()
-            group_sorted = sorted(
-                members,
-                key=lambda path: size_by_path.get(path, _safe_size(path)),
-                reverse=True,
-            )
-            original = group_sorted[0]
-            for index, fpath in enumerate(group_sorted):
-                is_orig = index == 0
-                detail = (
-                    f"Group {gid} (semantic {similarity:.0%} match): "
-                    f"{'original (largest)' if is_orig else f'near-duplicate of {os.path.basename(original)}'}"
-                )
-                self.dup_map[fpath] = self.DupInfo(
-                    group_id=gid,
-                    is_original=is_orig,
-                    detail=detail,
-                    is_perceptual=True,
-                    is_semantic=True,
-                )
-                if not is_orig:
-                    n_semantic += 1
+            self._add_group(members, 'Semantic', f" {similarity:.0%} match")
+            n_semantic += len(members) - 1
         if log_cb and n_semantic:
             log_cb(f"  [DEDUP] Stage 6: {n_semantic} semantic near-duplicate images found")
 
@@ -746,23 +733,7 @@ class ProgressiveDuplicateDetector:
                     sim = _fingerprint_similarity(
                         fingerprints[p1][1], fingerprints[p2][1])
                     if sim >= self.AUDIO_SIM_THRESHOLD:
-                        gid = self._next_group()
-                        # Keep larger file as original
-                        try:
-                            sz1, sz2 = os.path.getsize(p1), os.path.getsize(p2)
-                        except OSError:
-                            sz1, sz2 = 0, 0
-                        orig, dup = (p1, p2) if sz1 >= sz2 else (p2, p1)
-
-                        self.dup_map[orig] = self.DupInfo(
-                            group_id=gid, is_original=True,
-                            detail=f"Group {gid} (audio): original (largest)",
-                            is_perceptual=True)
-                        self.dup_map[dup] = self.DupInfo(
-                            group_id=gid, is_original=False,
-                            detail=f"Group {gid} (audio {sim:.0%} match): "
-                                   f"similar to {os.path.basename(orig)}",
-                            is_perceptual=True)
+                        self._add_group([p1, p2], 'Audio', f" {sim:.0%} match")
                         assigned.update({p1, p2})
                         n_audio_dups += 1
 
