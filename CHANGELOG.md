@@ -26,6 +26,10 @@ All notable changes to UniFile will be documented in this file.
 - Each folder rule can set how many pages of a document it reads. The live list shows the text it found and whether it came from a scan.
 - Folder rules can compress a file to a ZIP or extract an archive. Neither replaces a file, both can be undone, and the original stays unless the rule recycles it. Files from a downloaded archive keep Windows' warning.
 - `--tray` starts UniFile in the system tray, and Folder Rules has a switch to start it there when you sign in to Windows.
+- The duplicate finder follows your own Keep Rules to decide which copy stays, by folder, resolution, bitrate, format, size, date or path length. Every group shows the rule that decided.
+- Saved Scans opens your last ten duplicate scans again with their ticks. Files that haven't changed since aren't read a second time.
+- Folders that match all the way down show up as one duplicate. Compare with Library lists what a folder has that your library doesn't, what's different and what you already have.
+- With FFmpeg installed, the duplicate finder spots re-encoded and trimmed copies of a video and shows their frames side by side. It never ticks them for you.
 - When Windows, Qt or a photo library makes UniFile crash, the crash log gets the details and the next start tells you. Export Diagnostics includes them with your folder names taken out. Nothing is sent anywhere.
 
 ### Changed
@@ -44,6 +48,8 @@ All notable changes to UniFile will be documented in this file.
 - The Nexa SDK backend. The package it needs changed and it could no longer load a model. If you had it turned on, UniFile tells you once and uses Ollama.
 
 ### Fixed
+- You can stop a duplicate scan at any point and keep what it found. Files another program has locked are listed as unreadable.
+- A video with cover art shows its own size and format, not the picture's.
 - Messages at the start and after a scan show at the bottom of the page. In a short window they used to appear below the edge, where nobody saw them.
 - The MusicBrainz tagger and Media Lookup share one connection that keeps to MusicBrainz's limit of one request per second. Songs by more than one artist show "Queen & David Bowie" and no longer "QueenDavid Bowie". A lookup that failed says why, where it used to say "No match".
 - An error in a background task could crash UniFile while it was showing the error message.

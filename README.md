@@ -283,6 +283,10 @@ require the dialog's review button.
 
 - Progressive hash-based detection: Size > Prefix hash > Suffix hash > Full SHA-256
 - Perceptual image hashing for near-duplicate photos
+- Similar videos, including trimmed and re-encoded copies (needs FFmpeg and FFprobe on your PATH)
+- Keep Rules that pick the copy to keep, with the deciding rule shown on every group
+- Identical folders shown as one duplicate, and a comparison that lists what's missing from your library
+- Your last ten scans saved with their ticks
 - Side-by-side comparison dialog
 - Configurable similarity tolerance
 
@@ -380,6 +384,10 @@ unifile/
 ├── confidence.py        # Per-profile confidence tiers and auto-apply policy
 ├── cleanup.py           # Cleanup scanners (6 types)
 ├── duplicates.py        # Duplicate detection engine
+├── keep_rules.py        # Which copy of a duplicate to keep
+├── similar_videos.py    # Finds re-encoded and trimmed videos
+├── folder_compare.py    # Identical folders and files missing from a library
+├── duplicate_store.py   # Saved duplicate scans
 ├── widgets.py           # Custom Qt widgets (charts, map, preview)
 ├── main_window.py       # Main application window (UniFile class)
 ├── scan_mixin.py        # Scan pipeline + auto-tag integration
