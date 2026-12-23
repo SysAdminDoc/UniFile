@@ -67,9 +67,11 @@ def pytest_sessionfinish(session, exitstatus):
             getattr(engine, "close", lambda: None)()
     gc.collect()
 
+    # Python lists a Qt thread that ran Python code as a "Dummy" one and never finds out that it ended.
     alive_threads = [
         thread.name for thread in threading.enumerate()
         if thread.is_alive() and thread is not threading.current_thread()
+        and not isinstance(thread, threading._DummyThread)
     ]
     if alive_threads:
         diagnostics.append("background threads still alive: " + ", ".join(alive_threads))
