@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 import subprocess
+from array import array
 from collections import defaultdict
 from dataclasses import dataclass, replace
 
@@ -74,6 +75,12 @@ def _audio_fingerprint(filepath: str, duration: int = 120) -> tuple:
         return (dur, fp_data)
     except (subprocess.TimeoutExpired, FileNotFoundError, ValueError, OSError):
         return (0, [])
+
+
+def _packed_fingerprint(filepath: str) -> bytes:
+    """Return the length and the fingerprint in one compact value, or nothing on failure."""
+    dur, fp = _audio_fingerprint(filepath)
+    return array('I', [dur, *(number & 0xFFFFFFFF for number in fp)]).tobytes() if fp else b''
 
 
 def _fingerprint_similarity(fp1: list, fp2: list) -> float:
@@ -323,6 +330,7 @@ class DupInfo:
     protected: bool = False    # it stays whatever the rules decide
     pixels: int = 0            # only look-alikes differ in these two, 0 is unknown
     bitrate: int = 0
+    changed: bool = False      # it isn't what it was when the scan was saved
 
 
 class ProgressiveDuplicateDetector:
@@ -350,8 +358,10 @@ class ProgressiveDuplicateDetector:
     def __init__(self, enable_perceptual=True, enable_audio=True, phash_threshold=4,
                  enable_semantic=False, semantic_threshold=0.92,
                  semantic_embedder=None, semantic_model_dir=None,
-                 semantic_provider='auto', semantic_batch_size=32, rules=None):
+                 semantic_provider='auto', semantic_batch_size=32, rules=None,
+                 store=None):
         self.rules = keep_rules.normalize(rules)
+        self.store = store  # what earlier scans worked out, see duplicate_store
         self.enable_perceptual = enable_perceptual and HAS_PILLOW
         self.enable_audio = enable_audio
         self.phash_threshold = phash_threshold
@@ -370,6 +380,10 @@ class ProgressiveDuplicateDetector:
     def _keep_going(self) -> None:
         if self._cancel is not None and self._cancel():
             raise ScanCancelled
+
+    def _fact(self, filepath: str, kind: str, compute):
+        """Return what *compute* says about a file, without reading one that an earlier scan knows."""
+        return self.store.fact(filepath, kind, compute) if self.store else compute(filepath)
 
     def _next_group(self) -> int:
         self._group_counter += 1
@@ -488,7 +502,8 @@ class ProgressiveDuplicateDetector:
                 step += 1
                 if progress_cb:
                     progress_cb(step, n_candidates)
-                h = self._hash_partial(fpath, offset=0, size=min(self.PARTIAL_SIZE, sz))
+                h = self._fact(fpath, 'start', lambda path, size=min(self.PARTIAL_SIZE, sz):
+                               self._hash_partial(path, offset=0, size=size))
                 if h:
                     bucket.setdefault(h, []).append(fpath)
             for h, group_paths in bucket.items():
@@ -513,8 +528,8 @@ class ProgressiveDuplicateDetector:
                 continue
             bucket = {}
             for fpath in paths:
-                h = self._hash_partial(fpath, offset=max(0, sz - self.PARTIAL_SIZE),
-                                       size=self.PARTIAL_SIZE)
+                h = self._fact(fpath, 'end', lambda path, offset=max(0, sz - self.PARTIAL_SIZE):
+                               self._hash_partial(path, offset=offset, size=self.PARTIAL_SIZE))
                 if h:
                     bucket.setdefault(h, []).append(fpath)
             for sh, group_paths in bucket.items():
@@ -551,7 +566,7 @@ class ProgressiveDuplicateDetector:
                 continue
             bucket = {}
             for fpath in paths:
-                h = self._hash_full(fpath)
+                h = self._fact(fpath, 'all', self._hash_full)
                 if h:
                     bucket.setdefault(h, []).append(fpath)
             yield from (group for group in bucket.values() if len(group) > 1)
@@ -579,7 +594,7 @@ class ProgressiveDuplicateDetector:
         phashes = {}
         for fpath, _ in images:
             self._keep_going()
-            ph = _compute_phash(fpath)
+            ph = self._fact(fpath, 'picture', _compute_phash)
             if ph:
                 phashes[fpath] = ph
             else:
@@ -697,7 +712,7 @@ class ProgressiveDuplicateDetector:
         fingerprints = {}
         for fpath, _ in audio_files:
             self._keep_going()
-            dur, fp = _audio_fingerprint(fpath)
+            dur, *fp = array('I', self._fact(fpath, 'sound', _packed_fingerprint) or bytes(4))
             if fp and dur > 5:  # skip very short clips
                 fingerprints[fpath] = (dur, fp)
             elif not fp:

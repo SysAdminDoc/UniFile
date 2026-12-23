@@ -8,7 +8,7 @@ import time
 import pytest
 from PyQt6.QtWidgets import QStyle
 
-from unifile import cache, duplicates, fileops, keep_rules, workers
+from unifile import cache, duplicate_store, duplicates, fileops, keep_rules, workers
 from unifile.dialogs import duplicates as module
 from unifile.dialogs.duplicates import DuplicatePanel
 from unifile.duplicates import ProgressiveDuplicateDetector, ScanCancelled
@@ -20,6 +20,7 @@ RECYCLE, DELETE, LINK, MOVE = range(4)
 def home(history, tmp_path, monkeypatch):
     monkeypatch.setattr(module, "is_protected", lambda _path: False)
     monkeypatch.setattr(keep_rules, "_RULES_FILE", str(tmp_path / "keep_rules.json"))
+    monkeypatch.setattr(duplicate_store, "_DB_FILE", str(tmp_path / "scans" / "scans.sqlite3"))
     monkeypatch.setattr(module.QMessageBox, "question",
                         lambda *_args: module.QMessageBox.StandardButton.Yes)
     folder = tmp_path / "home"
@@ -443,3 +444,180 @@ def test_the_list_picks_another_copy_when_the_one_to_keep_was_deleted_by_hand(ho
     assert {name: row.text(4) for name, row in rows(panel).items()} == {"Desktop.txt": "KEEP", "Photos.txt": "DUPLICATE"}
     assert panel._visible_groups()[0].text(1) == "Group 1: 2 files, decided by: newest"
     assert "1 duplicate file " in panel.lbl_summary.text()
+
+
+@pytest.fixture
+def reads(monkeypatch):
+    """What a scan had to read, by name."""
+    seen = []
+    for owner, name in ((ProgressiveDuplicateDetector, "_hash_partial"), (ProgressiveDuplicateDetector, "_hash_full"),
+                        (duplicates, "_compute_phash")):
+        def counted(*args, real=getattr(owner, name), place=int(owner is not duplicates), **kwargs):
+            seen.append(os.path.basename(args[place]))
+            return real(*args, **kwargs)
+        monkeypatch.setattr(owner, name, counted)
+    return seen
+
+
+def saved_menu(panel):
+    panel._list_saved()
+    return [action for action in panel.btn_saved.menu().actions() if not action.isSeparator()]
+
+
+def reopened(panel, qtbot, number=0):
+    """Close the panel and open a saved scan in a new one, the way a restart does."""
+    panel.stop()
+    again = DuplicatePanel()
+    qtbot.addWidget(again, before_close_func=DuplicatePanel.stop)
+    saved_menu(again)[number].trigger()
+    qtbot.waitUntil(again.btn_scan.isEnabled, timeout=20_000)
+    return again
+
+
+def test_files_that_did_not_change_are_not_read_again(home, panel, qtbot, reads):
+    from PIL import Image
+    big = os.urandom(200_000)
+    for name in ("a.bin", "b.bin", "c.bin"):
+        (home / name).write_bytes(big)
+    picture = Image.effect_mandelbrot((200, 200), (-2, -1.2, 1, 1.2), 50)
+    picture.save(home / "one.png")
+    picture.resize((100, 100)).save(home / "two.png")
+    scan(panel, qtbot, home)
+    first = {name: row.text(4) for name, row in rows(panel).items()}
+    assert sorted(set(reads)) == ["a.bin", "b.bin", "c.bin", "one.png", "two.png"]
+
+    reads.clear()
+    scan(panel, qtbot, home)
+    assert reads == []
+    assert {name: row.text(4) for name, row in rows(panel).items()} == first
+
+    when = (home / "b.bin").stat()
+    (home / "b.bin").write_bytes(big[:-1] + bytes([big[-1] ^ 1]))  # the same size, another ending
+    (home / "new.bin").write_bytes(big)
+    os.replace(home / "new.bin", home / "c.bin")  # the same size and time, but another file
+    os.utime(home / "c.bin", ns=((home / "a.bin").stat().st_atime_ns, when.st_mtime_ns))
+    scan(panel, qtbot, home)
+    assert sorted(set(reads)) == ["b.bin", "c.bin"]
+    assert sorted(rows(panel)) == ["a.bin", "c.bin", "one.png", "two.png"]
+
+
+def test_a_finished_scan_opens_again_with_its_groups_and_ticks(home, panel, qtbot, reads):
+    three_copies(home)
+    scan(panel, qtbot, home)
+    tick(panel, "Photos.txt")
+    before = {name: row.text(4) for name, row in rows(panel).items()}
+    header = panel._visible_groups()[0].text(1)
+    reads.clear()
+    again = reopened(panel, qtbot)
+    assert {name: row.text(4) for name, row in rows(again).items()} == before
+    assert (ticked(again), again._visible_groups()[0].text(1)) == (["Photos.txt"], header)
+    assert (again.txt_path.text(), reads) == (str(home), [])
+    assert again.lbl_status.text().startswith("This is the scan from ")
+    again._deselect_all()
+    assert ticked(reopened(again, qtbot)) == []
+
+
+def test_a_stopped_scan_opens_again_and_says_so(home, panel, qtbot, monkeypatch):
+    three_copies(home)
+    for number in range(3):
+        (home / f"{number}.jpg").write_bytes(b"%d" % number)
+    monkeypatch.setattr(duplicates, "_compute_phash", lambda _path: panel._worker.cancel() or "01" * 32)
+    scan(panel, qtbot, home)
+    assert panel.lbl_status.text() == "The scan was stopped. This is what it had found."
+    tick(panel, "Desktop.txt")
+    assert saved_menu(panel)[0].text().endswith(", 1 group, stopped early")
+    again = reopened(panel, qtbot)
+    assert ticked(again) == ["Desktop.txt"]
+    assert again.lbl_status.text().endswith("It was stopped early.")
+
+
+def test_what_changed_since_a_saved_scan_is_shown_and_checked_again(home, panel, qtbot, monkeypatch):
+    three_copies(home)
+    for name in ("x.txt", "y.txt", "z.txt"):
+        (home / name).write_text("three more")
+        os.utime(home / name, (100, 100))
+    scan(panel, qtbot, home)
+    panel._auto_select()
+    assert ticked(panel) == ["Desktop.txt", "Photos.txt", "y.txt", "z.txt"]
+    panel.stop()
+    (home / "Photos" / "Photos.txt").unlink()
+    (home / "Desktop" / "Desktop.txt").write_text("THE SAME TEXT")
+    (home / "z.txt").write_text("THREE MORE")
+    os.utime(home / "z.txt", (100, 100))  # its size and time still look the same
+
+    again = reopened(panel, qtbot)
+    assert "1 file is gone. 1 was changed since and is compared again" in again.lbl_status.text()
+    assert rows(again)["Desktop.txt"].text(4) == "CHANGED"
+    assert ticked(again) == ["y.txt", "z.txt"]
+    tick(again, "Desktop.txt", "y.txt", "z.txt")
+    apply(again, qtbot, DELETE)
+    assert sorted(path.name for path in home.rglob("*.txt")) == ["Desktop.txt", "Downloads.txt", "x.txt", "z.txt"]
+    assert "1 deleted, 2 left alone" in again.lbl_status.text()
+
+    monkeypatch.setattr(module.QFileDialog, "getExistingDirectory", lambda *_args: str(home / "Copies"))
+    tick(again, "Desktop.txt")
+    apply(again, qtbot, MOVE)
+    assert "0 moved, 1 left alone" in again.lbl_status.text() and not (home / "Copies").exists()
+
+
+def test_a_saved_scan_knows_the_links_made_since_and_the_ones_undone(home, panel, qtbot):
+    three_copies(home)
+    scan(panel, qtbot, home)
+    panel._auto_select()
+    apply(panel, qtbot, LINK)
+    again = reopened(panel, qtbot)
+    assert sorted(row.text(4) for row in rows(again).values()) == ["ALREADY LINKED", "ALREADY LINKED", "KEEP"]
+    assert "changed" not in again.lbl_status.text()
+    cache.replay_operation_log()
+    assert "ALREADY LINKED" not in {row.text(4) for row in rows(reopened(again, qtbot)).values()}
+
+
+def test_ticks_made_to_keep_another_copy_are_dropped(home, panel, qtbot):
+    three_copies(home)
+    scan(panel, qtbot, home)
+    panel._auto_select()
+    panel.stop()
+    keep_rules.save_rules(keep_rules.normalize([{"kind": "folder", "on": True, "value": [str(home / "Photos")]}]))
+    again = reopened(panel, qtbot)
+    assert (rows(again)["Photos.txt"].text(4), ticked(again)) == ("KEEP", [])
+    again._auto_select()
+    assert ticked(reopened(again, qtbot)) == ["Desktop.txt", "Downloads.txt"]
+
+
+def test_saved_scans_can_be_forgotten_and_a_missing_drive_is_named(home, panel, qtbot, tmp_path, reads):
+    assert [action.text() for action in saved_menu(panel)] == ["No saved scans yet"]
+    three_copies(home)
+    scan(panel, qtbot, home)
+    panel.stop()
+    home.rename(tmp_path / "unplugged")
+    again = reopened(panel, qtbot)
+    assert again.lbl_status.text() == f"{home} isn't there right now. Connect its drive and open the scan again."
+    (tmp_path / "unplugged").rename(home)
+    again = reopened(again, qtbot)
+    assert len(rows(again)) == 3
+
+    saved_menu(again)[-1].trigger()
+    qtbot.waitUntil(lambda: "Saved scans are gone" in again.lbl_status.text(), timeout=20_000)
+    assert [action.text() for action in saved_menu(again)] == ["No saved scans yet"]
+    again.stop()
+    assert b"Photos.txt" not in (tmp_path / "scans" / "scans.sqlite3").read_bytes()
+    reads.clear()
+    scan(again, qtbot, home)
+    assert len(reads) == 3
+
+
+def test_stop_ends_an_action_between_two_files_and_in_the_middle_of_a_big_one(home, panel, qtbot, monkeypatch):
+    three_copies(home)
+    scan(panel, qtbot, home)
+    panel._auto_select()
+    real = fileops.same_content
+
+    def stopped_half_way(first, second, keep_going):
+        panel._action_worker.requestInterruption()
+        return real(first, second, keep_going)
+
+    monkeypatch.setattr(fileops, "same_content", stopped_half_way)
+    apply(panel, qtbot, DELETE)
+    assert len(list(home.rglob("*.txt"))) == 3
+    assert panel.lbl_status.text() == (
+        "0 deleted, 1 left alone (the reasons are in the list), 1 not reached before you stopped it.")

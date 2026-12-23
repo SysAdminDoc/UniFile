@@ -1,0 +1,115 @@
+"""What duplicate scans leave behind for the next one."""
+import os
+import sqlite3
+
+import pytest
+
+from unifile import duplicate_store, keep_rules
+from unifile.duplicate_store import DuplicateStore
+from unifile.duplicates import DupInfo
+
+RULES = keep_rules.normalize([])
+
+
+@pytest.fixture
+def path(tmp_path, monkeypatch):
+    monkeypatch.setattr(duplicate_store, "_DB_FILE", str(tmp_path / "app" / "scans.sqlite3"))
+    return tmp_path / "app" / "scans.sqlite3"
+
+
+@pytest.fixture
+def files(tmp_path):
+    folder = tmp_path / "files"
+    folder.mkdir()
+    made = [folder / name for name in ("a.txt", "b.txt")]
+    for file in made:
+        file.write_text("text")
+    return [str(file) for file in made]
+
+
+def found(files):
+    return {file: DupInfo(group_id=1, stamp=(os.stat(file).st_size, os.stat(file).st_mtime_ns),
+                          is_original=file == files[0]) for file in files}
+
+
+def ask(store, file, answers=("read again",)):
+    return store.fact(file, "all", lambda _path: next(iter(answers)))
+
+
+def test_a_value_is_kept_only_for_the_file_it_came_from(path, files):
+    with DuplicateStore() as store:
+        assert ask(store, files[0], ["first"]) == "first"
+        assert store.fact(files[1], "all", lambda file: open(file, "a").write("more") and "torn") == "torn"
+        assert store.fact(files[0], "end", lambda _path: None) is None  # it couldn't be read
+    with DuplicateStore() as store:
+        assert ask(store, files[0].upper() if os.name == "nt" else files[0]) == "first"
+        assert ask(store, files[1]) == "read again"  # it changed while it was being read
+        assert store.fact(files[0], "end", lambda _path: "now") == "now"
+    os.utime(files[0], (1, 1))
+    with DuplicateStore() as store:
+        assert ask(store, files[0]) == "read again"
+
+
+@pytest.mark.parametrize("damage", ["garbage", "torn", "torn further on", "newer"])
+def test_a_damaged_file_is_replaced_and_never_stops_a_scan(path, files, damage):
+    with DuplicateStore() as store:
+        for number in range(400):
+            store.fact(files[0], f"kind {number}", lambda _path: "x" * 200)
+        store.save_scan(os.path.dirname(files[0]), found(files), finished=True)
+    data = path.read_bytes()
+    if damage == "garbage":
+        path.write_bytes(b"this isn't a database" * 500)
+    elif damage != "newer":
+        whole = 4096 * (10 if "further" in damage else 1)
+        path.write_bytes(data[:whole] + b"\xff" * (len(data) - whole))
+    else:
+        with sqlite3.connect(path) as db:
+            db.execute("PRAGMA user_version=99")
+        db.close()
+    with DuplicateStore() as store:
+        assert ask(store, files[0], ["fine"]) == "fine"
+        number = store.save_scan(os.path.dirname(files[0]), found(files), finished=True)
+        assert number
+        assert sorted(store.open_scan(number, RULES).found) == files
+    with DuplicateStore() as store:
+        assert (ask(store, files[0]), len(store.scans())) == ("fine", 1)
+
+
+def test_a_database_that_cannot_be_opened_never_stops_a_scan(path, files):
+    path.mkdir(parents=True)
+    with DuplicateStore() as store:
+        assert ask(store, files[0], ["fine"]) == "fine"
+        assert (store.save_scan(os.path.dirname(files[0]), found(files), finished=True), store.scans()) == (0, [])
+        assert store.forget() is False
+    assert path.is_dir()
+
+
+def test_a_scan_takes_the_place_of_the_last_one_of_its_folder(path, files):
+    with DuplicateStore() as store:
+        first = store.save_scan("C:/One", found(files), finished=True)
+        store.save_scan("C:/Two", found(files), finished=False)
+        assert store.save_scan("C:/Two", {}, finished=False) == 0  # stopped before it found anything
+        stopped = store.save_scan("C:/One", found(files), finished=False)
+        assert {scan[0] for scan in store.scans() if scan[1] == "C:/One"} == {first, stopped}
+        last = store.save_scan("C:/One", found(files), finished=True)
+        assert [scan[0] for scan in store.scans() if scan[1] == "C:/One"] == [last]
+        store.save_scan("C:/One", {}, finished=True)  # there's nothing left to find
+        assert [scan[1] for scan in store.scans()] == ["C:/Two"]
+
+
+def test_the_database_stays_small(path, files, monkeypatch):
+    monkeypatch.setattr(duplicate_store, "_KEEP_SCANS", 3)
+    monkeypatch.setattr(duplicate_store, "_FACT_BYTES", 200_000)
+    monkeypatch.setattr(duplicate_store, "_MAX_BYTES", 400_000)
+    monkeypatch.setattr(duplicate_store, "_BATCH", 20)
+    for day in range(4):
+        monkeypatch.setattr(duplicate_store.time, "time", lambda day=day: 1_000_000 + day * 86_400)
+        with DuplicateStore() as store:
+            for number in range(500):
+                store.fact(files[0], f"{day} {number}", lambda _path: "x" * 200)
+            assert store.save_scan(f"C:/{day}", found(files), finished=True)
+    with DuplicateStore() as store:
+        assert [scan[1] for scan in store.scans()] == ["C:/3", "C:/2", "C:/1"]
+        assert store.fact(files[0], "3 5", lambda _path: "again") == "x" * 200  # the last scan's come before older ones
+        assert store.fact(files[0], "0 5", lambda _path: "again") == "again"
+    assert path.stat().st_size <= 400_000

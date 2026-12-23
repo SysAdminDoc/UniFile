@@ -1,9 +1,11 @@
 """UniFile — Duplicate finder dialogs and panels."""
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -16,6 +18,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -39,16 +42,17 @@ from unifile.workers import format_size
 _RECYCLE, _DELETE, _LINK, _MOVE = range(4)  # the order of the entries in the Action box
 
 
-def _file_size(path: str) -> int:
-    try:
-        return os.path.getsize(path)
-    except OSError:
-        return 0
+def _when(taken: float) -> str:
+    return datetime.fromtimestamp(taken).strftime("%b %d, %I:%M %p").replace(" 0", " ")
+
+
+def _file_size(info) -> int:
+    return info.stamp[0] if info.stamp else 0
 
 
 def _is_spare(info) -> bool:
     """Return whether this copy can go and that frees space. Hard links already share theirs."""
-    return not info.is_original and not info.linked_to and not info.protected
+    return not (info.is_original or info.linked_to or info.protected or info.changed)
 
 
 def _new_duplicate_tree() -> QTreeWidget:
@@ -75,31 +79,33 @@ def _title_group(header: QTreeWidgetItem, members: list) -> None:
 def _show_role(row: QTreeWidgetItem, info) -> None:
     """Say what becomes of a file, and take the tick box away from one that always stays."""
     role, color = (("KEEP", "#4ade80") if info.is_original else ("PROTECTED", "#4ade80") if info.protected
-                   else ("ALREADY LINKED", "#94a3b8") if info.linked_to else ("DUPLICATE", "#f87171"))
+                   else ("ALREADY LINKED", "#94a3b8") if info.linked_to
+                   else ("CHANGED", "#fbbf24") if info.changed else ("DUPLICATE", "#f87171"))
     row.setText(4, role)
     row.setForeground(4, QColor(color))
     row.setToolTip(4, info.reason if info.is_original
                    else "It's in one of the protected folders under Keep Rules." if info.protected
                    else f"Shares its space with {info.linked_to}. Deleting it frees nothing." if info.linked_to
-                   else "")
+                   else "It was changed after the scan, so it's compared again before anything happens to it."
+                   if info.changed else "")
     if info.protected:
         row.setData(0, Qt.ItemDataRole.CheckStateRole, None)
     elif row.data(0, Qt.ItemDataRole.CheckStateRole) is None:
         row.setCheckState(0, Qt.CheckState.Unchecked)
 
 
-def _populate_duplicate_tree(tree: QTreeWidget, groups: dict) -> None:
+def _populate_duplicate_tree(tree: QTreeWidget, groups: dict, ticked=()) -> None:
     tree.clear()
     for gid, members in sorted(
         groups.items(),
-        key=lambda group: sum(_file_size(path) for path, info in group[1]
+        key=lambda group: sum(_file_size(info) for _path, info in group[1]
                               if _is_spare(info)),
         reverse=True,
     ):
         members.sort(key=lambda item: (not item[1].is_original, item[0]))
         match_type = members[0][1].kind
         header = QTreeWidgetItem([
-            "", "", format_size(sum(_file_size(path) for path, _ in members)), "", match_type,
+            "", "", format_size(sum(_file_size(info) for _path, info in members)), "", match_type,
         ])
         header.setData(0, Qt.ItemDataRole.UserRole, gid)
         header.setForeground(1, QColor("#4fc3f7"))
@@ -109,14 +115,9 @@ def _populate_duplicate_tree(tree: QTreeWidget, groups: dict) -> None:
         tree.addTopLevelItem(header)
 
         for path, info in members:
-            try:
-                size = os.path.getsize(path)
-                modified = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M")
-            except OSError:
-                size = 0
-                modified = "-"
-            child = QTreeWidgetItem(["", path, format_size(size), modified, ""])
-            child.setCheckState(0, Qt.CheckState.Unchecked)
+            modified = datetime.fromtimestamp(info.stamp[1] / 1e9).strftime("%Y-%m-%d %H:%M") if info.stamp else "-"
+            child = QTreeWidgetItem(["", path, format_size(_file_size(info)), modified, ""])
+            child.setCheckState(0, Qt.CheckState.Checked if path in ticked else Qt.CheckState.Unchecked)
             child.setData(0, Qt.ItemDataRole.UserRole, path)
             child.setData(1, Qt.ItemDataRole.UserRole, info)
             _show_role(child, info)
@@ -302,11 +303,13 @@ class _DupScanWorker(QThread):
         self.unreadable = 0
         self.skipped = Skipped()
         self.stopped = ""  # why the scan didn't get to the end
+        self.saved = 0     # the number to open the results again with
 
     def cancel(self):
         self._cancelled = True
 
     def run(self):
+        from unifile.duplicate_store import DuplicateStore
         from unifile.duplicates import ProgressiveDuplicateDetector, ScanCancelled
         result = {}
         try:
@@ -325,26 +328,30 @@ class _DupScanWorker(QThread):
 
             self.total_scanned = len(entries)
             self.progress.emit(f"Scanning {len(entries)} files for duplicates...")
-            det = ProgressiveDuplicateDetector(
-                enable_perceptual=self.opts.get('perceptual', True),
-                enable_audio=self.opts.get('audio', True),
-                enable_semantic=self.opts.get('semantic', False),
-                semantic_threshold=self.opts.get('semantic_threshold', 0.92),
-                semantic_model_dir=self.opts.get('semantic_model_dir'),
-                semantic_provider=self.opts.get('semantic_provider', 'auto'),
-                semantic_batch_size=self.opts.get('semantic_batch_size', 32),
-                rules=self.opts.get('rules'),
-            )
+            with DuplicateStore() as store:
+                det = ProgressiveDuplicateDetector(
+                    enable_perceptual=self.opts.get('perceptual', True),
+                    enable_audio=self.opts.get('audio', True),
+                    enable_semantic=self.opts.get('semantic', False),
+                    semantic_threshold=self.opts.get('semantic_threshold', 0.92),
+                    semantic_model_dir=self.opts.get('semantic_model_dir'),
+                    semantic_provider=self.opts.get('semantic_provider', 'auto'),
+                    semantic_batch_size=self.opts.get('semantic_batch_size', 32),
+                    rules=self.opts.get('rules'),
+                    store=store,
+                )
 
-            def _prog(cur, total):
-                self.stage.emit(cur, total)
+                def _prog(cur, total):
+                    self.stage.emit(cur, total)
 
-            result = det.dup_map  # still there when the scan is stopped
-            try:
-                det.detect(entries, log_cb=self.progress.emit,
-                           progress_cb=_prog, cancel=lambda: self._cancelled)
-            finally:
+                result = det.dup_map  # still there when the scan is stopped
+                try:
+                    det.detect(entries, log_cb=self.progress.emit,
+                               progress_cb=_prog, cancel=lambda: self._cancelled)
+                except ScanCancelled:
+                    self.stopped = "The scan was stopped."
                 self.unreadable = len(det.unreadable)
+                self.saved = store.save_scan(self.root, result, finished=not self.stopped)
         except ScanCancelled:
             self.stopped = "The scan was stopped."
         except Exception as e:
@@ -393,11 +400,11 @@ class _DupActionWorker(QThread):
             raise StepError("It's in a protected folder.")
         if job.info.protected:
             raise StepError("It's in one of the protected folders under Keep Rules.")
-        if self.action == _MOVE:
+        moving = self.action == _MOVE
+        kept = "" if moving and self._unchanged(job.path, job.info) else self._copy_that_stays(job)
+        if moving:
             journal.move(job.path, os.path.join(self.destination, os.path.basename(job.path)))
-            return
-        kept = self._copy_that_stays(job)
-        if self.action == _LINK:
+        elif self.action == _LINK:
             if job.info.is_perceptual:
                 raise StepError("It's only similar, and a link would replace it with the other file.")
             journal.hard_link(kept, job.path)
@@ -406,22 +413,30 @@ class _DupActionWorker(QThread):
         else:
             fileops.delete_file(job.path)
 
-    @staticmethod
-    def _copy_that_stays(job):
-        """Return a copy that will still be there afterwards, checked against the disk."""
-        def unchanged(path, info):
-            now = os.stat(path)
-            return info.stamp == (now.st_size, now.st_mtime_ns)
+    def _keep_going(self):
+        if self.isInterruptionRequested():
+            raise StepError("It was stopped before this one.")
 
+    @staticmethod
+    def _unchanged(path, info):
+        now = os.stat(path)
+        return info.stamp == (now.st_size, now.st_mtime_ns)
+
+    def _copy_that_stays(self, job):
+        """Return a copy that will still be there afterwards, checked against the disk.
+
+        Identical files are compared again now, however long ago the scan was. A link compares them itself.
+        """
         own_name = os.path.normcase(os.path.realpath(job.path))
         for path, info in job.kept:
             if fileops.is_link(path) or not os.path.isfile(path):
                 continue
             if os.path.normcase(os.path.realpath(path)) == own_name:
                 continue  # another way to reach the same file
-            if unchanged(path, info) and unchanged(job.path, job.info):
-                return path
-            if not job.info.is_perceptual and fileops.same_content(path, job.path):
+            if job.info.is_perceptual or self.action == _LINK:
+                if self._unchanged(path, info) and self._unchanged(job.path, job.info):
+                    return path
+            if not job.info.is_perceptual and fileops.same_content(path, job.path, self._keep_going):
                 return path
         raise StepError("The copy to keep is gone or has changed since the scan.")
 
@@ -430,6 +445,7 @@ class DuplicatePanel(QWidget):
     """The duplicate finder inside the main window."""
 
     undo_available = pyqtSignal()
+    _store_answered = pyqtSignal(object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -438,7 +454,14 @@ class DuplicatePanel(QWidget):
         self._worker = None
         self._action_worker = None
         self._rules = keep_rules.load_rules()
+        self._scan_id = 0  # the saved scan that's in the list
+        self._new_marks = {}
+        self._opening = False
+        self._store_thread = None
+        self._marks_timer = QTimer(self, singleShot=True, interval=1_000)
+        self._marks_timer.timeout.connect(self._save_marks)
         self._build_ui()
+        self._store_answered.connect(lambda then, result: then(result))
         ensure_accessible_metadata(self, "Duplicate Finder")
 
     def _build_ui(self):
@@ -561,10 +584,17 @@ class DuplicatePanel(QWidget):
 
         self.btn_stop = QPushButton("Stop")
         self.btn_stop.setFixedHeight(34)
-        self.btn_stop.setToolTip("Stop the scan and keep what it has found")
+        self.btn_stop.setToolTip("Stop, and keep what's done so far")
         self.btn_stop.setVisible(False)
         self.btn_stop.clicked.connect(self._stop_scan)
         scan_row.addWidget(self.btn_stop)
+
+        self.btn_saved = QPushButton("Saved Scans")
+        self.btn_saved.setFixedHeight(34)
+        self.btn_saved.setToolTip("Open the results of an earlier scan with the files you had ticked")
+        self.btn_saved.setMenu(QMenu(self.btn_saved))
+        self.btn_saved.menu().aboutToShow.connect(self._list_saved)
+        scan_row.addWidget(self.btn_saved)
 
         self.progress = QProgressBar()
         self.progress.setFixedHeight(18)
@@ -601,6 +631,8 @@ class DuplicatePanel(QWidget):
         semantic_hint.setStyleSheet(f"color: {_t['muted']}; font-size: 11px;")
         semantic_layout.addWidget(semantic_hint)
         self.semantic_tree = _new_duplicate_tree()
+        for tree in self._result_trees():
+            tree.itemChanged.connect(self._note_mark)
         semantic_layout.addWidget(self.semantic_tree)
         self.result_tabs.addTab(semantic_page, "Semantic Duplicates")
         lay.addWidget(self.result_tabs, 1)
@@ -703,8 +735,10 @@ class DuplicatePanel(QWidget):
             _title_group(group, [(path, info) for _row, path, info in rows])
             for row, _path, info in rows:
                 _show_role(row, info)
-                if other and not info.protected:
-                    row.setCheckState(0, Qt.CheckState.Unchecked)  # it was ticked to keep another copy
+                if other:
+                    self._note_mark(row, 0)
+                    if not info.protected:
+                        row.setCheckState(0, Qt.CheckState.Unchecked)  # it was ticked to keep another copy
         self._update_summary()
         text = "" if saved else "The rules couldn't be saved, so they only count until you close UniFile. "
         if changed:
@@ -721,11 +755,10 @@ class DuplicatePanel(QWidget):
         if not path or not os.path.isdir(path):
             self.lbl_status.setText("Choose a valid folder to scan.")
             return
+        self._save_marks()
         self._set_busy(True)
         self.btn_scan.setText("Scanning…")
-        self._set_actions_enabled(False)
-        self.tree.clear()
-        self.semantic_tree.clear()
+        self._show_groups({})
         opts = {
             'depth': 99,
             'min_size': self._get_min_size(),
@@ -746,12 +779,14 @@ class DuplicatePanel(QWidget):
         self._worker.stage.connect(self._on_stage_progress)
         self._worker.finished.connect(self._on_scan_done)
         self._worker.start()
-        self.btn_stop.setEnabled(True)
-        self.btn_stop.setVisible(True)
 
     def _stop_scan(self):
         self.btn_stop.setEnabled(False)
-        self._worker.cancel()
+        self._opening = False
+        if self._worker is not None:
+            self._worker.cancel()
+        if self._action_worker is not None:
+            self._action_worker.requestInterruption()
 
     def _on_stage_progress(self, cur, total):
         if total > 0:
@@ -762,32 +797,113 @@ class DuplicatePanel(QWidget):
         self._dup_map = dup_map
         self._set_busy(False)
         self.btn_scan.setText("Scan for Duplicates")
-        self.btn_stop.setVisible(False)
+        self._scan_id = self._worker.saved
+        self._show_groups(dup_map)
         if not dup_map:
             self.lbl_status.setText(self._worker.stopped or self._nothing_found_text())
-            self.lbl_summary.setText("")
             return
+        text = f"{self._worker.stopped} This is what it had found." if self._worker.stopped else "Scan complete."
+        if not self._scan_id:
+            text += " It couldn't be saved, so it's gone when you close UniFile."
+        self.lbl_status.setText(f"{text}{self._left_alone_text()}")
+
+    def _show_groups(self, dup_map, ticked=()):
         self._groups = {}
         for path, info in dup_map.items():
             self._groups.setdefault(info.group_id, []).append((path, info))
-        hash_groups = {
-            gid: members for gid, members in self._groups.items()
-            if members[0][1].kind != "Semantic"
-        }
-        semantic_groups = {
-            gid: members for gid, members in self._groups.items()
-            if members[0][1].kind == "Semantic"
-        }
-        _populate_duplicate_tree(self.tree, hash_groups)
-        _populate_duplicate_tree(self.semantic_tree, semantic_groups)
+        for tree, semantic in ((self.tree, False), (self.semantic_tree, True)):
+            _populate_duplicate_tree(tree, {
+                gid: members for gid, members in self._groups.items()
+                if (members[0][1].kind == "Semantic") == semantic}, ticked)
         self._update_summary()
-        done = f"{self._worker.stopped} This is what it had found." if self._worker.stopped else "Scan complete."
-        self.lbl_status.setText(f"{done}{self._left_alone_text()}")
-        self._set_actions_enabled(True)
+        self._set_actions_enabled(bool(dup_map))
         self.cmb_type_filter.blockSignals(True)
         self.cmb_type_filter.setCurrentIndex(0)
         self.cmb_type_filter.blockSignals(False)
         self._apply_type_filter()
+
+    # Saved scans
+
+    def _use_store(self, work, then):
+        """Do *work* with the saved scans in the background, one after the other, and hand the result to *then*."""
+        from unifile.duplicate_store import DuplicateStore
+
+        def run():
+            with DuplicateStore() as store:
+                result = work(store)
+            self._store_answered.emit(then, result)
+
+        if self._store_thread is None:
+            self._store_thread = ThreadPoolExecutor(1)
+        self._store_thread.submit(run)
+
+    def _note_mark(self, row, column):
+        """Remember a tick that was set or taken away, to save it in a moment."""
+        if column == 0 and row.parent() is not None:
+            info = row.data(1, Qt.ItemDataRole.UserRole)
+            self._new_marks[row.data(0, Qt.ItemDataRole.UserRole)] = (
+                row.checkState(0) == Qt.CheckState.Checked, info.is_original)
+            self._marks_timer.start()
+
+    def _save_marks(self):
+        marks, self._new_marks, scan = self._new_marks, {}, self._scan_id
+        self._marks_timer.stop()
+        if marks and scan:
+            self._use_store(lambda store: store.save_marks(scan, marks), lambda _done: None)
+
+    def _list_saved(self):
+        from unifile.duplicate_store import DuplicateStore
+        menu = self.btn_saved.menu()
+        menu.clear()
+        with DuplicateStore() as store:
+            scans = store.scans()
+        for number, root, taken, finished, groups in scans:
+            root = menu.fontMetrics().elidedText(root, Qt.TextElideMode.ElideMiddle, 420).replace("&", "&&")
+            menu.addAction(f"{root}   {_when(taken)}, {groups:,} group{'' if groups == 1 else 's'}"
+                           + ("" if finished else ", stopped early")).triggered.connect(
+                partial(self._open_saved, number))
+        if scans:
+            menu.addSeparator()
+            menu.addAction("Forget saved scans").triggered.connect(self._forget_saved)
+        else:
+            menu.addAction("No saved scans yet").setEnabled(False)
+
+    def _open_saved(self, number):
+        self._save_marks()
+        self._set_busy(True)
+        self._show_groups({})
+        self.lbl_status.setText("Opening the saved scan…")
+        self._opening = True
+        self._use_store(lambda store: store.open_scan(number, self._rules, lambda: not self._opening),
+                        self._show_saved)
+
+    def _show_saved(self, saved):
+        self._set_busy(False)
+        self._opening = False
+        if saved is None:
+            self.lbl_status.setText("The saved scan wasn't opened.")
+            return
+        if not saved.reachable:
+            self.lbl_status.setText(f"{saved.root} isn't there right now. Connect its drive and open the scan again.")
+            return
+        self.txt_path.setText(saved.root)
+        self._scan_id = saved.number
+        self._show_groups(saved.found, saved.ticked)
+        text = f"This is the scan from {_when(saved.taken)}."
+        if not saved.finished:
+            text += " It was stopped early."
+        if saved.gone:
+            text += f" {saved.gone:,} file{' is' if saved.gone == 1 else 's are'} gone."
+        if saved.changed:
+            text += (f" {saved.changed:,} {'was' if saved.changed == 1 else 'were'} changed since and "
+                     f"{'is' if saved.changed == 1 else 'are'} compared again before anything happens.")
+        self.lbl_status.setText(text)
+
+    def _forget_saved(self):
+        self._new_marks, self._scan_id = {}, 0
+        self._use_store(lambda store: store.forget(), lambda done: self.lbl_status.setText(
+            "Saved scans are gone. The next scan reads every file again." if done
+            else "The saved scans couldn't be deleted. Try again in a moment."))
 
     def _nothing_found_text(self) -> str:
         """Say how many files were looked at and how, so an empty result can be trusted."""
@@ -814,18 +930,20 @@ class DuplicatePanel(QWidget):
 
     def _update_summary(self):
         members = [member for group in self._groups.values() for member in group]
-        spare = [path for path, info in members if _is_spare(info)]
+        spare = [info for _path, info in members if _is_spare(info)]
         linked = sum(1 for _, info in members if info.linked_to)
-        self.lbl_summary.setText(
+        self.lbl_summary.setText("" if not members else
             f"{len(self._groups)} duplicate group{'' if len(self._groups) == 1 else 's'}  •  "
             f"{len(spare)} duplicate file{'' if len(spare) == 1 else 's'}  •  "
-            f"{format_size(sum(_file_size(path) for path in spare))} recoverable space"
+            f"{format_size(sum(_file_size(info) for info in spare))} recoverable space"
             + (f"  •  {linked} already linked" if linked else ""))
 
     def _set_busy(self, busy: bool):
         """Nothing else can start while a scan or an action runs."""
-        self.btn_scan.setEnabled(not busy)
-        self.btn_rules.setEnabled(not busy)
+        for button in (self.btn_scan, self.btn_rules, self.btn_saved):
+            button.setEnabled(not busy)
+        self.btn_stop.setEnabled(True)
+        self.btn_stop.setVisible(busy)
         self.progress.setVisible(busy)
         self.progress.setValue(0)
 
@@ -875,7 +993,7 @@ class DuplicatePanel(QWidget):
             stays = {path for _, path, info in rows if info.is_original or info.protected}
             for row, path, info in rows:
                 if not info.protected:
-                    spare = path not in stays and info.linked_to not in stays
+                    spare = path not in stays and info.linked_to not in stays and not info.changed
                     row.setCheckState(0, Qt.CheckState.Checked if spare else Qt.CheckState.Unchecked)
 
     def _deselect_all(self):
@@ -924,7 +1042,7 @@ class DuplicatePanel(QWidget):
         action = self.cmb_action.currentIndex()
         confirm = QMessageBox.question(
             self, "Confirm Action",
-            f"Apply action to {len(jobs)} files ({format_size(sum(_file_size(job.path) for job in jobs))})?\n\n"
+            f"Apply action to {len(jobs)} files ({format_size(sum(_file_size(job.info) for job in jobs))})?\n\n"
             f"Action: {self.cmb_action.currentText()}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if confirm != QMessageBox.StandardButton.Yes:
@@ -964,6 +1082,8 @@ class DuplicatePanel(QWidget):
             rows = self._rows(group)
             if not any(info.is_original for _row, _path, info in rows):  # the one to keep was ticked by hand
                 keep_rules.settle([(path, info) for _row, path, info in rows], self._rules)
+                for row, _path, _info in rows:
+                    self._note_mark(row, 0)
             _title_group(group, [(path, info) for _row, path, info in rows])
             for row, path, info in rows:
                 _show_role(row, info)
@@ -982,6 +1102,8 @@ class DuplicatePanel(QWidget):
         text = f"{len(handled)} {done}"
         if self._refused:
             text += f", {len(self._refused)} left alone (the reasons are in the list)"
+        if waiting := len(worker.jobs) - len(handled) - len(self._refused):
+            text += f", {waiting} not reached before you stopped it"
         self.lbl_status.setText(text + ".")
         if worker.undoable:
             self.undo_available.emit()
@@ -995,3 +1117,8 @@ class DuplicatePanel(QWidget):
         if self._action_worker is not None and self._action_worker.isRunning():
             self._action_worker.requestInterruption()
             self._action_worker.wait(30_000)
+        self._opening = False
+        self._save_marks()
+        if self._store_thread is not None:
+            self._store_thread.shutdown()
+            self._store_thread = None

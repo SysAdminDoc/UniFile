@@ -12,7 +12,7 @@ import shutil
 import stat
 import struct
 import uuid
-from collections.abc import Container, Iterator
+from collections.abc import Callable, Container, Iterator
 from contextlib import contextmanager
 from functools import lru_cache
 from itertools import count
@@ -465,12 +465,13 @@ def delete_file(path: str) -> None:
         _raise_readable(exc, path)
 
 
-def same_content(first: str, second: str) -> bool:
-    """Compare two files byte by byte, reading both now."""
+def same_content(first: str, second: str, keep_going: Callable[[], None] = lambda: None) -> bool:
+    """Compare two files byte by byte, reading both now. *keep_going* may raise to end it."""
     if os.path.getsize(first) != os.path.getsize(second):
         return False
     with open(first, "rb") as left, open(second, "rb") as right:
         while True:
+            keep_going()
             chunk = left.read(_CHUNK)
             if chunk != right.read(_CHUNK):
                 return False
