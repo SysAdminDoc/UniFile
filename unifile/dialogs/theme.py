@@ -27,6 +27,7 @@ from unifile.config import (
     get_active_theme,
     load_protected_paths,
     load_theme_name,
+    protection_is_damaged,
     save_protected_paths,
     save_theme_name,
 )
@@ -241,6 +242,9 @@ class ProtectedPathsDialog(QDialog):
             "No custom rules yet."
         )
         msg = f"{status} {system_count} built-in safeguards loaded. {custom_state}"
+        if protection_is_damaged():
+            msg = ("Your list of protected folders is damaged, so UniFile won't move anything. "
+                   "Add your folders again and save.")
         if extra_message:
             msg = f"{msg} {extra_message}"
         self.lbl_summary.setText(msg)
@@ -258,9 +262,12 @@ class ProtectedPathsDialog(QDialog):
         custom = [self.list_custom.item(i).text()
                   for i in range(self.list_custom.count())]
         projects = [self.list_projects.item(i) for i in range(self.list_projects.count())]
-        save_protected_paths(custom, self.chk_enabled.isChecked(), [
-            item.data(Qt.ItemDataRole.UserRole) for item in projects if item.checkState() == Qt.CheckState.Checked])
-        self.accept()
+        if save_protected_paths(custom, self.chk_enabled.isChecked(), [
+                item.data(Qt.ItemDataRole.UserRole) for item in projects
+                if item.checkState() == Qt.CheckState.Checked]):
+            self.accept()
+        else:
+            self._update_summary(extra_message="The list couldn't be saved. It only counts until UniFile closes.")
 
 
 class ThemePickerDialog(QDialog):

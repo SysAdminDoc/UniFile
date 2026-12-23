@@ -165,6 +165,8 @@ target-version = "py311"
 extend-exclude = ["build", "dist"]
 
 [tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
 select = [
     "E",   # pycodestyle errors
     "W",   # pycodestyle warnings
@@ -172,6 +174,7 @@ select = [
     "I",   # isort
     "B",   # flake8-bugbear
     "UP",  # pyupgrade
+    "PLW1514",  # a text file opened without its encoding reads differently on every PC
 ]
 ignore = [
     "E501",  # line too long — long Qt stylesheets and SQL strings are common
@@ -188,4 +191,4 @@ ignore = [
 "unifile/__init__.py" = ["F401"]
 "unifile/bootstrap.py" = ["F401", "E402"]  # conditional imports after _bootstrap()
 "unifile/dialogs/__init__.py" = ["F401"]
-"tests/*.py" = ["F401"]
+"tests/*.py" = ["F401", "PLW1514"]

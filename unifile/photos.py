@@ -53,15 +53,15 @@ _PHOTO_FOLDER_PRESETS = {
 
 def load_photo_settings() -> dict:
     try:
-        with open(_PHOTO_SETTINGS_FILE) as f:
+        with open(_PHOTO_SETTINGS_FILE, encoding='utf-8') as f:
             s = json.load(f)
         return {**_PHOTO_DEFAULTS, **s}
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return dict(_PHOTO_DEFAULTS)
 
 def save_photo_settings(settings: dict):
     try:
-        with open(_PHOTO_SETTINGS_FILE, 'w') as f:
+        with open(_PHOTO_SETTINGS_FILE, 'w', encoding='utf-8') as f:
             json.dump(settings, f, indent=2)
     except OSError:
         pass

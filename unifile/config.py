@@ -597,10 +597,10 @@ def load_theme_name() -> str:
         candidates.append(_THEME_SETTINGS_FILE)
     for candidate in candidates:
         try:
-            with open(candidate) as f:
+            with open(candidate, encoding='utf-8') as f:
                 name = json.load(f).get('theme', 'Steam Dark')
             break
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except (OSError, ValueError):
             continue
     if name is None:
         name = 'Steam Dark'
@@ -638,10 +638,10 @@ def load_font_size() -> int:
     if _cached_font_size is not None:
         return _cached_font_size
     try:
-        with open(_FONT_SIZE_FILE) as f:
+        with open(_FONT_SIZE_FILE, encoding='utf-8') as f:
             val = json.load(f).get('font_size', _DEFAULT_FONT_SIZE)
         _cached_font_size = max(8, min(20, int(val)))
-    except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError):
+    except (OSError, ValueError):
         _cached_font_size = _DEFAULT_FONT_SIZE
     return _cached_font_size
 
@@ -691,36 +691,57 @@ def _default_protected_paths() -> list:
     return paths
 
 def load_protected_paths() -> dict:
-    """Returns {'system': [...], 'custom': [...], 'enabled': bool, 'allowed_projects': [...]}."""
+    """Returns {'system': [...], 'custom': [...], 'enabled': bool, 'allowed_projects': [...], 'damaged': bool}.
+
+    With a damaged list nobody knows what the user protected, so everything is, until there's a new one.
+    """
     global _cached_protected_paths
-    if _cached_protected_paths is not None:
+    if _cached_protected_paths is not None and not _cached_protected_paths.get('damaged'):
         return _cached_protected_paths
-    system = _default_protected_paths()
+    saved, damaged = {}, False
     try:
-        with open(_PROTECTED_PATHS_FILE) as f:
-            data = json.load(f)
-        _cached_protected_paths = {
-            'system': system,
-            'custom': data.get('custom', []),
-            'enabled': data.get('enabled', True),
-            'allowed_projects': data.get('allowed_projects', []),
-        }
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        _cached_protected_paths = {'system': system, 'custom': [], 'enabled': True, 'allowed_projects': []}
+        with open(_PROTECTED_PATHS_FILE, encoding='utf-8') as f:
+            saved = json.load(f)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        damaged = True
+    if damaged or not _is_protected_list(saved):
+        saved, damaged = {}, True
+    _cached_protected_paths = {
+        'system': _default_protected_paths(),
+        'custom': saved.get('custom', []),
+        'enabled': saved.get('enabled', True),
+        'allowed_projects': saved.get('allowed_projects', []),
+        'damaged': damaged,
+    }
     return _cached_protected_paths
+
+def _is_protected_list(saved) -> bool:
+    return isinstance(saved, dict) and isinstance(saved.get('enabled', True), bool) and all(
+        isinstance(saved.get(key, []), list) and all(isinstance(entry, str) for entry in saved.get(key, []))
+        for key in ('custom', 'allowed_projects'))
+
+def protection_is_damaged() -> bool:
+    return bool(load_protected_paths().get('damaged'))
 
 def load_allowed_projects() -> list[str]:
     """Return the project and app folders the user lets UniFile work inside."""
     return list(load_protected_paths().get('allowed_projects', []))
 
-def save_protected_paths(custom: list, enabled: bool = True, allowed_projects: list | None = None):
-    """Save the user's list. The allowed projects stay as they are unless given."""
+def save_protected_paths(custom: list, enabled: bool = True, allowed_projects: list | None = None) -> bool:
+    """Save the user's list. The allowed projects stay as they are unless given. A damaged list is kept as .bad."""
     global _cached_protected_paths
     if allowed_projects is None:
         allowed_projects = load_allowed_projects()
+    if protection_is_damaged():
+        try:
+            shutil.copy2(_PROTECTED_PATHS_FILE, _PROTECTED_PATHS_FILE + '.bad')
+        except OSError:
+            pass
     saved = {'custom': custom, 'enabled': enabled, 'allowed_projects': allowed_projects}
     _cached_protected_paths = {'system': _default_protected_paths(), **saved}
-    save_json_safe(_PROTECTED_PATHS_FILE, saved)
+    return save_json_safe(_PROTECTED_PATHS_FILE, saved)
 
 def _protection_rules(prot: dict) -> tuple[set, set]:
     """Return the protected names and the protected full paths, normalized."""
@@ -786,6 +807,8 @@ def is_protected_itself(path: str) -> bool:
     prot = load_protected_paths()
     if not path or not prot['enabled']:
         return False
+    if prot.get('damaged'):
+        return True
     norm = os.path.normcase(os.path.normpath(path))
     names, paths = _protection_rules(prot)
     return norm in paths or os.path.basename(norm) in names or _real_place(norm) in paths
@@ -807,6 +830,8 @@ def holds_protected(path: str) -> bool:
     prot = load_protected_paths()
     if not path or not prot['enabled']:
         return False
+    if prot.get('damaged'):
+        return True
     inside = tuple(os.path.normcase(place) + os.sep for place in (os.path.normpath(path), real_path(path)))
     return any(entry.startswith(inside) for entry in _protection_rules(prot)[1])
 
@@ -820,6 +845,8 @@ def is_protected(path: str) -> bool:
     prot = load_protected_paths()
     if not prot['enabled']:
         return False
+    if prot.get('damaged'):
+        return True
     try:
         norm = os.path.normcase(os.path.normpath(path))
     except (ValueError, TypeError):

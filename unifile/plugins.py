@@ -1085,7 +1085,7 @@ class CloudPathResolver:
         db_info = os.path.join(os.environ.get('APPDATA', ''), 'Dropbox', 'info.json')
         if os.path.isfile(db_info):
             try:
-                with open(db_info) as f:
+                with open(db_info, encoding='utf-8') as f:
                     info = json.load(f)
                 db_path = info.get('personal', {}).get('path', '')
                 if db_path and os.path.isdir(db_path):

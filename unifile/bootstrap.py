@@ -100,14 +100,14 @@ def _bootstrap():
     _FAIL_TTL = 7 * 86400  # 7 days in seconds
     failed_pkgs = {}  # {pkg_name: timestamp}
     try:
-        with open(_fail_cache) as f:
+        with open(_fail_cache, encoding='utf-8') as f:
             raw = json.load(f)
             # Migrate from old list format to {pkg: timestamp} dict
             if isinstance(raw, list):
                 failed_pkgs = {p: time.time() for p in raw}
             elif isinstance(raw, dict):
                 failed_pkgs = raw
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError):
         pass
     # Expire stale entries
     now = time.time()
@@ -187,7 +187,7 @@ def _bootstrap():
         failed_pkgs.update(new_failures)
         try:
             os.makedirs(_cache_dir, exist_ok=True)
-            with open(_fail_cache, 'w') as f:
+            with open(_fail_cache, 'w', encoding='utf-8') as f:
                 json.dump(failed_pkgs, f)
         except OSError:
             pass

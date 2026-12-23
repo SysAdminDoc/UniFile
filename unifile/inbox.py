@@ -21,10 +21,10 @@ _INBOX_FILE = os.path.join(_APP_DATA_DIR, 'inbox.json')
 
 def _read() -> dict:
     try:
-        with open(_INBOX_FILE) as f:
+        with open(_INBOX_FILE, encoding='utf-8') as f:
             data = json.load(f)
             return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError):
         return {}
 
 
@@ -39,7 +39,7 @@ def load_inbox_config() -> dict:
 def save_inbox_config(path: str, enabled: bool = True) -> None:
     try:
         os.makedirs(_APP_DATA_DIR, exist_ok=True)
-        with open(_INBOX_FILE, 'w') as f:
+        with open(_INBOX_FILE, 'w', encoding='utf-8') as f:
             json.dump({'path': path, 'enabled': enabled}, f, indent=2)
     except OSError:
         pass

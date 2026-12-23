@@ -17,6 +17,7 @@ from unifile.config import (
     is_protected_itself,
     load_allowed_projects,
     own_protected_names,
+    protection_is_damaged,
     real_path,
 )
 from unifile.fileops import TEMP_SUFFIX, leads_elsewhere, path_key
@@ -172,7 +173,8 @@ def _misread(name: str) -> bool:
 
 def describe(counts: Mapping[str, int]) -> str:
     """Say it in one line, such as "2 cloud only, 1 protected". Empty when nothing was left alone."""
-    return ", ".join(f"{counts[reason]:,} {labels[counts[reason] != 1]}"
+    why = {"protected": " (your list of protected folders can't be read)"} if protection_is_damaged() else {}
+    return ", ".join(f"{counts[reason]:,} {labels[counts[reason] != 1]}{why.get(reason, '')}"
                      for reason, labels in LABELS.items() if counts.get(reason))
 
 

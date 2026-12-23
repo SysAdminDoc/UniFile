@@ -41,10 +41,10 @@ class SavedSearch:
 
 def _read() -> list[dict]:
     try:
-        with open(_SEARCHES_FILE) as f:
+        with open(_SEARCHES_FILE, encoding='utf-8') as f:
             data = json.load(f)
             return data if isinstance(data, list) else []
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError):
         return []
 
 

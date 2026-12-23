@@ -53,6 +53,8 @@ All notable changes to UniFile will be documented in this file.
 ### Fixed
 - Reading a file's Windows details (title, author, comments, tags and rating) no longer starts PowerShell. A file with an unusual name could make it run something else, so please update if you sort files from other people. Scans are also faster, since each file used to wait a second or two.
 - Windows ratings show up as 1 to 5 stars.
+- Protected folders with letters like `ë`, `Ł` or `写` in their name stay protected after a restart.
+- If your list of protected folders is ever damaged, UniFile tells you and moves nothing until you've saved a new one. The damaged file is kept next to it as `protected_paths.json.bad`.
 - Saving tags or a rating to an `.xmp` file keeps the color label and capture date that Lightroom wrote there. The old category goes away when you pick another one.
 - An `.xmp` file that's damaged is left as it is. Saving tags used to replace it, along with everything another app had put in it.
 - Tags saved after a scan go along when the file is moved. They used to stay behind in the old folder.

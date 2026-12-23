@@ -12,6 +12,7 @@ inside the methods preserves the fast-start behavior.
 """
 import os
 
+from unifile.config import protection_is_damaged
 from unifile.dialogs import (
     BatchMetadataEditorDialog,
     ConfidenceTiersDialog,
@@ -374,6 +375,14 @@ class DialogsMixin:
         """Open the protected paths settings dialog."""
         dlg = ProtectedPathsDialog(self)
         dlg.exec()
+
+    def check_protected_paths(self):
+        """Say so when the list of protected folders can't be read, since nothing moves until it can."""
+        if protection_is_damaged():
+            problem = ("UniFile can't read your list of protected folders, so it won't move anything. "
+                       "Add them again in Settings > Protected Paths.")
+            self._log(problem)
+            self._show_scan_toast(problem, duration_ms=15000)
 
     def _open_sort_rules(self):
         """Open the CSV sort rules editor."""

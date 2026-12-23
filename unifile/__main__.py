@@ -1576,6 +1576,7 @@ def main():
         QTimer.singleShot(800, window.find_unfinished_runs)
     if crashed:
         QTimer.singleShot(600, lambda: crash_log.tell(window, crashed))
+    QTimer.singleShot(900, window.check_protected_paths)
     QTimer.singleShot(1200, window.start_update_check)
 
     if args.source and os.path.isdir(args.source):
