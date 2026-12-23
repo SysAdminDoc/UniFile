@@ -947,16 +947,17 @@ def _musicbrainz_json(path: str, params: dict[str, Any]) -> Any:
         wait = 1.0 - (time.monotonic() - _MUSICBRAINZ_LAST_REQUEST)
         if wait > 0:
             time.sleep(wait)
-        payload = _get_json(
-            f"{MUSICBRAINZ_BASE}/{path.lstrip('/')}",
-            params={**params, "fmt": "json"},
-            headers={
-                "Accept": "application/json",
-                "User-Agent": MUSICBRAINZ_USER_AGENT,
-            },
-        )
-        _MUSICBRAINZ_LAST_REQUEST = time.monotonic()
-        return payload
+        try:
+            return _get_json(
+                f"{MUSICBRAINZ_BASE}/{path.lstrip('/')}",
+                params={**params, "fmt": "json"},
+                headers={
+                    "Accept": "application/json",
+                    "User-Agent": MUSICBRAINZ_USER_AGENT,
+                },
+            )
+        finally:  # a refused request counts toward the limit too
+            _MUSICBRAINZ_LAST_REQUEST = time.monotonic()
 
 
 def _artist_credit(recording: dict[str, Any]) -> str:
@@ -965,6 +966,7 @@ def _artist_credit(recording: dict[str, Any]) -> str:
         if isinstance(credit, dict):
             artist = credit.get("artist", {}) or {}
             values.append(_text(artist.get("name")) or _text(credit.get("name")))
+            values.append(str(credit.get("joinphrase") or ""))
         elif isinstance(credit, str):
             values.append(credit)
     return "".join(value for value in values if value).strip()

@@ -38,7 +38,6 @@ PARSER_MINIMUMS = {
     "guessit": "4.0.2",
     "pyyaml": "6.0.3",
     "pyacoustid": "1.3.1",
-    "musicbrainzngs": "0.7.1",
     "pdfminer-six": "20260107",
     "pypdfium2": "5.12.1",
     "rapidocr": "3.10.1",
@@ -47,7 +46,7 @@ PARSER_MINIMUMS = {
 }
 REQUIRED_EXTRA_PACKAGES = {
     "full": set(PARSER_MINIMUMS),
-    "media": {"mutagen", "pyacoustid", "musicbrainzngs"},
+    "media": {"mutagen", "pyacoustid"},
     "ocr": {"winrt-windows-media-ocr", "rapidocr", "pdfminer-six", "pypdfium2"},
 }
 

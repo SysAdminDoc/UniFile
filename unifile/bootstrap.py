@@ -80,7 +80,7 @@ def _bootstrap():
         'Flask>=3.1.3',
         'babelfish>=0.6.1', 'pydantic>=2.13.4', 'platformdirs>=4.10.0',
         'PyYAML>=6.0.3', 'tomli-w>=1.2.0',
-        'pyacoustid>=1.3.1', 'musicbrainzngs>=0.7.1',
+        'pyacoustid>=1.3.1',
         'pdfminer.six>=20260107', 'pypdfium2>=5.12.1',
         'isbnlib2>=3.11.7',
     ]

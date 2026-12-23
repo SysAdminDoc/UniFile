@@ -64,7 +64,6 @@ full = [
     "PyYAML>=6.0.3",
     "tomli-w>=1.2.0",
     "pyacoustid>=1.3.1",
-    "musicbrainzngs>=0.7.1",
     "pdfminer.six>=20260107",
     "pypdfium2>=5.12.1",
     "isbnlib2>=3.11.7",
@@ -80,7 +79,7 @@ full = [
     "puremagic>=2.3.0; python_version >= '3.12'",
 ]
 face = ["opencv-python-headless>=4.13.0.92,<5", "Pillow>=13.0.0"]
-media = ["mutagen>=1.48.1", "pyacoustid>=1.3.1", "musicbrainzngs>=0.7.1"]
+media = ["mutagen>=1.48.1", "pyacoustid>=1.3.1"]
 ocr = [
     "Pillow>=13.0.0",
     "pdfminer.six>=20260107",

@@ -1,4 +1,5 @@
-"""UniFile — MusicBrainz auto-tagger dialog (pyacoustid + musicbrainzngs)."""
+"""UniFile — MusicBrainz auto-tagger dialog (pyacoustid + the MusicBrainz client in media/providers.py)."""
+import logging
 import os
 from pathlib import Path
 
@@ -19,6 +20,10 @@ from PyQt6.QtWidgets import (
 
 from unifile.config import _APP_DATA_DIR, get_active_stylesheet, get_active_theme
 from unifile.credentials import get_credential, set_credential
+from unifile.media.providers import musicbrainz_recording_details
+from unifile.network import redact_text
+
+logger = logging.getLogger(__name__)
 
 # ── AcoustID API key management ───────────────────────────────────────────────
 # Users must register their own key at https://acoustid.org/applications
@@ -41,15 +46,9 @@ def _save_acoustid_key(key: str) -> bool:
     return set_credential(_ACOUSTID_CREDENTIAL, key.strip())
 
 _HAS_ACOUSTID = False
-_HAS_MBZ = False
 try:
     import acoustid  # noqa: F401
     _HAS_ACOUSTID = True
-except ImportError:
-    pass
-try:
-    import musicbrainzngs  # noqa: F401
-    _HAS_MBZ = True
 except ImportError:
     pass
 
@@ -83,7 +82,6 @@ class _MBWorker(QThread):
     def run(self):
         try:
             import acoustid
-            import musicbrainzngs
         except ImportError:
             self.finished.emit()
             return
@@ -93,15 +91,12 @@ class _MBWorker(QThread):
             self.finished.emit()
             return
 
-        musicbrainzngs.set_useragent('UniFile', '1.0',
-                                     'https://github.com/user/UniFile')
-
         for idx, path in enumerate(self._paths):
             if self._abort:
                 break
             tags: dict = {
                 'artist': '', 'title': '', 'album': '',
-                'year': '', 'acoustid': '',
+                'year': '', 'acoustid': '', 'error': '',
             }
             try:
                 duration, fingerprint = acoustid.fingerprint_file(path)
@@ -119,25 +114,22 @@ class _MBWorker(QThread):
                         break
 
                 if recording_id:
-                    rec = musicbrainzngs.get_recording_by_id(
-                        recording_id, includes=['artists', 'releases'],
-                    )
-                    r = rec.get('recording', {})
-                    if not tags['title']:
-                        tags['title'] = r.get('title', '')
-                    if not tags['artist']:
-                        credits = r.get('artist-credit', [])
-                        if credits and isinstance(credits[0], dict):
-                            tags['artist'] = (
-                                credits[0].get('artist', {}).get('name', '')
-                            )
-                    releases = r.get('release-list', [])
-                    if releases:
-                        rel = releases[0]
-                        tags['album'] = rel.get('title', '')
-                        tags['year']  = (rel.get('date') or '')[:4]
-            except Exception:
-                pass
+                    found = musicbrainz_recording_details(recording_id)
+                    if found is None:
+                        tags['error'] = "MusicBrainz didn't answer"
+                    else:
+                        tags['title'] = tags['title'] or found.title
+                        tags['artist'] = tags['artist'] or found.artist
+                        tags['album'] = found.album
+                        tags['year'] = found.year
+            except acoustid.NoBackendError:
+                tags['error'] = "Needs Chromaprint (fpcalc)"
+            except acoustid.WebServiceError as exc:
+                tags['error'] = "AcoustID lookup failed"
+                logger.warning("AcoustID lookup failed: %s", redact_text(exc))
+            except Exception as exc:
+                tags['error'] = "Couldn't read this file"
+                logger.warning("Fingerprint failed: %s", redact_text(exc))
 
             self.result.emit(idx, tags)
 
@@ -323,8 +315,6 @@ class MusicBrainzTaggerDialog(QDialog):
         missing = []
         if not _HAS_ACOUSTID:
             missing.append('pyacoustid')
-        if not _HAS_MBZ:
-            missing.append('musicbrainzngs')
         if missing:
             self._dep_label.setText(
                 f'Missing dependencies: {", ".join(missing)}  —  '
@@ -352,7 +342,7 @@ class MusicBrainzTaggerDialog(QDialog):
         if ok and key.strip():
             if _save_acoustid_key(key.strip()):
                 self._dep_label.hide()
-                if _HAS_ACOUSTID and _HAS_MBZ:
+                if _HAS_ACOUSTID:
                     self._identify_btn.setEnabled(True)
             else:
                 QMessageBox.warning(
@@ -391,8 +381,9 @@ class MusicBrainzTaggerDialog(QDialog):
         self._table.item(row, _COL_TITLE).setText(tags.get('title',  ''))
         self._table.item(row, _COL_ALBUM).setText(tags.get('album',  ''))
         self._table.item(row, _COL_YEAR).setText(tags.get('year',   ''))
-        found = bool(tags.get('title') or tags.get('artist'))
-        self._table.item(row, _COL_STATUS).setText('Found' if found else 'No match')
+        found = 'Found' if tags.get('title') or tags.get('artist') else ''
+        error = tags.get('error', '')
+        self._table.item(row, _COL_STATUS).setText('. '.join(filter(None, (found, error))) or 'No match')
 
     def _on_identify_done(self):
         self._identify_btn.setEnabled(True)
