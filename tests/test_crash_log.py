@@ -94,6 +94,18 @@ def test_a_closed_run_without_a_crash_is_not_reported(tmp_path):
     assert not (tmp_path / "crash-1.trace").exists()
 
 
+@pytest.mark.parametrize("crashed", [False, True])
+def test_only_the_end_of_a_long_trace_is_read(tmp_path, crashed):
+    handled = 'Windows fatal exception: code 0xc0000002\n\nCurrent thread 0x1 (most recent call first):\n' + (
+        '  File "reader.py", line 1 in read\n' * 8) + '\n'
+    end = "Windows fatal exception: access violation\n\nthe crash\n" if crashed else ""
+    (tmp_path / "crash-1.trace").write_text(handled * 400 + end, encoding="utf-8")
+    assert (crash_log.start(str(tmp_path)) is not None) == crashed
+    if crashed:
+        log = (tmp_path / "crash.log").read_text(encoding="utf-8")
+        assert "the crash" in log and "reader.py" not in log
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only")
 def test_errors_windows_handled_are_not_reported(tmp_path):
     body = '''
@@ -119,7 +131,7 @@ def test_errors_windows_handled_are_not_reported(tmp_path):
 
 
 def test_errors_in_any_thread_are_logged_and_shown_in_the_window_thread(tmp_path, qapp, monkeypatch):
-    from PyQt6.QtWidgets import QMessageBox
+    from unifile.plain_text import QMessageBox
 
     shown = []
     monkeypatch.setattr(QMessageBox, "critical", lambda *args: shown.append((threading.current_thread(), args[2])))

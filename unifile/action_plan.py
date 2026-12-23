@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from unifile.config import holds_protected, is_protected
 from unifile.fileops import StepError, is_folder, path_key
 from unifile.journal import Journal
 
@@ -453,6 +454,10 @@ def apply_action_plan(plan: dict[str, Any], *, approved: bool = False,
         if not (is_folder(source) if action.get("folder") else os.path.isfile(source)) or os.path.islink(source):
             result["errors"].append({"id": action["id"], "error": "source missing or is not a regular file"})
             result["details"].append({"id": action["id"], "status": "error", "reason": "source missing"})
+            continue
+        if is_protected(source) or action.get("folder") and holds_protected(source):
+            result["errors"].append({"id": action["id"], "error": "source is protected"})
+            result["details"].append({"id": action["id"], "status": "error", "reason": "source is protected"})
             continue
         if action.get("folder") and os.path.lexists(action["destination"]):
             result["errors"].append({"id": action["id"], "error": "a folder with that name is already there"})

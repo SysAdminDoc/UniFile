@@ -156,7 +156,10 @@ def _collect_traces() -> datetime | None:
             os.remove(path)
         except OSError:  # another UniFile window is using it
             continue
-        text = "".join(part for part in _ENTRY.split(text) if not _HANDLED.match(part))
+        parts = _ENTRY.split(text)
+        if size > _MAX_TRACE_BYTES and len(parts) > 1:
+            del parts[0]  # it lost its first line, so nobody can tell a crash from a handled error
+        text = "".join(part for part in parts if not _HANDLED.match(part))
         if text.strip():
             record("Closed by a crash", text, when)
             latest = max(when, latest or when)

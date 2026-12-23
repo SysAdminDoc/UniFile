@@ -321,7 +321,7 @@ class MetadataInspectorDialog(QDialog):
         self.cmb_file.setAccessibleDescription("File whose raw metadata fields are shown")
         for path in self._paths:
             self.cmb_file.addItem(os.path.basename(path), path)
-            self.cmb_file.setItemData(self.cmb_file.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
+            self.cmb_file.setItemData(self.cmb_file.count() - 1, plain(path), Qt.ItemDataRole.ToolTipRole)
         self.cmb_file.currentIndexChanged.connect(self._reload)
         file_row.addWidget(self.cmb_file, 1)
         self.btn_reload_raw = QPushButton("Reload")

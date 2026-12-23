@@ -669,6 +669,10 @@ def _is_protected_list(saved) -> bool:
 def protection_is_damaged() -> bool:
     return bool(load_protected_paths().get('damaged'))
 
+# What an undo says then, since it would move files that may be on the list.
+NOTHING_MOVED = ("UniFile can't read your list of protected folders, so nothing was put back. "
+                 "Add them again in Settings > Protected Paths, then undo.")
+
 def load_allowed_projects() -> list[str]:
     """Return the project and app folders the user lets UniFile work inside."""
     return list(load_protected_paths().get('allowed_projects', []))

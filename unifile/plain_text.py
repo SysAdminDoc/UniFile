@@ -31,18 +31,41 @@ class QLabel(QtWidgets.QLabel):
             self.setText(text)
 
 
+def _message(icon: str) -> Any:
+    """Make one of the functions that ask something. Ctrl+C copies the text, so it can't go through plain()."""
+    known = QtWidgets.QMessageBox.StandardButton
+    offered = known.Yes | known.No if icon == "Question" else known.Ok
+
+    def ask(parent: QtWidgets.QWidget | None, title: str, text: str, /,
+            buttons: Any = offered, defaultButton: Any = known.NoButton) -> Any:
+        box = QtWidgets.QMessageBox(parent)
+        box.setIcon(QtWidgets.QMessageBox.Icon[icon])
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        box.setStandardButtons(buttons)
+        if defaultButton != known.NoButton:
+            box.setDefaultButton(defaultButton)
+        try:
+            box.exec()
+            return box.standardButton(box.clickedButton())
+        finally:
+            box.deleteLater()  # or it would live as long as its parent
+    return staticmethod(ask)
+
+
+class QMessageBox(QtWidgets.QMessageBox):
+    critical = _message("Critical")
+    information = _message("Information")
+    question = _message("Question")
+    warning = _message("Warning")
+
+
 def _plain_text(box: type, name: str) -> Any:
     """Wrap one of the functions that take a parent, a title and a text."""
     def ask(parent: QtWidgets.QWidget | None, title: str, text: str, /, *args: Any, **options: Any) -> Any:
         return getattr(box, name)(parent, title, plain(text), *args, **options)
     return staticmethod(ask)
-
-
-class QMessageBox(QtWidgets.QMessageBox):
-    critical = _plain_text(QtWidgets.QMessageBox, "critical")
-    information = _plain_text(QtWidgets.QMessageBox, "information")
-    question = _plain_text(QtWidgets.QMessageBox, "question")
-    warning = _plain_text(QtWidgets.QMessageBox, "warning")
 
 
 class QInputDialog(QtWidgets.QInputDialog):

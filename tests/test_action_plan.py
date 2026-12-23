@@ -14,6 +14,11 @@ from unifile.action_plan import (
 )
 
 
+@pytest.fixture(autouse=True)
+def temp_folders_can_be_sorted(monkeypatch):
+    monkeypatch.setattr("unifile.action_plan.is_protected", lambda _path: False)
+
+
 def test_normalize_action_list_adds_safe_dag_and_relative_paths(tmp_path):
     source = tmp_path / "inbox"
     destination = tmp_path / "organized"

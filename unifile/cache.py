@@ -639,6 +639,7 @@ def replay_operation_log(limit=None, batch_ids=None, db_path=None) -> dict:
 
     ``problems`` holds a sentence for every file that was left where it is.
     """
+    from unifile.config import NOTHING_MOVED, protection_is_damaged
     from unifile.journal import undo_entries
 
     entries = list(iter_operation_log_reverse(
@@ -651,6 +652,10 @@ def replay_operation_log(limit=None, batch_ids=None, db_path=None) -> dict:
         }),
     }
     if not entries:
+        return result
+    if protection_is_damaged():
+        result['errors'] = len(entries)
+        result['problems'].append(NOTHING_MOVED)
         return result
     conn = _open_operation_log(db_path)
     if conn is None:

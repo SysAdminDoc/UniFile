@@ -8,7 +8,14 @@ import re
 from typing import Any
 
 from unifile.cloud_storage import iter_local_cloud_files, local_cloud_status
-from unifile.config import _APP_DATA_DIR, _PRESETS_DIR, _PROFILES_DIR, load_json_safe, save_json_safe
+from unifile.config import (
+    _APP_DATA_DIR,
+    _PRESETS_DIR,
+    _PROFILES_DIR,
+    is_protected,
+    load_json_safe,
+    save_json_safe,
+)
 from unifile.fileops import StepError, copy_file
 from unifile.journal import Journal
 from unifile.plugin_manifest import (
@@ -1033,6 +1040,9 @@ def _run_workflow_commands(commands, journal, tag_library, allow_file_ops, allow
             continue
         if not os.path.isfile(source) or os.path.exists(destination):
             skipped.append({'command': command, 'reason': 'source missing or destination exists'})
+            continue
+        if operation != 'file_copy' and is_protected(source):
+            skipped.append({'command': command, 'reason': 'source is protected'})
             continue
         try:
             if operation == 'file_move' or operation == 'file_rename':

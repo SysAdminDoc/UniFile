@@ -90,12 +90,13 @@ def _show_role(row: QTreeWidgetItem, info) -> None:
                    else ("CHANGED", "#fbbf24") if info.changed else ("DUPLICATE", "#f87171"))
     row.setText(4, role)
     row.setForeground(4, QColor(color))
-    row.setToolTip(4, info.reason if info.is_original
-                   else "It's in one of the protected folders under Keep Rules." if info.protected
-                   else f"{info.with_folder} is in the list as a whole, so it's decided there." if info.with_folder
-                   else f"Shares its space with {info.linked_to}. Deleting it frees nothing." if info.linked_to
-                   else "It was changed after the scan, so it's compared again before anything happens to it."
-                   if info.changed else "")
+    row.setToolTip(4, plain(
+        info.reason if info.is_original
+        else "It's in one of the protected folders under Keep Rules." if info.protected
+        else f"{info.with_folder} is in the list as a whole, so it's decided there." if info.with_folder
+        else f"Shares its space with {info.linked_to}. Deleting it frees nothing." if info.linked_to
+        else "It was changed after the scan, so it's compared again before anything happens to it."
+        if info.changed else ""))
     if info.stays:
         row.setData(0, Qt.ItemDataRole.CheckStateRole, None)
     elif row.data(0, Qt.ItemDataRole.CheckStateRole) is None:

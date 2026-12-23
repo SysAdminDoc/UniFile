@@ -57,6 +57,7 @@ All notable changes to UniFile will be documented in this file.
 - Names with `<` or `&` in them no longer break the exported HTML report.
 - Protected folders with letters like `ë`, `Ł` or `写` in their name stay protected after a restart.
 - If your list of protected folders is ever damaged, UniFile tells you and moves nothing until you've saved a new one. The damaged file is kept next to it as `protected_paths.json.bad`.
+- The inbox, saved action plans, plugins and folder rules that waited for your answer check the protected list again right before they move something. Organize also skips a folder that has a protected one inside.
 - Settings survive a power cut or a full disk. Categories, rules, profiles, corrections, watch jobs, server users and everything else you've set up are saved in one step with a spare copy beside them. If a file is ever damaged, UniFile loads the spare copy, tells you what it restored and keeps the damaged file with `.bad` at the end of its name.
 - UniFile no longer says a profile or preset was saved when the save failed.
 - Merging a tag keeps its rules, siblings, aliases and the tags under it, and the old name stays as an alias. Merging a tag that implied another one used to fail, and nothing in the tag library worked after that until a restart.

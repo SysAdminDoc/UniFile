@@ -1,6 +1,7 @@
 """UniFile dialogs — Editor dialogs (Categories, Templates, Rules, File Browser)."""
 import os
 import re
+from html import escape
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor
@@ -726,7 +727,7 @@ class _FileBrowserDialog(QDialog):
         self.lbl_summary.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_summary.setStyleSheet(f"color: {_t['muted']}; font-size: 11px; padding: 0 2px;")
         self.lbl_summary.setText(
-            f"Current folder name: <b style='color:#f59e0b'>{current_name}</b>. "
+            f"Current folder name: <b style='color:#f59e0b'>{escape(current_name)}</b>. "
             "Double-click a file or select one and apply the cleaned name preview."
         )
         layout.addWidget(self.lbl_summary)
@@ -863,7 +864,7 @@ class _FileBrowserDialog(QDialog):
             self.lbl_preview.setText(cleaned)
             self.btn_ok.setEnabled(bool(cleaned))
             self.lbl_summary.setText(
-                f"Selected <b style='color:#f59e0b'>{fname}</b>. Review the cleaned result before applying it."
+                f"Selected <b style='color:#f59e0b'>{escape(fname)}</b>. Review the cleaned result before applying it."
             )
         else:
             self.lbl_preview.setText("—")

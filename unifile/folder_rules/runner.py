@@ -8,7 +8,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 
-from unifile.config import is_protected
+from unifile.config import NOTHING_MOVED, is_protected, protection_is_damaged
 from unifile.folder_rules import fileops
 from unifile.folder_rules.activity import Activity, path_key
 from unifile.folder_rules.planner import MAX_PATH, FileEntry, FilePlan, FolderPlan, Step, scan_files
@@ -219,10 +219,12 @@ def run_plan(plan: FolderPlan, activity: Activity, *, trigger: str = "you", only
             break
         if progress:
             progress(index, len(chosen))
-        if _unchanged(item):
-            _run_file(item, activity, result, trigger)
-        else:
+        if not _unchanged(item):
             result.changed.append(item.path)
+        elif is_protected(item.path):  # a held run can wait for days, and the list can change in that time
+            result.failed.append((item.path, "It's protected, so it was left alone."))
+        else:
+            _run_file(item, activity, result, trigger)
     if progress:
         progress(len(chosen), len(chosen))
     activity.drop_empty_run(result.run_id)
@@ -327,6 +329,9 @@ def undo_run(activity: Activity, run_id: int, origins: set[str] | None = None) -
     run = activity.run_info(run_id)
     if run is None:
         return result
+    if protection_is_damaged():
+        result.problems.append(NOTHING_MOVED)
+        return result
     steps = activity.steps(run_id=run_id, limit=1_000_000)
     keys: dict[str, set[str]] = {}
     for step in steps:
@@ -426,6 +431,9 @@ def save_layout(activity: Activity, ruleset: dict) -> int:
 def restore_layout(activity: Activity, ruleset: dict, layout: dict) -> UndoResult:
     """Move files back to where a saved layout had them. Newer files stay put."""
     result = UndoResult()
+    if protection_is_damaged():
+        result.problems.append(NOTHING_MOVED)
+        return result
     root = layout["folder"]
     moved = dict(activity.moves_after(layout["last_step"]))
     now_at = {(str(info.st_dev), str(info.st_ino)): path

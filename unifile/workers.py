@@ -41,7 +41,7 @@ from unifile.categories import (
 )
 from unifile.classifier import tiered_classify
 from unifile.cloud_storage import is_placeholder_file
-from unifile.config import is_protected
+from unifile.config import holds_protected, is_protected
 from unifile.csv_rules import check_csv_rules, preload_csv_rules
 from unifile.duplicates import _PHASH_IMAGE_EXTS, ProgressiveDuplicateDetector, ScanCancelled
 from unifile.engine import RenameTemplateEngine, RuleEngine, apply_rule_delta
@@ -1164,7 +1164,7 @@ class ApplyAepWorker(QThread):
                 if self._cancelled:
                     self.log.emit(f"  Apply cancelled at {idx}/{total}"); break
                 self.progress.emit(idx + 1, total)
-                if is_protected(it.full_current_path):
+                if is_protected(it.full_current_path) or holds_protected(it.full_current_path):
                     self.log.emit(f"  \u26D4 Skipped (protected): {it.current_name}")
                     self.item_done.emit(ri, "Protected"); continue
                 label = "[DRY RUN] " if self.dry_run else ""
@@ -1205,7 +1205,7 @@ class ApplyCatWorker(QThread):
                 if self._cancelled:
                     self.log.emit(f"  Apply cancelled at {idx}/{total}"); break
                 self.progress.emit(idx + 1, total)
-                if is_protected(it.full_source_path):
+                if is_protected(it.full_source_path) or holds_protected(it.full_source_path):
                     self.log.emit(f"  \u26D4 Skipped (protected): {it.folder_name}")
                     self.item_done.emit(ri, "Protected"); continue
                 label = "[DRY RUN] " if self.dry_run else ""
@@ -1885,7 +1885,7 @@ class ApplyFilesWorker(QThread):
                 if self._cancelled:
                     self.log.emit(f"  Apply cancelled at {seq}/{total}"); break
                 self.progress.emit(seq + 1, total)
-                if is_protected(it.full_src):
+                if is_protected(it.full_src) or it.is_folder and holds_protected(it.full_src):
                     self.log.emit(f"  ⛔ Skipped (protected): {it.name}")
                     self.item_done.emit(li, "Protected"); continue
                 self._resolve_move_name(it)

@@ -83,7 +83,67 @@ def test_message_boxes_show_the_characters(qapp, qtbot, tag, name):
         box.accept()
     QTimer.singleShot(50, look)
     getattr(QMessageBox, name)(None, "Title", tag)
-    assert seen == [(False, plain(tag))]
+    assert seen == [(False, tag)]
+
+
+def test_a_message_box_copies_its_text_and_returns_the_answer(qapp, qtbot):
+    buttons = QMessageBox.StandardButton
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    text = "Move a <b>new</b> file?\n  It has <3 & more"
+    copied = []
+
+    def answer(key):
+        def press():
+            box = qapp.activeModalWidget()
+            qtbot.keyClick(box, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+            copied.append(qapp.clipboard().text())
+            qtbot.keyClick(box, key)
+        QTimer.singleShot(50, press)
+    answer(Qt.Key.Key_Escape)
+    assert QMessageBox.question(parent, "Title", text) == buttons.No
+    answer(Qt.Key.Key_Return)
+    assert QMessageBox.question(parent, "Title", text, buttons.Yes | buttons.Cancel, buttons.Yes) == buttons.Yes
+    answer(Qt.Key.Key_Return)
+    assert QMessageBox.warning(parent, "Title", text) == buttons.Ok
+    assert all(text in each and "<div" not in each for each in copied)
+    qtbot.waitUntil(lambda: not parent.findChildren(QtWidgets.QMessageBox))
+
+
+def test_the_rename_window_shows_names_as_they_are(qtbot, tmp_path):
+    from unifile.dialogs.editors import _FileBrowserDialog
+
+    folder = tmp_path / "Salt &amp; Vinegar"
+    folder.mkdir()
+    (folder / "Fish &amp; &lt;b&gt;Chips.txt").write_text("x", encoding="utf-8")
+    dialog = _FileBrowserDialog(str(folder), folder.name)
+    qtbot.addWidget(dialog)
+    dialog.tree.setCurrentItem(dialog.tree.topLevelItem(0))
+    document = QTextDocument()
+    document.setHtml(dialog.lbl_summary.text())
+    assert "Selected Fish &amp; &lt;b&gt;Chips.txt." in document.toPlainText()
+
+
+def test_file_tips_show_names_as_they_are(qtbot, tmp_path):
+    from types import SimpleNamespace
+
+    from unifile.dialogs.duplicates import _show_role
+    from unifile.dialogs.metadata_editor import MetadataInspectorDialog
+
+    song = tmp_path / "&lt;b&gt;.txt"
+    song.write_text("x", encoding="utf-8")
+    dialog = MetadataInspectorDialog([str(song)])
+    qtbot.addWidget(dialog)
+    tips = [dialog.cmb_file.itemData(0, Qt.ItemDataRole.ToolTipRole)]
+    for field in ("with_folder", "linked_to"):
+        row = QtWidgets.QTreeWidgetItem()
+        _show_role(row, SimpleNamespace(**{"is_original": False, "protected": False, "with_folder": "",
+                                           "linked_to": "", "stays": True, field: str(song)}))
+        tips.append(row.toolTip(4))
+    document = QTextDocument()
+    for tip in tips:
+        document.setHtml(tip)
+        assert str(song) in document.toPlainText()
 
 
 def test_input_boxes_show_the_characters(qapp, qtbot, tag):

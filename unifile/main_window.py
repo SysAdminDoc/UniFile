@@ -77,6 +77,7 @@ from unifile.config import (
     CONF_MEDIUM,
     get_active_stylesheet,
     get_active_theme,
+    is_protected,
     load_theme_name,
 )
 from unifile.dialogs import (
@@ -4649,6 +4650,8 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                 try:
                     if not os.path.isfile(source):
                         raise StepError("The file isn't there any more.")
+                    if is_protected(source):
+                        raise StepError("It's protected, so it was left alone.")
                     # First, since it's written to the sidecars. Undo leaves a file alone that changed after it moved.
                     mark_waiting(lib, entries.values(), False)
                     moves = journal.move_set(source, os.path.join(destination, os.path.basename(source)),
