@@ -31,7 +31,7 @@ from unifile.color_extraction import COLOR_SWATCHES, parse_color_query
 from unifile.config import get_active_theme
 from unifile.dialogs.common import scrolling
 from unifile.plain_text import QInputDialog, QLabel, plain
-from unifile.tagging.library import SearchCancelled, TagLibrary
+from unifile.tagging.library import PathTaken, SearchCancelled, TagLibrary
 from unifile.tagging.models import TAG_COLORS
 from unifile.thumbnail_cache import load_thumbnail_pixmap
 from unifile.walker import Walk
@@ -1696,6 +1696,9 @@ class TagLibraryPanel(QWidget):
                 lambda checked, tid=tag.id, eids=entry_ids: self._batch_add_tag(eids, tid))
 
         menu.addSeparator()
+        entry = self._lib.get_entry(entry_ids[0]) if len(entry_ids) == 1 else None
+        if entry and not os.path.exists(entry.path):
+            menu.addAction("Relink...", lambda: self.relink(entry_ids[0]) and self._on_scan_broken_links())
         menu.addAction("Remove from Library", lambda: self._batch_remove_entries(entry_ids))
         menu.addSeparator()
         menu.addAction("Set Source URL...", lambda: self._set_source_url(entry_ids))
@@ -1874,10 +1877,13 @@ class TagLibraryPanel(QWidget):
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
                 ) == QMessageBox.StandardButton.Yes
                 if ok2:
+                    source = self._lib.get_tag(source_id)
+                    done = f"Merged {source.name} into {target.name}" if source else ""
                     self._lib.merge_tags(source_id, target.id)
                     self._refresh_tags()
                     self._refresh_entries()
                     self._update_stats()
+                    self.lbl_selection_info.setText(done)
 
     def _set_rating(self, rating: int):
         if not self._lib.is_open:
@@ -1945,6 +1951,26 @@ class TagLibraryPanel(QWidget):
         dialog.exec()
         self._refresh_entries(tag_id=self._current_tag_id)
         self._update_stats()
+
+    def relink(self, entry_id: int) -> bool:
+        """Let the user find a file that moved. If it has an entry of its own by now, offer to join the two."""
+        entry = self._lib.get_entry(entry_id)
+        if not entry:
+            return False
+        path, _ = QFileDialog.getOpenFileName(self, f"Find {entry.filename}", str(entry.path.parent))
+        if not path:
+            return False
+        try:
+            return self._lib.relink_entry(entry_id, path)
+        except PathTaken as taken:
+            from unifile.plain_text import QMessageBox
+            name = os.path.basename(path)
+            join = QMessageBox.question(
+                self, "Join the two entries?",
+                f"{name} is already in the library.\n\nGive it the tags, groups and details of the lost file, "
+                f"and remove the lost one? Where both have a value, {name} keeps its own.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            return join == QMessageBox.StandardButton.Yes and self._lib.join_entries(entry_id, taken.entry_id)
 
     def _on_scan_broken_links(self):
         if not self._lib.is_open:

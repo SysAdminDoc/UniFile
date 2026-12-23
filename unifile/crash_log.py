@@ -74,20 +74,22 @@ def watch_qt() -> None:
         """Lives in the window's thread, so a worker's error is shown there too."""
 
         raised = pyqtSignal(str)
+        told = pyqtSignal(str)
 
         def __init__(self):
             super().__init__()
             self._open = False
-            self.raised.connect(self._show)
+            self.raised.connect(lambda error: self._show(
+                QMessageBox.critical, "UniFile error",
+                f"Something went wrong:\n\n{error}\n\nThe details are in\n{log_path()}"))
+            self.told.connect(lambda text: self._show(QMessageBox.warning, "UniFile", text))
 
-        def _show(self, error):
+        def _show(self, box, title, text):
             if self._open:  # an error in a repaint would stack up boxes
                 return
             self._open = True
             try:
-                QMessageBox.critical(
-                    None, "UniFile error",
-                    f"Something went wrong:\n\n{error}\n\nThe details are in\n{log_path()}")
+                box(None, title, text)
             finally:
                 self._open = False
 
@@ -130,6 +132,9 @@ def stop() -> None:
 def _on_error(kind, error, tb) -> None:
     if issubclass(kind, (KeyboardInterrupt, SystemExit)):
         sys.__excepthook__(kind, error, tb)
+        return
+    if getattr(error, "for_user", False) and _error_box is not None:  # a change was refused, nothing broke
+        _error_box.told.emit(str(error))
         return
     record(f"Unhandled {kind.__name__}", "".join(traceback.format_exception(kind, error, tb)))
     if _error_box is not None:

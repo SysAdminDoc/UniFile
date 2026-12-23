@@ -1,6 +1,7 @@
 """UniFile — Tag Library Manager (core API for tag operations)."""
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -9,15 +10,16 @@ import sqlite3
 import time
 import uuid
 import zipfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime as dt
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
-from sqlalchemy import and_, delete, false, func, or_, select, text, true
+from sqlalchemy import and_, delete, false, func, insert, literal, or_, select, text, true, update
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 # Sentinel for "not passed" (distinct from None, which means "clear the field")
@@ -66,6 +68,54 @@ class SearchIndexError(SearchError):
 
 class SearchCancelled(SearchError):
     """A search was interrupted by its caller."""
+
+
+class LibraryError(RuntimeError):
+    """A change the library didn't take. Nothing of it stays, and the text is for the user."""
+
+    for_user = True
+
+
+class PathTaken(LibraryError):
+    """The library already has another entry for the file."""
+
+    def __init__(self, path: Path, entry_id: int):
+        super().__init__(f"The library already has an entry for {path}.")
+        self.entry_id = entry_id
+
+
+def _reason(error: Exception) -> str:
+    text = str(getattr(error, "orig", None) or error)
+    known = {
+        "locked": "Another program is using the tag library. Try again in a moment.",
+        "disk is full": "The disk with the tag library is full.",
+        "readonly": "The tag library can't be changed. It's on a read-only disk, or the file is read-only.",
+        "malformed": "The tag library file is damaged. You can go back to a backup of it.",
+        "not a database": "The tag library file is damaged. You can go back to a backup of it.",
+    }
+    return next((told for sign, told in known.items() if sign in text.lower()),
+                f"The tag library didn't take the change: {text}")
+
+
+_Method = TypeVar("_Method", bound=Callable[..., Any])
+
+
+def _change(method: _Method) -> _Method:
+    """Take back everything a change did when it fails, so the next one starts clean."""
+
+    @functools.wraps(method)
+    def changed(self: TagLibrary, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(self, *args, **kwargs)
+        except Exception as exc:
+            if self._session is not None:
+                self._session.rollback()
+            if not isinstance(exc, (SQLAlchemyError, sqlite3.Error)):
+                raise
+            logger.warning("%s was taken back", method.__name__, exc_info=True)
+            raise LibraryError(_reason(exc)) from exc
+
+    return cast(_Method, changed)
 
 
 @dataclass(frozen=True)
@@ -196,13 +246,12 @@ class TagLibrary:
 
     # ── Tag CRUD ──────────────────────────────────────────────────────────────
 
+    @_change
     def add_tag(self, name: str, shorthand: str | None = None,
                 color_slug: str | None = None, is_category: bool = False,
                 parent_id: int | None = None, namespace: str | None = None,
                 description: str | None = None) -> Tag | None:
-        existing = self._session.execute(
-            select(Tag).where(func.lower(Tag.name) == name.lower())
-        ).scalar_one_or_none()
+        existing = self.get_tag_by_name(name)
         if existing:
             return existing
 
@@ -224,9 +273,16 @@ class TagLibrary:
         return self._session.get(Tag, tag_id)
 
     def get_tag_by_name(self, name: str) -> Tag | None:
-        return self._session.execute(
-            select(Tag).where(func.lower(Tag.name) == name.lower())
-        ).scalar_one_or_none()
+        found = self._session.execute(select(Tag).where(
+            or_(Tag.name == name, func.lower(Tag.name) == name.lower())
+        ).order_by(Tag.id).limit(1)).scalar_one_or_none()
+        if found or name.isascii():
+            return found
+        # SQLite only knows the case of A to Z.
+        for tag_id, other in self._session.execute(select(Tag.id, Tag.name).order_by(Tag.id)):
+            if other.casefold() == name.casefold():
+                return self._session.get(Tag, tag_id)
+        return None
 
     def search_tags(self, query: str, limit: int = 20) -> list[Tag]:
         try:
@@ -257,6 +313,7 @@ class TagLibrary:
             select(Tag).where(Tag.is_category.is_(True)).order_by(Tag.name)
         ).scalars().all())
 
+    @_change
     def update_tag(self, tag_id: int, name: str | None = None,
                    color_slug: str | None = None,
                    is_category: bool | None = None,
@@ -268,6 +325,9 @@ class TagLibrary:
         if not tag:
             return False
         if name is not None:
+            other = self.get_tag_by_name(name)
+            if other and other.id != tag_id:
+                raise LibraryError(f"There's already a tag called {other.name}. Merge the two instead.")
             tag.name = name
         if color_slug is not None:
             tag.color_slug = color_slug
@@ -285,12 +345,16 @@ class TagLibrary:
         self._session.commit()
         return True
 
+    @_change
     def delete_tag(self, tag_id: int) -> bool:
-        tag = self._session.get(Tag, tag_id)
-        if not tag:
+        if not self._session.get(Tag, tag_id):
             return False
-        # Remove graph and junction rows explicitly so deletion remains safe
-        # when SQLite foreign-key enforcement is enabled by the host process.
+        self._drop_tag(tag_id)
+        self._session.commit()
+        return True
+
+    def _drop_tag(self, tag_id: int) -> None:
+        """Remove a tag and every row about it. Objects that were read before don't get in the way."""
         self._session.execute(delete(TagImplication).where(or_(
             TagImplication.antecedent_id == tag_id,
             TagImplication.consequent_id == tag_id,
@@ -305,10 +369,10 @@ class TagLibrary:
         )))
         self._session.execute(delete(TagEntry).where(TagEntry.tag_id == tag_id))
         self._session.execute(delete(TagAlias).where(TagAlias.tag_id == tag_id))
-        self._session.delete(tag)
-        self._session.commit()
-        return True
+        self._session.execute(delete(Tag).where(Tag.id == tag_id))
+        self._session.expire_all()
 
+    @_change
     def add_alias(self, tag_id: int, alias_name: str) -> bool:
         tag = self._session.get(Tag, tag_id)
         if not tag:
@@ -318,6 +382,7 @@ class TagLibrary:
         self._session.commit()
         return True
 
+    @_change
     def add_parent_tag(self, child_id: int, parent_id: int) -> bool:
         child = self._session.get(Tag, child_id)
         parent = self._session.get(Tag, parent_id)
@@ -327,6 +392,7 @@ class TagLibrary:
         self._session.commit()
         return True
 
+    @_change
     def remove_parent_tag(self, child_id: int, parent_id: int) -> bool:
         child = self._session.get(Tag, child_id)
         parent = self._session.get(Tag, parent_id)
@@ -385,6 +451,7 @@ class TagLibrary:
         antecedents.discard(tag_id)
         return antecedents
 
+    @_change
     def add_tag_implication(self, antecedent_id: int, consequent_id: int) -> bool:
         """Add a directed implication, rejecting self-links and graph cycles."""
         if antecedent_id == consequent_id:
@@ -410,6 +477,7 @@ class TagLibrary:
         self._session.commit()
         return True
 
+    @_change
     def remove_tag_implication(self, antecedent_id: int, consequent_id: int) -> bool:
         result = self._session.execute(
             delete(TagImplication).where(
@@ -443,6 +511,7 @@ class TagLibrary:
             select(Tag).where(Tag.id.in_(sibling_ids)).order_by(Tag.name)
         ).scalars().all())
 
+    @_change
     def add_tag_sibling(self, first_id: int, second_id: int) -> bool:
         """Link two tags as symmetric sibling suggestions."""
         if first_id == second_id:
@@ -460,6 +529,7 @@ class TagLibrary:
         self._session.commit()
         return True
 
+    @_change
     def remove_tag_sibling(self, first_id: int, second_id: int) -> bool:
         result = self._session.execute(
             delete(TagSibling).where(
@@ -495,9 +565,7 @@ class TagLibrary:
             normalized = str(name).strip()
             if not normalized or normalized.casefold() in existing_names:
                 continue
-            tag = self._session.execute(
-                select(Tag).where(func.lower(Tag.name) == normalized.casefold())
-            ).scalar_one_or_none()
+            tag = self.get_tag_by_name(normalized)
             if tag is None:
                 tag = Tag(name=normalized, is_category=False, is_hidden=False)
                 self._session.add(tag)
@@ -529,6 +597,7 @@ class TagLibrary:
             logger.warning("Could not write XMP tags for %s", path)
         return bool(ok)
 
+    @_change
     def add_entry(self, file_path: str) -> Entry | None:
         p = Path(file_path)
         existing = self._session.execute(
@@ -555,6 +624,7 @@ class TagLibrary:
         self._session.commit()
         return entry
 
+    @_change
     def add_entries_bulk(self, file_paths: list[str], batch_size: int = 200) -> int:
         count = 0
         for i in range(0, len(file_paths), batch_size):
@@ -622,6 +692,7 @@ class TagLibrary:
             .order_by(EntryColor.rank, EntryColor.color_name)
         ).scalars().all())
 
+    @_change
     def reindex_colors(self, batch_size: int = 100) -> int:
         """Rebuild palette rows for existing image entries."""
         from unifile.color_extraction import IMAGE_EXTENSIONS
@@ -666,20 +737,53 @@ class TagLibrary:
         result = self._session.execute(select(func.count(Entry.id)))
         return result.scalar() or 0
 
+    @_change
     def remove_entry(self, entry_id: int) -> bool:
-        entry = self._session.get(Entry, entry_id)
-        if not entry:
+        if not self._session.get(Entry, entry_id):
             return False
-        self._session.execute(delete(EntryColor).where(EntryColor.entry_id == entry_id))
-        # Delete every typed row because entry removal has no field key filter.
-        for model in (TextField, DatetimeField, BooleanField):
-            self._session.execute(delete(model).where(model.entry_id == entry_id))
-        self._session.delete(entry)
+        self._drop_entry(entry_id)
         self._session.commit()
+        return True
+
+    def _drop_entry(self, entry_id: int) -> None:
+        for model in (EntryColor, TextField, DatetimeField, BooleanField, TagEntry, EntryGroupMember):
+            self._session.execute(delete(model).where(model.entry_id == entry_id))
+        self._session.execute(delete(Entry).where(Entry.id == entry_id))
+        self._session.expire_all()
+
+    @_change
+    def join_entries(self, entry_id: int, into_id: int) -> bool:
+        """Give an entry's tags, groups, fields and rating to another one and remove it.
+
+        Where both have a value, the one that stays keeps its own.
+        """
+        entry = self._session.get(Entry, entry_id)
+        into = self._session.get(Entry, into_id)
+        if not entry or not into or entry_id == into_id:
+            return False
+        had_tags = bool(entry.tags)
+        for name in ("rating", "source_url", "media_width", "media_height", "media_duration", "word_count"):
+            if not getattr(into, name):
+                setattr(into, name, getattr(entry, name))
+        into.date_added = min(filter(None, (entry.date_added, into.date_added)), default=None)
+        into.is_inbox = entry.is_inbox and into.is_inbox
+        self._session.flush()
+        for table, key in ((TagEntry, "tag_id"), (EntryGroupMember, "group_id")):
+            self._session.execute(insert(table).prefix_with("OR IGNORE").from_select(
+                [key, "entry_id"], select(getattr(table, key), literal(into_id)).where(table.entry_id == entry_id)))
+        filled = self.get_entry_fields(into_id)
+        for model in (TextField, DatetimeField, BooleanField):
+            self._session.execute(update(model).where(
+                model.entry_id == entry_id, model.type_key.not_in(filled)).values(entry_id=into_id))
+        self._drop_entry(entry_id)
+        self._session.commit()
+        if had_tags:
+            self._write_entry_sidecar_tags(into)
         return True
 
     # ── Tag ↔ Entry Operations ────────────────────────────────────────────────
 
+    @_change
     def add_tags_to_entry(self, entry_id: int, tag_ids: list[int]) -> bool:
         entry = self._session.execute(
             select(Entry).options(joinedload(Entry.tags)).where(Entry.id == entry_id)
@@ -701,6 +805,7 @@ class TagLibrary:
         self._write_entry_sidecar_tags(entry)
         return True
 
+    @_change
     def remove_tags_from_entry(self, entry_id: int, tag_ids: list[int]) -> bool:
         entry = self._session.execute(
             select(Entry).options(joinedload(Entry.tags)).where(Entry.id == entry_id)
@@ -781,6 +886,11 @@ class TagLibrary:
 
         return re.sub(r"[^a-z0-9]+", "_", value.casefold()).strip("_") or "custom_field"
 
+    def _field_is_taken(self, name: str, but: str | None = None) -> bool:
+        return any(other.casefold() == name.casefold() and key != but for key, other in
+                   self._session.execute(select(ValueType.key, ValueType.name)))
+
+    @_change
     def add_field_schema(
         self,
         name: str,
@@ -799,10 +909,7 @@ class TagLibrary:
         if error:
             self.last_field_error = error
             return None
-        duplicate_name = self._session.execute(
-            select(ValueType).where(func.lower(ValueType.name) == clean_name.casefold())
-        ).scalar_one_or_none()
-        if duplicate_name:
+        if self._field_is_taken(clean_name):
             self.last_field_error = "A field with that name already exists"
             return None
 
@@ -829,6 +936,7 @@ class TagLibrary:
         self._session.commit()
         return self._field_schema_record(value_type)
 
+    @_change
     def update_field_schema(
         self,
         field_key: str,
@@ -850,13 +958,7 @@ class TagLibrary:
         if not clean_name:
             self.last_field_error = "Field name is required"
             return None
-        duplicate = self._session.execute(
-            select(ValueType).where(
-                func.lower(ValueType.name) == clean_name.casefold(),
-                ValueType.key != field_key,
-            )
-        ).scalar_one_or_none()
-        if duplicate:
+        if self._field_is_taken(clean_name, but=field_key):
             self.last_field_error = "A field with that name already exists"
             return None
         normalized_type = normalize_field_type(field_type or value_type.type)
@@ -876,6 +978,7 @@ class TagLibrary:
         self._session.commit()
         return self._field_schema_record(value_type)
 
+    @_change
     def delete_field_schema(self, field_key: str) -> bool:
         """Delete a custom definition and all values stored under it."""
         self.last_field_error = None
@@ -957,6 +1060,7 @@ class TagLibrary:
         session.commit()
         return True, None
 
+    @_change
     def set_entry_field(self, entry_id: int, field_key: str, value: Any) -> bool:
         """Set, validate, or clear a typed entry field."""
         self.last_field_error = None
@@ -970,10 +1074,13 @@ class TagLibrary:
         session: Session, entry_id: int, field_key: str, value: Any
     ) -> bool:
         """Thread-safe variant: caller provides an explicit SQLAlchemy session."""
-        success, _ = TagLibrary._set_entry_field_in_session(
-            session, entry_id, field_key, value)
-        return success
+        try:
+            return TagLibrary._set_entry_field_in_session(session, entry_id, field_key, value)[0]
+        except SQLAlchemyError as exc:
+            session.rollback()
+            raise LibraryError(_reason(exc)) from exc
 
+    @_change
     def clear_entry_field(self, entry_id: int, field_key: str) -> bool:
         """Remove all typed storage rows for an entry field."""
         self.last_field_error = None
@@ -1002,6 +1109,7 @@ class TagLibrary:
 
     # ── Rating ────────────────────────────────────────────────────────────────
 
+    @_change
     def set_entry_rating(self, entry_id: int, rating: int) -> bool:
         """Set 0-5 star rating. Returns False if entry not found."""
         entry = self._session.get(Entry, entry_id)
@@ -1020,6 +1128,7 @@ class TagLibrary:
 
     # ── Inbox / Archive ───────────────────────────────────────────────────────
 
+    @_change
     def set_entry_inbox(self, entry_id: int, is_inbox: bool) -> bool:
         """Move entry to inbox (True) or archive (False)."""
         entry = self._session.get(Entry, entry_id)
@@ -1045,6 +1154,7 @@ class TagLibrary:
 
     # ── Source URL ────────────────────────────────────────────────────────────
 
+    @_change
     def set_entry_source_url(self, entry_id: int, url: str) -> bool:
         """Store the source URL for an entry."""
         entry = self._session.get(Entry, entry_id)
@@ -1056,6 +1166,7 @@ class TagLibrary:
 
     # ── Cached Media Properties ───────────────────────────────────────────────
 
+    @_change
     def update_entry_media_props(self, entry_id: int, width: int | None = None,
                                   height: int | None = None, duration: float | None = None,
                                   word_count: int | None = None) -> bool:
@@ -1098,12 +1209,18 @@ class TagLibrary:
                 break
         return broken
 
+    @_change
     def relink_entry(self, entry_id: int, new_path: str) -> bool:
-        """Update entry path to new_path (for relinking moved files)."""
+        """Point an entry at the file's new place. Raises PathTaken if that file has an entry of its own."""
         entry = self._session.get(Entry, entry_id)
         if not entry:
             return False
         p = Path(new_path)
+        other = self._session.execute(
+            select(Entry.id).where(Entry.path == p, Entry.id != entry_id)
+        ).scalar_one_or_none()
+        if other is not None:
+            raise PathTaken(p, other)
         entry.path = p
         entry.folder = self._folder_for_path(p)
         entry.filename = p.name
@@ -1128,26 +1245,55 @@ class TagLibrary:
 
     # ── Tag Merge ─────────────────────────────────────────────────────────────
 
+    @_change
     def merge_tags(self, source_id: int, target_id: int) -> bool:
-        """Merge source tag into target: re-point all entries, then delete source."""
+        """Give everything one tag has to another and remove it. Its name stays as an alias.
+
+        Rules and places in the tree that would go round in a circle are left out. What the target had wins.
+        """
         source = self._session.get(Tag, source_id)
         target = self._session.get(Tag, target_id)
-        if not source or not target:
+        if not source or not target or source_id == target_id:
             return False
-        entries = self._session.execute(
-            select(Entry).join(Entry.tags).where(Tag.id == source_id)
-        ).unique().scalars().all()
-        for entry in entries:
-            entry.tags.discard(source)
-            if target not in entry.tags:
-                entry.tags.add(target)
-        self._session.flush()
-        self._session.delete(source)
+        run = self._session.execute
+        names = [source.name, *run(select(TagAlias.name).where(TagAlias.tag_id == source_id)).scalars()]
+        known = {name.casefold() for name in
+                 (target.name, *run(select(TagAlias.name).where(TagAlias.tag_id == target_id)).scalars())}
+        implied = run(select(TagImplication.consequent_id).where(
+            TagImplication.antecedent_id == source_id)).scalars().all()
+        implying = run(select(TagImplication.antecedent_id).where(
+            TagImplication.consequent_id == source_id)).scalars().all()
+        siblings = self.get_tag_sibling_ids(source_id) - self.get_tag_sibling_ids(target_id) - {target_id}
+        children = run(select(TagParent.child_id).where(TagParent.parent_id == source_id)).scalars().all()
+        parents = run(select(TagParent.parent_id).where(TagParent.child_id == source_id)).scalars().all()
+
+        run(insert(TagEntry).prefix_with("OR IGNORE").from_select(
+            ["tag_id", "entry_id"],
+            select(literal(target_id), TagEntry.entry_id).where(TagEntry.tag_id == source_id)))
+        self._drop_tag(source_id)
+        for name in names:
+            if name.casefold() not in known:
+                known.add(name.casefold())
+                self._session.add(TagAlias(name=name, tag_id=target_id))
+        for other in siblings:
+            self._session.add_all([TagSibling(bad_tag_id=target_id, good_tag_id=other),
+                                   TagSibling(bad_tag_id=other, good_tag_id=target_id)])
+        for antecedent, consequent in (*((target_id, other) for other in implied),
+                                       *((other, target_id) for other in implying)):
+            if antecedent not in self.get_implied_tag_ids(consequent):
+                self._session.merge(TagImplication(antecedent_id=antecedent, consequent_id=consequent))
+        for child in children:
+            # A tag above the target can't move under it. It goes where the source was.
+            above = child == target_id or child in self.get_ancestor_tag_ids(target_id)
+            for parent in parents if above else [target_id]:
+                if parent != child and child not in self.get_ancestor_tag_ids(parent):
+                    self._session.merge(TagParent(child_id=child, parent_id=parent))
         self._session.commit()
         return True
 
     # ── Entry Groups ──────────────────────────────────────────────────────────
 
+    @_change
     def create_entry_group(self, name: str, color_slug: str | None = None) -> EntryGroup:
         """Create a new entry group."""
         group = EntryGroup(name=name, color_slug=color_slug, created_at=dt.now())
@@ -1165,6 +1311,7 @@ class TagLibrary:
         """Return one collection definition by ID."""
         return self._session.get(EntryGroup, group_id)
 
+    @_change
     def add_entries_to_group(self, group_id: int, entry_ids: list[int]) -> bool:
         """Add entries to a group (bulk, avoids N+1)."""
         group = self._session.get(EntryGroup, group_id)
@@ -1185,6 +1332,7 @@ class TagLibrary:
         self._session.commit()
         return True
 
+    @_change
     def remove_entries_from_group(self, group_id: int, entry_ids: list[int]) -> bool:
         """Remove entries from a group (bulk delete)."""
         group = self._session.get(EntryGroup, group_id)
@@ -1208,6 +1356,7 @@ class TagLibrary:
             .order_by(Entry.filename)
         ).scalars().all())
 
+    @_change
     def delete_entry_group(self, group_id: int) -> bool:
         """Delete a group (bulk member removal, not the entries themselves)."""
         group = self._session.get(EntryGroup, group_id)
@@ -1304,6 +1453,7 @@ class TagLibrary:
 
     # ── Multiple Library Roots ────────────────────────────────────────────────
 
+    @_change
     def add_root(self, path: str) -> bool:
         """Add an additional root folder to this library."""
         if not str(path).strip():
@@ -1359,6 +1509,7 @@ class TagLibrary:
             })
         return statuses
 
+    @_change
     def remove_root(self, root_id: int) -> bool:
         """Remove an empty configured root without deleting any file entries."""
         folder = self._session.get(Folder, root_id)
@@ -1375,6 +1526,7 @@ class TagLibrary:
         self._session.commit()
         return True
 
+    @_change
     def relink_root(self, root_id: int, new_path: str) -> dict[str, Any]:
         """Relink every entry under a moved root to a new root location."""
         folder = self._session.get(Folder, root_id)
@@ -1884,6 +2036,7 @@ class TagLibrary:
             json.dump(pack, f, indent=2)
         return True
 
+    @_change
     def import_tag_pack(self, filepath: str) -> dict[str, Any]:
         """Import tags from a tag pack (TOML or JSON).
 
@@ -1979,6 +2132,7 @@ class TagLibrary:
 
     # ── Bulk Auto-Tag from Classification ─────────────────────────────────────
 
+    @_change
     def auto_tag_from_category(self, entry_id: int, category: str,
                                method: str = "", confidence: float = 0) -> Tag | None:
         """Create or find a tag matching the category name, and apply it to the entry.

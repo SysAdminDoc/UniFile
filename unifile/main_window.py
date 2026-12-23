@@ -134,6 +134,7 @@ from unifile.sidebar import (
     load_sidebar_state,
     save_sidebar_state,
 )
+from unifile.tagging.library import LibraryError
 from unifile.theme_mixin import ThemeMixin
 from unifile.thumbnail_cache import load_thumbnail_pixmap
 from unifile.timeline import TimelineView
@@ -4655,7 +4656,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                     places = dict(pair for move in moves for pair in each_file(*move))
                     if not all(lib.relink_entry(moved_id, places[path]) for path, moved_id in entries.items()):
                         raise StepError("The library has no entry for it.")
-                except StepError as exc:
+                except (StepError, LibraryError) as exc:
                     failed += 1
                     self._log(f"  {os.path.basename(source)}: {exc}")
                     for problem in journal.roll_back(mark):
@@ -4743,12 +4744,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         menu.exec(self.tbl_broken.mapToGlobal(pos))
 
     def _relink_broken_entry(self, entry_id: int):
-        lib = self._tag_panel._lib if hasattr(self, '_tag_panel') else None
-        if not lib:
-            return
-        filepath, _ = QFileDialog.getOpenFileName(self, "Locate File")
-        if filepath:
-            lib.relink_entry(entry_id, filepath)
+        if hasattr(self, '_tag_panel') and self._tag_panel.relink(entry_id):
             self._refresh_broken_panel()
 
     def _remove_broken_entry(self, entry_id: int):

@@ -59,6 +59,11 @@ All notable changes to UniFile will be documented in this file.
 - If your list of protected folders is ever damaged, UniFile tells you and moves nothing until you've saved a new one. The damaged file is kept next to it as `protected_paths.json.bad`.
 - Settings survive a power cut or a full disk. Categories, rules, profiles, corrections, watch jobs, server users and everything else you've set up are saved in one step with a spare copy beside them. If a file is ever damaged, UniFile loads the spare copy, tells you what it restored and keeps the damaged file with `.bad` at the end of its name.
 - UniFile no longer says a profile or preset was saved when the save failed.
+- Merging a tag keeps its rules, siblings, aliases and the tags under it, and the old name stays as an alias. Merging a tag that implied another one used to fail, and nothing in the tag library worked after that until a restart.
+- A tag library change that fails is taken back completely and tells you why.
+- If a lost file already has a new entry in the tag library, Relink offers to join the two, so its tags, rating and notes aren't lost. The Broken Links list has Relink in its menu now.
+- Tags that start with a letter like `É` or `Ä` are found again. Each file used to get its own copy of the tag.
+- A tag can't be renamed to a name that's taken. It used to make both of them unusable.
 - Scheduled scans can use a named time zone like `America/New_York` on Windows. It used to be refused unless another program had installed the time zone data.
 - Saving tags or a rating to an `.xmp` file keeps the color label and capture date that Lightroom wrote there. The old category goes away when you pick another one.
 - An `.xmp` file that's damaged is left as it is. Saving tags used to replace it, along with everything another app had put in it.

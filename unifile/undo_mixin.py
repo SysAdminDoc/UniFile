@@ -1,4 +1,5 @@
 """The undo side of the main window: Undo History, and runs that were cut off."""
+import os
 import threading
 from datetime import datetime
 
@@ -8,6 +9,7 @@ from unifile.cache import load_operation_batches
 from unifile.companions import each_file
 from unifile.dialogs import UndoTimelineDialog
 from unifile.inbox import mark_waiting
+from unifile.tagging.library import LibraryError
 
 
 class _Recovery(QObject):
@@ -53,8 +55,11 @@ class UndoMixin:
             entry = library.get_entry_by_path(moved)
             if entry is None:
                 continue
-            library.relink_entry(entry.id, home)
-            mark_waiting(library, [entry.id], True)
+            try:
+                library.relink_entry(entry.id, home)
+                mark_waiting(library, [entry.id], True)
+            except LibraryError as exc:
+                self._log(f"  {os.path.basename(home)}: {exc}")
         self._refresh_inbox_panel()
         self._tag_panel._refresh_entries()
         self._refresh_inbox_badge()
