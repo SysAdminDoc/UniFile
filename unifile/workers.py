@@ -1256,23 +1256,32 @@ class ModelPullWorker(QThread):
         self.url = url
         self.cancelled = False
         self.last_error = ''
+        self._answer: queue.SimpleQueue[bool] = queue.SimpleQueue()
 
     def cancel(self):
         self.cancelled = True
+        self._answer.put(False)
+
+    def _on_progress(self, completed: int, total: int, status: str):
+        if not self.cancelled:
+            self.progress.emit(completed, total, status)
 
     def _on_log(self, message: str):
+        if self.cancelled:
+            return
         if message.startswith('Error: '):
             self.last_error = message.removeprefix('Error: ')
         self.log.emit(message)
 
+    def _download(self):
+        self._answer.put(_ollama_pull_model_streaming(
+            self.model, self.url, progress_cb=self._on_progress, log_cb=self._on_log,
+            stopped=lambda: self.cancelled))
+
     def run(self):
-        ok = _ollama_pull_model_streaming(
-            self.model, self.url,
-            progress_cb=lambda c, t, s: self.progress.emit(c, t, s),
-            log_cb=self._on_log,
-            stopped=lambda: self.cancelled,
-        )
-        self.finished.emit(ok, self.model)
+        # Reading from a server that went silent can't be interrupted, so a thread that nobody waits for does it.
+        threading.Thread(target=self._download, daemon=True).start()
+        self.finished.emit(self._answer.get(), self.model)
 
 
 class ModelDeleteWorker(QThread):

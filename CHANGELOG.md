@@ -79,6 +79,7 @@ All notable changes to UniFile will be documented in this file.
 - Media Lookup made the main window taller than a 1080p screen. Its details pane scrolls now.
 - The AI, photo and undo history windows fit a 1280x720 screen. The AI settings used to draw controls on top of each other. They have two tabs now, Model and Options.
 - Opening the AI settings and saving them replaced your own temperature, answer length and batch size with the preset's. Presets are only applied when you pick one.
+- Saving the AI or photo settings only changes what you changed. A value the window can't show, such as a batch size over 25, was replaced, and place names were switched off for good while their package was missing.
 - Downloading a model in the AI settings uses the server you typed in, shows how far it is and can be stopped. It goes on if you close the window. A download that broke off used to count as finished.
 - The AI settings no longer freeze for a few seconds when Ollama is off. They say what to do and link to the Ollama download.
 - An Ollama address works without `http://` in front.

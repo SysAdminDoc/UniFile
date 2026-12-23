@@ -21,6 +21,7 @@ class Ollama:
         self.pulls = []  # the model names asked for
         self.pull_error = ""
         self.go_on = threading.Event()  # a download waits here, half done
+        self.silent = False  # whether it says nothing while it waits
         self.port = 0
         self.server = None
 
@@ -48,7 +49,7 @@ class Ollama:
                     say(status="pulling manifest")
                     if owner.pull_error:
                         return say(error=owner.pull_error)
-                    while not owner.go_on.wait(0.02):
+                    while not owner.go_on.wait(30 if owner.silent else 0.02):
                         say(status="pulling 1a2b", completed=512, total=1024)
                     owner.models.append(name)
                     say(status="success")

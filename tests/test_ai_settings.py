@@ -11,8 +11,8 @@ from PyQt6.QtWidgets import QApplication, QPushButton
 
 from tests.test_ai_status import MODEL, Ollama
 from unifile import ollama as ollama_module
-from unifile import workers
-from unifile.dialogs import common
+from unifile import photos, workers
+from unifile.dialogs import common, settings
 from unifile.dialogs.settings import ModelManagerDialog, OllamaSettingsDialog
 
 OWN = {"model": "qwen3.5:9b", "temperature": 0.7, "num_predict": 768, "batch_size": 3, "think": True}
@@ -53,6 +53,31 @@ def test_opening_and_saving_keeps_your_own_values(qtbot, saved):
     assert dialog.lst_models.currentItem().text().startswith("Qwen3.5 9B")
     dialog._save()
     assert saved() == before
+
+
+def test_values_the_controls_cannot_show_are_kept_until_you_change_them(qtbot, saved):
+    odd = {"temperature": 0.25, "num_predict": 100, "batch_size": 40, "vision_max_pixels": 5000, "content_max_chars": 9000}
+    ollama_module.save_ollama_settings({**saved(), **odd})
+    before = saved()
+    dialog = open_settings(qtbot)
+    dialog._save()
+    assert saved() == before
+    dialog = open_settings(qtbot)
+    dialog.spn_batch.setValue(5)
+    dialog._save()
+    assert saved() == {**before, "batch_size": 5}
+
+
+def test_the_photo_window_keeps_what_it_cannot_show(qtbot, tmp_path, monkeypatch):
+    monkeypatch.setattr(photos, "_PHOTO_SETTINGS_FILE", str(tmp_path / "photo.json"))
+    monkeypatch.setattr(settings, "HAS_REVERSE_GEOCODER", False)
+    photos.save_photo_settings({**photos.load_photo_settings(), "geocoding_enabled": True, "blur_threshold": 4.5})
+    before = photos.load_photo_settings()
+    dialog = settings.PhotoSettingsDialog()
+    qtbot.addWidget(dialog)
+    dialog.chk_scene.setChecked(not before["scene_tagging_enabled"])
+    dialog._save_and_close()
+    assert photos.load_photo_settings() == {**before, "scene_tagging_enabled": not before["scene_tagging_enabled"]}
 
 
 def test_picking_a_preset_fills_in_its_settings(qtbot, saved):
@@ -129,6 +154,31 @@ def test_a_download_goes_on_after_the_window_closes_and_can_be_stopped_later(qtb
     qtbot.waitUntil(lambda: "was stopped" in again.lbl_status.text(), timeout=20_000)
     assert ollama.pulls == ["qwen3.5:9b"] and ollama.models == [MODEL]
     assert again.btn_pull.text() == "Download model"
+
+
+def test_a_download_from_a_server_that_went_silent_stops_at_once(qtbot, saved, ollama):
+    ollama.silent = True
+    dialog = open_settings(qtbot)
+    dialog.btn_pull.click()
+    qtbot.waitUntil(lambda: ollama.pulls == ["qwen3.5:9b"], timeout=20_000)
+    dialog.btn_pull.click()
+    qtbot.waitUntil(lambda: "was stopped" in dialog.lbl_status.text(), timeout=3_000)
+    qtbot.waitUntil(lambda: common.running_job(workers.ModelPullWorker) is None, timeout=3_000)
+
+
+def test_the_settings_follow_a_download_started_in_the_model_manager(qtbot, saved, ollama, monkeypatch):
+    def use_manager(manager):
+        qtbot.addWidget(manager)
+        manager._start_download("llama3.2:3b")
+        return 0
+
+    monkeypatch.setattr(ModelManagerDialog, "exec", use_manager)
+    dialog = open_settings(qtbot)
+    dialog._open_model_manager()
+    assert dialog.btn_pull.text() == "Stop download"
+    assert "Downloading llama3.2:3b" in dialog.lbl_status.text()
+    dialog.btn_pull.click()
+    qtbot.waitUntil(lambda: "llama3.2:3b was stopped" in dialog.lbl_status.text(), timeout=20_000)
 
 
 def test_a_failed_download_says_why(qtbot, saved, ollama):

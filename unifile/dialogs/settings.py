@@ -193,6 +193,11 @@ class _OllamaLookWorker(OllamaCheckWorker):
         self.found.emit(state, tip, [] if state == 'off' else _ollama_list_models(self.url))
 
 
+def _changed(now: dict, shown: dict) -> dict:
+    """What was changed in a window. A stored value outside a control's range looks different there and is kept."""
+    return {key: value for key, value in now.items() if key not in shown or shown[key] != value}
+
+
 class OllamaSettingsDialog(QDialog):
     """Choose the Ollama server and model, and how the model is used."""
 
@@ -206,6 +211,7 @@ class OllamaSettingsDialog(QDialog):
         self._look_again = False
         self._download = None
         self._build_ui()
+        self._shown = self._values()
         self._select_preset(self.settings['model'])
         self._look()
         download = running_job(ModelPullWorker)
@@ -413,6 +419,8 @@ class OllamaSettingsDialog(QDialog):
         entry = _MODEL_CATALOG_MAP.get(item.data(Qt.ItemDataRole.UserRole)) if item else None
         if entry is None:
             return
+        for key in ('temperature', 'num_predict', 'batch_size', 'think'):
+            self._shown.pop(key, None)  # the preset's value goes in even if the control already showed it
         self.cmb_model.setCurrentText(entry['name'])
         self.spn_temp.setValue(round(entry['temperature'] * 10))
         self.spn_tokens.setValue(entry['num_predict'])
@@ -439,7 +447,8 @@ class OllamaSettingsDialog(QDialog):
         if self._look_worker is not None and self._look_worker.isRunning():
             self._look_again = True
             return
-        self._say("Checking Ollama...", get_active_theme()['muted'])
+        if self._download is None:
+            self._say("Checking Ollama...", get_active_theme()['muted'])
         self._look_worker = _OllamaLookWorker(self._url(), self._model())
         self._look_worker.found.connect(self._on_found)
         self._look_worker.finished.connect(self._on_look_done)
@@ -511,12 +520,13 @@ class OllamaSettingsDialog(QDialog):
 
     def _open_model_manager(self):
         ModelManagerDialog(url=self._url(), parent=self).exec()
+        download = running_job(ModelPullWorker)
+        if download is not None and self._download is None:
+            self._show_download(download)
         self._look()
 
-    def _save(self):
-        self.settings.update({
-            'url': self._url(),
-            'model': self._model(),
+    def _values(self) -> dict:
+        return {
             'temperature': self.spn_temp.value() / 10,
             'num_predict': self.spn_tokens.value(),
             'batch_size': self.spn_batch.value(),
@@ -527,7 +537,10 @@ class OllamaSettingsDialog(QDialog):
             'vision_batch_size': self.spn_vision_batch.value(),
             'content_extraction': self.chk_content.isChecked(),
             'content_max_chars': self.spn_content_chars.value(),
-        })
+        }
+
+    def _save(self):
+        self.settings.update(_changed(self._values(), self._shown), url=self._url(), model=self._model())
         save_ollama_settings(self.settings)
         self.accept()
 
@@ -541,6 +554,7 @@ class PhotoSettingsDialog(QDialog):
         self.setStyleSheet(get_active_stylesheet())
         self.settings = load_photo_settings()
         self._build_ui()
+        self._shown = self._values()
 
     def _build_ui(self):
         _t = get_active_theme()
@@ -721,15 +735,20 @@ class PhotoSettingsDialog(QDialog):
         else:
             self.lbl_preview.setText("Example output: Photos/ -> photo.jpg")
 
+    def _values(self) -> dict:
+        return {
+            'enabled': self.chk_enabled.isChecked(),
+            'folder_preset': self._preset_keys[self.cmb_preset.currentIndex()],
+            'geocoding_enabled': self.chk_geocoding.isChecked(),
+            'blur_detection_enabled': self.chk_blur.isChecked(),
+            'blur_threshold': float(self.spn_blur.value()),
+            'scene_tagging_enabled': self.chk_scene.isChecked(),
+            'face_recognition_enabled': self.chk_face.isChecked(),
+            'enhanced_descriptions': self.chk_enhanced.isChecked(),
+        }
+
     def _save_and_close(self):
-        self.settings['enabled'] = self.chk_enabled.isChecked()
-        self.settings['folder_preset'] = self._preset_keys[self.cmb_preset.currentIndex()]
-        self.settings['geocoding_enabled'] = self.chk_geocoding.isChecked()
-        self.settings['blur_detection_enabled'] = self.chk_blur.isChecked()
-        self.settings['blur_threshold'] = float(self.spn_blur.value())
-        self.settings['scene_tagging_enabled'] = self.chk_scene.isChecked()
-        self.settings['face_recognition_enabled'] = self.chk_face.isChecked()
-        self.settings['enhanced_descriptions'] = self.chk_enhanced.isChecked()
+        self.settings.update(_changed(self._values(), self._shown))
         save_photo_settings(self.settings)
         self.accept()
 
@@ -1220,12 +1239,12 @@ class ModelManagerDialog(QDialog):
 
     def _on_pull_finished(self, success: bool, model: str):
         self.btn_stop.setEnabled(False)
-        if self._pull_worker.cancelled:
-            self.lbl_pull_status.setText(f"The download of {model} was stopped. What's there so far is kept.")
-        elif success:
+        if success:
             self.lbl_pull_status.setText(f"{model} is ready.")
             self.lbl_pull_status.setStyleSheet(f"color: {get_active_theme()['green']}; font-size: 11px;")
             self.progress_bar.setValue(100)
+        elif self._pull_worker.cancelled:
+            self.lbl_pull_status.setText(f"The download of {model} was stopped. What's there so far is kept.")
         else:
             self.lbl_pull_status.setText(f"The download of {model} failed. {self._pull_worker.last_error}".rstrip())
             self.lbl_pull_status.setStyleSheet("color: #ef4444; font-size: 11px;")
