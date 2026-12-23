@@ -120,7 +120,7 @@ def _compute_phash(filepath: str, hash_size: int = 8) -> str:
             if img.mode == 'P' and 'transparency' in img.info:
                 img = img.convert('RGBA')
             img = img.convert('L').resize((hash_size + 1, hash_size), Image.LANCZOS)
-            pixels = list(img.getdata())
+            pixels = img.tobytes()
         # Difference hash (dHash): compare adjacent pixels
         bits = []
         for row in range(hash_size):
@@ -366,6 +366,7 @@ class ProgressiveDuplicateDetector:
     Stage 5 (optional): Perceptual hash for image near-duplicates
     Stage 6 (optional): CLIP/SigLIP image embeddings for semantic near-duplicates
     Stage 7 (optional): Audio fingerprinting
+    Stage 8 (optional): Similar videos, also trimmed ones, with FFmpeg
 
     Results:
         dup_map:  {filepath: DupInfo} where DupInfo has group_id, is_original, detail
@@ -382,11 +383,12 @@ class ProgressiveDuplicateDetector:
                  enable_semantic=False, semantic_threshold=0.92,
                  semantic_embedder=None, semantic_model_dir=None,
                  semantic_provider='auto', semantic_batch_size=32, rules=None,
-                 store=None):
+                 store=None, enable_video=False):
         self.rules = keep_rules.normalize(rules)
         self.store = store  # what earlier scans worked out, see duplicate_store
         self.enable_perceptual = enable_perceptual and HAS_PILLOW
         self.enable_audio = enable_audio
+        self.enable_video = enable_video
         self.phash_threshold = phash_threshold
         self.enable_semantic = bool(enable_semantic)
         self.semantic_threshold = min(0.99, max(0.80, float(semantic_threshold)))
@@ -401,6 +403,7 @@ class ProgressiveDuplicateDetector:
         self._stamps = {}
         self._links = {}
         self._root, self._small = '', {}
+        self._progress = None
 
     def _keep_going(self) -> None:
         if self._cancel is not None and self._cancel():
@@ -414,15 +417,19 @@ class ProgressiveDuplicateDetector:
         self._group_counter += 1
         return self._group_counter
 
-    def _add_group(self, paths: list, kind: str = 'Exact', match: str = '') -> None:
-        """List *paths* as copies of each other. Which one stays is settled at the end."""
+    def _add_group(self, paths: list, kind: str = 'Exact', match: str = '', known: dict | None = None) -> None:
+        """List *paths* as copies of each other. Which one stays is settled at the end.
+
+        *known* has the quality of each one when that was already worked out.
+        """
         found = {}
         for path in paths:
             found[path] = info = self.DupInfo(kind=kind, stamp=self._stamps.get(path), is_semantic=kind == 'Semantic')
             if kind not in ('Exact', 'Folder'):  # exact copies are the same in both
-                self._keep_going()
                 info.is_perceptual = True
-                info.pixels, info.bitrate = quality(path)
+                if known is None:
+                    self._keep_going()
+                info.pixels, info.bitrate = known[path] if known else quality(path)
         gid = self._next_group()
         for info in found.values():
             info.group_id = gid
@@ -486,6 +493,7 @@ class ProgressiveDuplicateDetector:
         self._group_counter = 0
         self._cancel = cancel
         self._root, self._small = root, small or {}
+        self._progress = progress_cb
         in_cloud = set()
         for path, _size in file_entries:
             self._keep_going()
@@ -645,6 +653,7 @@ class ProgressiveDuplicateDetector:
         self._run_perceptual(file_entries, log_cb)
         self._run_semantic(file_entries, log_cb)
         self._run_audio_fingerprint(file_entries, log_cb)
+        self._run_videos(file_entries, log_cb)
 
     def _run_perceptual(self, file_entries: list, log_cb=None):
         """Stage 5: Find near-duplicate images via perceptual hashing."""
@@ -823,6 +832,37 @@ class ProgressiveDuplicateDetector:
 
         if log_cb and n_audio_dups > 0:
             log_cb(f"  [DEDUP] Stage 6: {n_audio_dups} similar audio pairs found")
+
+    def _run_videos(self, file_entries: list, log_cb=None):
+        """Stage 8: Find videos that show the same thing, also when one of them was trimmed."""
+        if not self.enable_video:
+            return
+        from unifile.similar_videos import VIDEO_EXTS, Finder, find_ffmpeg, video_of
+        if not find_ffmpeg():
+            if log_cb:
+                log_cb("  [DEDUP] Stage 8: Skipped (FFmpeg isn't on this PC)")
+            return
+        videos = [path for path, _size in file_entries
+                  if os.path.splitext(path)[1].lower() in VIDEO_EXTS and path not in self.dup_map]
+        finder = Finder()
+        try:
+            for number, path in enumerate(videos if len(videos) > 1 else [], start=1):
+                self._keep_going()
+                if log_cb:
+                    log_cb(f"  [DEDUP] Stage 8: Looking at video {number:,} of {len(videos):,}…")
+                if self._progress:
+                    self._progress(number - 1, len(videos))
+                if video := video_of(path, self._fact, self._keep_going):
+                    finder.add(path, video, self._keep_going)
+                else:
+                    self._note_unreadable(path)
+        finally:  # a stopped scan keeps the ones it found
+            groups = finder.groups()
+            for paths, match in groups:
+                self._add_group(paths, 'Video', f" {match:.0%} match",
+                                {path: finder.videos[path].quality for path in paths})
+        if log_cb and groups:
+            log_cb(f"  [DEDUP] Stage 8: {len(groups)} group(s) of similar videos")
 
     def _note_unreadable(self, filepath: str) -> None:
         """Count a file that gave no hash because it can't be opened, not one that's only damaged."""

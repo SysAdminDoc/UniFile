@@ -341,6 +341,7 @@ class _DupScanWorker(QThread):
                 det = ProgressiveDuplicateDetector(
                     enable_perceptual=self.opts.get('perceptual', True),
                     enable_audio=self.opts.get('audio', True),
+                    enable_video=self.opts.get('video', False),
                     enable_semantic=self.opts.get('semantic', False),
                     semantic_threshold=self.opts.get('semantic_threshold', 0.92),
                     semantic_model_dir=self.opts.get('semantic_model_dir'),
@@ -528,7 +529,7 @@ class DuplicatePanel(QWidget):
         lbl_title = QLabel("Duplicate Finder")
         lbl_title.setStyleSheet(f"color: {_t['fg_bright']}; font-size: 16px; font-weight: 700;")
         header_lay.addWidget(lbl_title)
-        hdr = QLabel("Review exact and likely duplicates using content hashes, perceptual image matching, optional semantic image embeddings, and audio fingerprinting.")
+        hdr = QLabel("Review exact and likely duplicates using content hashes, perceptual image matching, optional semantic image embeddings, audio fingerprinting, and frames from similar videos.")
         hdr.setWordWrap(True)
         hdr.setStyleSheet(f"color: {_t['muted']}; font-size: 11px;")
         header_lay.addWidget(hdr)
@@ -587,6 +588,19 @@ class DuplicatePanel(QWidget):
             "model below; no model is downloaded automatically."
         )
         opts.addWidget(self.chk_semantic, 1, 0)
+
+        from unifile.similar_videos import find_ffmpeg
+        ffmpeg = find_ffmpeg()
+        self.chk_video = QCheckBox("Similar videos" if ffmpeg else "Similar videos (needs FFmpeg)")
+        self.chk_video.setEnabled(bool(ffmpeg))
+        self.chk_video.setToolTip(
+            "Find videos that show the same thing in another size or format, also when one was trimmed.\n"
+            "The first time takes a few seconds for each video, and longer for films. Videos in which hardly anything "
+            "changes are left out, because they'd all look alike." if ffmpeg else
+            "This needs FFmpeg, and it isn't on this PC. Install FFmpeg with FFprobe from https://ffmpeg.org "
+            "so both are on PATH, then restart UniFile.")
+        self.chk_video.setAccessibleDescription(self.chk_video.toolTip())
+        opts.addWidget(self.chk_video, 1, 1)
 
         opts.addWidget(QLabel("Min size:"), 0, 3)
         self.spn_min = QComboBox()
@@ -672,14 +686,14 @@ class DuplicatePanel(QWidget):
         hash_layout.setContentsMargins(0, 8, 0, 0)
         self.tree = _new_duplicate_tree()
         hash_layout.addWidget(self.tree)
-        self.result_tabs.addTab(hash_page, "Hash && Audio")
+        self.result_tabs.addTab(hash_page, "Hash, Audio && Video")
 
         semantic_page = QWidget()
         semantic_layout = QVBoxLayout(semantic_page)
         semantic_layout.setContentsMargins(0, 8, 0, 0)
         semantic_hint = QLabel(
             "Semantic Duplicates uses the selected local CLIP/SigLIP ONNX model and "
-            "cosine threshold. Hash and audio matches remain in the first tab."
+            "cosine threshold. All other matches remain in the first tab."
         )
         semantic_hint.setWordWrap(True)
         semantic_hint.setStyleSheet(f"color: {_t['muted']}; font-size: 11px;")
@@ -696,11 +710,17 @@ class DuplicatePanel(QWidget):
         self.lbl_summary = QLabel("")
         self.lbl_summary.setStyleSheet(f"color: {_t['sidebar_btn_active_fg']}; font-size: 12px; font-weight: 600;")
         summary_row.addWidget(self.lbl_summary, 1)
+        self.btn_frames = QPushButton("Compare Frames...")
+        self.btn_frames.setProperty("class", "toolbar")
+        self.btn_frames.setToolTip("See the same moments of similar videos next to each other")
+        self.btn_frames.setVisible(False)
+        self.btn_frames.clicked.connect(self._compare_frames)
+        summary_row.addWidget(self.btn_frames)
         summary_row.addWidget(QLabel("Show:"))
         self.cmb_type_filter = QComboBox()
         for text, kind in (("All match types", ""), ("Exact matches only", "Exact"),
                            ("Visual (image) matches only", "Visual"), ("Audio matches only", "Audio"),
-                           ("Whole folders only", "Folder")):
+                           ("Whole folders only", "Folder"), ("Similar videos only", "Video")):
             self.cmb_type_filter.addItem(text, kind)
         self.cmb_type_filter.setFixedWidth(200)
         self.cmb_type_filter.setAccessibleName("Match types to show")
@@ -712,7 +732,7 @@ class DuplicatePanel(QWidget):
         action_row.setSpacing(8)
 
         self.btn_select_dupes = QPushButton("Auto-Select Duplicates")
-        self.btn_select_dupes.setToolTip("Tick every copy except the one Keep Rules picks")
+        self.btn_select_dupes.setToolTip("Tick every copy except the one Keep Rules picks. Similar videos are left to you")
         self.btn_select_dupes.setEnabled(False)
         self.btn_select_dupes.setProperty("class", "toolbar")
         self.btn_select_dupes.clicked.connect(self._auto_select)
@@ -766,6 +786,17 @@ class DuplicatePanel(QWidget):
             self._comparing.txt_folder.setText(self.txt_path.text().strip())
         self._comparing.show()
         self._comparing.raise_()
+
+    def _video_groups(self):
+        return [group for group in self._visible_groups() if group.text(4) == "Video"]
+
+    def _compare_frames(self):
+        """Show the frames of the group that's selected, or of the first one with videos."""
+        from unifile.dialogs.video_frames import VideoFramesDialog
+        groups, chosen = self._video_groups(), self.tree.currentItem()
+        chosen = chosen and (chosen.parent() or chosen)
+        VideoFramesDialog([(group.data(0, Qt.ItemDataRole.UserRole), self._rows(group)) for group in groups],
+                          groups.index(chosen) if chosen in groups else 0, self).exec()
 
     def _browse_semantic_model(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Local CLIP/SigLIP Model Folder")
@@ -825,6 +856,7 @@ class DuplicatePanel(QWidget):
             'min_size': self._get_min_size(),
             'perceptual': self.chk_perceptual.isChecked(),
             'audio': self.chk_audio.isChecked(),
+            'video': self.chk_video.isChecked(),
             'semantic': self.chk_semantic.isChecked(),
             'semantic_threshold': self.spn_semantic_threshold.value(),
             'semantic_model_dir': self.txt_semantic_model.text().strip(),
@@ -976,6 +1008,8 @@ class DuplicatePanel(QWidget):
             criteria.append("semantic CLIP/SigLIP embeddings")
         if self.chk_audio.isChecked() and self.chk_audio.isEnabled():
             criteria.append("audio fingerprint")
+        if self.chk_video.isChecked():
+            criteria.append("frames of videos")
         text = f"No duplicates found among {scanned} file{'' if scanned == 1 else 's'}."
         return f"{text}{self._left_alone_text()} Criteria used: {', '.join(criteria)}."
 
@@ -1012,6 +1046,8 @@ class DuplicatePanel(QWidget):
     def _set_actions_enabled(self, enabled: bool):
         for button in (self.btn_select_dupes, self.btn_select_none, self.btn_apply):
             button.setEnabled(enabled)
+        self.btn_frames.setEnabled(enabled)
+        self.btn_frames.setVisible(bool(self._video_groups()))
 
     def _apply_type_filter(self):
         """Hide top-level groups whose match type doesn't match the selection."""
@@ -1025,6 +1061,7 @@ class DuplicatePanel(QWidget):
             group.setHidden(not visible)
             if visible:
                 shown += 1
+        self.btn_frames.setVisible(bool(self._video_groups()))
         if wanted:
             total = self.tree.topLevelItemCount()
             self.lbl_status.setText(
@@ -1047,7 +1084,13 @@ class DuplicatePanel(QWidget):
                 for row in rows]
 
     def _auto_select(self):
-        for group in self._visible_groups():
+        """Tick every spare copy. Similar videos can be parts of each other, so those are ticked one by one."""
+        groups, videos = self._visible_groups(), self._video_groups()
+        if videos:
+            self.lbl_status.setText("Similar videos weren't ticked. Compare their frames first, then tick what can go.")
+        for group in groups:
+            if group in videos:
+                continue
             rows = self._rows(group)
             stays = {path for _, path, info in rows if info.is_original or info.stays}
             for row, path, info in rows:

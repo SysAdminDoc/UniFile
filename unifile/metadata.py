@@ -863,6 +863,8 @@ class MetadataExtractor:
             # Find video and audio streams
             for stream in data.get('streams', []):
                 codec_type = stream.get('codec_type', '')
+                if stream.get('disposition', {}).get('attached_pic'):
+                    continue  # the cover, not the film
                 if codec_type == 'video':
                     if stream.get('width'):
                         meta['width'] = int(stream['width'])
