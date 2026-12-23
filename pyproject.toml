@@ -32,6 +32,8 @@ dependencies = [
     "PyQt6>=6.5",
     "SQLAlchemy>=2.1.10",
     "keyring>=25.7.0",
+    # Windows has no time zone files, and scheduled scans can name a zone.
+    "tzdata>=2025.2; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
