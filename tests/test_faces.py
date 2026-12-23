@@ -207,6 +207,17 @@ def test_the_name_goes_back_to_someone_who_had_to_be_learned_as_new(old_store, r
     assert people(db) == {"Ann": (False, True, 3), "Bob": (False, True, 2)}
 
 
+def test_a_name_never_removes_people_the_next_scan_will_learn_again(old_store):
+    saved = json.loads(old_store.read_text("utf-8"))
+    saved["faces"]["face_0003"] = {**saved["faces"]["face_0001"], "sample_count": 5}  # another Ann
+    old_store.write_text(json.dumps(saved), "utf-8")
+    db = photos.FaceDB()
+    db.rename("face_0001", "Ann")  # OK without changing anything
+    db.rename("face_0002", " Ann ")
+    assert [(face["label"], face["sample_count"], face["relearn"]) for face in db.get_all_summaries()] == [
+        ("Ann", 3, True), ("Ann", 1, True), ("Ann", 5, True)]
+
+
 @needs_opencv
 def test_two_people_with_the_same_name_stay_apart(store, reader):
     db = photos.FaceDB()
@@ -264,6 +275,18 @@ def test_a_damaged_download_is_not_kept(download, store):
     with pytest.raises(NetworkError, match="damaged"):
         photos.download_sface()
     assert not (store.parent / "models").exists()
+
+
+def test_a_model_that_got_damaged_on_the_disk_is_downloaded_again(download, store, monkeypatch, tmp_path):
+    monkeypatch.setattr(photos, "_SFACE_SHA256", hashlib.sha256(b"model").hexdigest())
+    monkeypatch.setattr(photos, "_MODELS_DIR", str(tmp_path / "beside the app"))
+    kept = tmp_path / "models" / photos._SFACE_NAME
+    for path in (kept, tmp_path / "beside the app" / photos._SFACE_NAME):
+        path.parent.mkdir()
+        path.write_bytes(b"m0del")
+    assert photos.sface_file() == ""
+    photos.open_face_db(lambda _line: None)
+    assert photos.sface_file() == str(kept) and kept.read_bytes() == b"model"
 
 
 def test_without_sface_faces_are_only_counted_and_people_stay_untouched(download, old_store):

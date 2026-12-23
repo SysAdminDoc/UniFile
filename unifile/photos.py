@@ -82,12 +82,25 @@ _FACE_SCORE = 0.8
 _FACE_LOCK = threading.Lock()  # one OpenCV network can't work on two threads at once
 
 
+@lru_cache(maxsize=4)
+def _is_sface(path: str, _size: int, _changed: int) -> bool:
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest() == _SFACE_SHA256
+
+
 def sface_file() -> str:
-    """Return where the SFace model is, or '' while it still has to be downloaded."""
+    """Return where the SFace model is, or '' while it still has to be downloaded.
+
+    A damaged model still loads and then mixes people up, so it counts as missing.
+    """
     for folder in (_MODELS_DIR, os.path.join(_APP_DATA_DIR, 'models')):
         path = os.path.join(folder, _SFACE_NAME)
-        if os.path.isfile(path):
-            return path
+        try:
+            info = os.stat(path)
+            if _is_sface(path, info.st_size, info.st_mtime_ns):
+                return path
+        except OSError:
+            continue
     return ''
 
 
@@ -278,13 +291,16 @@ class FaceDB:
     def rename(self, face_id: str, new_label: str):
         """Rename a face cluster. It takes the place of a person of that name who couldn't be recognized."""
         faces = self._db.get('faces', {})
-        if face_id in faces:
-            new_label = new_label.strip()
-            faces[face_id]['label'] = new_label
-            for other_id, other in list(faces.items()):
-                if other_id != face_id and other.get('label') == new_label and not other['encodings']:
-                    faces[face_id]['sample_count'] = faces[face_id].get('sample_count', 0) + other.get('sample_count', 0)
-                    self.delete(other_id)
+        new_label = new_label.strip()
+        if face_id not in faces or faces[face_id].get('label') == new_label:
+            return
+        faces[face_id]['label'] = new_label
+        for other_id, other in list(faces.items()):
+            # Someone the next scan still has to learn again isn't lost.
+            lost = not other.get('encodings') and not other.get('relearn')
+            if other_id != face_id and other.get('label') == new_label and lost:
+                faces[face_id]['sample_count'] = faces[face_id].get('sample_count', 0) + other.get('sample_count', 0)
+                self.delete(other_id)
 
     def delete(self, face_id: str):
         """Delete a face cluster."""
