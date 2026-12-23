@@ -146,3 +146,25 @@ def test_the_comparison_can_be_stopped_and_says_what_is_wrong_with_a_folder(dial
     dialog.txt_library.clear()
     dialog.btn_compare.click()
     assert dialog.lbl_status.text() == "Choose the library first."
+
+
+def test_what_a_library_was_left_alone_with_is_not_called_missing(tmp_path):
+    folder = fill(tmp_path / "Folder", {"drawing.png": "the logo", "readme.txt": "mine", "new.txt": "nothing has this length"})
+    library = fill(tmp_path / "Library", {"Site/.git/config": "x", "Site/art/logo.png": "the logo",
+                                          "Site/readme.txt": "how to build it"})
+    result = compare(str(folder), str(library))
+    assert told(result) == {"drawing.png": ("unchecked", "Site/art/logo.png"),
+                            "readme.txt": ("unchecked", "Site/readme.txt"), "new.txt": ("missing", "")}
+    assert {entry.why for entry in result.files} == {"", "A library file with the same name or size was left alone."}
+
+    inbox = fill(library / "Site" / "Inbox", {"own.txt": "only here, and in a project that was left alone"})
+    assert told(compare(str(inbox), str(library))) == {"own.txt": ("missing", "")}
+
+
+def test_everything_is_only_there_when_nothing_was_left_alone(dialog, qtbot, tmp_path):
+    for name in ("same.txt", "sub/new.txt"):
+        (tmp_path / "Folder" / name).unlink()
+    fill(tmp_path / "Folder" / "Site", {".git/config": "x", "logo.png": "the logo"})
+    dialog.btn_compare.click()
+    qtbot.waitUntil(dialog.btn_compare.isEnabled, timeout=20_000)
+    assert dialog.lbl_status.text() == "1 identical. Left alone: 1 project or app in the folder."

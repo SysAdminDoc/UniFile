@@ -14,7 +14,7 @@ from typing import Any
 
 from unifile.duplicates import ProgressiveDuplicateDetector, ScanCancelled, outer_folder
 from unifile.fileops import leads_elsewhere, path_key
-from unifile.walker import Found, Skipped, Walk
+from unifile.walker import Found, Skipped, Walk, every_file
 
 
 @dataclass
@@ -172,28 +172,63 @@ class Comparison:
     library_skipped: Skipped
 
 
+@dataclass
+class _AllSkipped(Skipped):
+    """What a walk left alone, all of it and not only the first ones."""
+    paths: list[tuple[str, str]] = field(default_factory=list)
+
+    def add(self, path: str, reason: str, detail: str = "") -> None:
+        super().add(path, reason, detail)
+        self.paths.append((path, reason))
+
+
+def _left_alone(skipped: _AllSkipped, others: Iterable[str], keep_going: Callable[[], None]) -> dict[str | int, str]:
+    """Return the files among what was left alone, each by its name and by its size, except for *others*.
+
+    What a link leads to and what's in a folder that's only in the cloud isn't looked up.
+    """
+    found: dict[str | int, str] = {}
+    known = set(map(path_key, others))
+    for left, reason in skipped.paths:
+        keep_going()
+        if reason == "other side":
+            continue
+        files = {} if reason in ("link", "cloud") else every_file(left)
+        for path in files or [left]:
+            if path_key(path) not in known:
+                found[_name(path)] = path
+                if path in files:
+                    found[files[path][0]] = path
+    return found
+
+
 def compare(folder: str, library: str, *, store: Any = None, cancel: Callable[[], bool] | None = None,
             log_cb: Callable[[str], None] | None = None,
             progress_cb: Callable[[int, int], None] | None = None) -> Comparison:
     """Say for every file in *folder* whether the library has it, whatever it's called and wherever it is there.
 
     A file whose contents aren't in the library is different when the library has a file with its name in the same
-    place, and missing otherwise. One that can't be compared is never called missing. Either folder can be inside
-    the other. Raises ValueError when they're the same one, and ScanCancelled when it's told to stop.
+    place, and missing otherwise. One that can't be compared is never called missing, and neither is one with the name
+    or size of a library file that was left alone. Either folder can be inside the other. Raises ValueError when
+    they're the same one, and ScanCancelled when it's told to stop.
     """
     places = [path_key(os.path.realpath(path)) for path in (folder, library)]
     if places[0] == places[1]:
         raise ValueError("Those two are the same folder.")
 
-    def walk(root: str, other: str) -> tuple[dict[str, Found], Skipped]:
+    def keep_going() -> None:
+        if cancel and cancel():
+            raise ScanCancelled
+
+    def walk(root: str, other: str) -> tuple[dict[str, Found], _AllSkipped]:
         def leave(path: str, _name: str, is_folder: bool) -> str | None:
             return "other side" if is_folder and path_key(os.path.realpath(path)) == other else None
 
-        listing = Walk(root, hidden=True, cloud=True, leave=leave, cancel=cancel)
-        found = {item.path: item for item in listing}
-        if cancel and cancel():
-            raise ScanCancelled
-        return found, listing.skipped
+        skipped = _AllSkipped()
+        found = {item.path: item for item in Walk(root, hidden=True, cloud=True, leave=leave, cancel=cancel,
+                                                  skipped=skipped)}
+        keep_going()
+        return found, skipped
 
     folder, library = os.path.normpath(folder), os.path.normpath(library)
     (mine, skipped), (theirs, library_skipped) = walk(folder, places[1]), walk(library, places[0])
@@ -249,6 +284,12 @@ def compare(folder: str, library: str, *, store: Any = None, cancel: Callable[[]
     for entry in result:
         if entry.status == MISSING and (other := counterpart(entry.path)):
             entry.status, entry.other = DIFFERENT, other
-        elif entry.status == MISSING:
+    missing = [entry for entry in result if entry.status == MISSING]
+    left = _left_alone(library_skipped, mine, keep_going) if missing else {}
+    for entry in missing:
+        if other := left.get(entry.size) or left.get(_name(entry.path)):
+            entry.status, entry.other = UNCHECKED, other
+            entry.why = "A library file with the same name or size was left alone."
+        else:
             entry.other = next(iter(by_name.get(_name(entry.path), [])), "")
     return Comparison(folder, library, result, skipped, library_skipped)

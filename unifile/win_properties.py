@@ -35,6 +35,7 @@ def read_shell_properties(filepath: str) -> dict:
 
     ps_script = f"""
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
 $shell = New-Object -ComObject Shell.Application
 $folder = $shell.Namespace('{folder.replace("'", "''")}')
 if (-not $folder) {{ exit }}
@@ -52,7 +53,7 @@ $props | ConvertTo-Json -Compress
     try:
         result = subprocess.run(
             ['powershell', '-NoProfile', '-NonInteractive', '-Command', ps_script],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=10,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
         if result.returncode != 0 or not result.stdout.strip():

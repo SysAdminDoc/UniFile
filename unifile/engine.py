@@ -460,7 +460,7 @@ class ScheduleManager:
         try:
             result = subprocess.run(
                 ['schtasks', '/query', '/tn', 'UniFile\\', '/fo', 'CSV', '/nh'],
-                capture_output=True, text=True, timeout=10)
+                capture_output=True, encoding='oem', errors='replace', timeout=10)
             tasks = []
             for line in result.stdout.strip().split('\n'):
                 if line.strip():

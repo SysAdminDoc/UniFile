@@ -43,6 +43,7 @@ from unifile.walker import Skipped, Walk
 from unifile.workers import format_size
 
 _RECYCLE, _DELETE, _LINK, _MOVE = range(4)  # the order of the entries in the Action box
+_PARTWAY = "It was stopped partway, so only part of it is done."
 
 
 def _when(taken: float) -> str:
@@ -102,6 +103,14 @@ def _show_role(row: QTreeWidgetItem, info) -> None:
         row.setCheckState(0, Qt.CheckState.Unchecked)
 
 
+def _changed_on(info) -> str:
+    """Return when a file was last changed, or a dash when that isn't known or can't be shown."""
+    try:
+        return datetime.fromtimestamp(info.stamp[1] / 1e9).strftime("%Y-%m-%d %H:%M") if info.stamp else "-"
+    except (OSError, OverflowError, ValueError):  # Windows can't show some dates before 1970
+        return "-"
+
+
 def _populate_duplicate_tree(tree: QTreeWidget, groups: dict, ticked=()) -> None:
     tree.clear()
     for number, members in enumerate(sorted(
@@ -123,8 +132,7 @@ def _populate_duplicate_tree(tree: QTreeWidget, groups: dict, ticked=()) -> None
         tree.addTopLevelItem(header)
 
         for path, info in members:
-            modified = datetime.fromtimestamp(info.stamp[1] / 1e9).strftime("%Y-%m-%d %H:%M") if info.stamp else "-"
-            child = QTreeWidgetItem(["", path, format_size(_file_size(info)), modified, ""])
+            child = QTreeWidgetItem(["", path, format_size(_file_size(info)), _changed_on(info), ""])
             child.setCheckState(0, Qt.CheckState.Checked if path in ticked else Qt.CheckState.Unchecked)
             child.setData(0, Qt.ItemDataRole.UserRole, path)
             child.setData(1, Qt.ItemDataRole.UserRole, info)
@@ -309,6 +317,7 @@ class _DupScanWorker(QThread):
         self.total_scanned = 0
         self.too_small = 0
         self.unreadable = 0
+        self.more_videos = ""
         self.skipped = Skipped()
         self.stopped = ""  # why the scan didn't get to the end
         self.saved = 0     # the number to open the results again with
@@ -361,6 +370,7 @@ class _DupScanWorker(QThread):
                 except ScanCancelled:
                     self.stopped = "The scan was stopped."
                 self.unreadable = len(det.unreadable)
+                self.more_videos = det.more_videos
                 self.saved = store.save_scan(self.root, result, finished=not self.stopped)
         except ScanCancelled:
             self.stopped = "The scan was stopped."
@@ -418,38 +428,57 @@ class _DupActionWorker(QThread):
     def _carry_out_folder(self, journal, job):
         """Go through a folder file by file. One without the same file in a folder that stays is left alone."""
         now = contents(job.path, self._keep_going)
+        files = [_Job(os.path.join(job.path, name), DupInfo(),
+                      [(os.path.join(folder, name), DupInfo()) for folder, _info in job.kept]) for name in now.files]
         if self.action == _MOVE:
-            if now.identity()[:2] != job.info.stamp:
-                raise StepError("It has changed since the scan.")
-            journal.move(job.path, os.path.join(self.destination, os.path.basename(job.path)))
+            self._move_folder(journal, job, now, files)
             return
         left = []
-        for name in now.files:
-            copies = [(os.path.join(folder, name), DupInfo()) for folder, _info in job.kept]
-            path = os.path.join(job.path, name)
+        for name, file in zip(now.files, files, strict=True):
             try:
-                if is_protected(path):
+                self._keep_going()
+                if is_protected(file.path):
                     raise StepError("It's in a protected folder.")
-                self._carry_out_file(journal, _Job(path, DupInfo(), copies))
+                self._carry_out_file(journal, file)
             except (StepError, OSError) as exc:
                 if self.isInterruptionRequested():
-                    raise StepError("It was stopped partway, so some of it is still there.") from exc
+                    raise StepError(_PARTWAY) from exc
                 left.append(f"{name}: {exc}")
         if self.action != _LINK:
             for folder in reversed([job.path, *(os.path.join(job.path, name) for name in now.folders)]):
                 if self.action == _RECYCLE:
                     journal._remove_empty(folder)
-                elif not os.listdir(folder):
-                    os.rmdir(folder)
+                    continue
+                try:
+                    if not os.listdir(folder):
+                        with fileops.unlocked(folder):
+                            os.rmdir(folder)
+                except OSError:
+                    pass  # it's reported below when the folder is still there
         if left:
             raise StepError(f"{len(left)} of its {len(now.files)} files stayed. {left[0]}")
         if not now.whole:
             raise StepError("There's a link in it, so the folder itself stayed.")
+        if self.action != _LINK and os.path.lexists(job.path):
+            raise StepError("Its files are gone, but the folder itself couldn't be removed.")
+
+    def _move_folder(self, journal, job, now, files):
+        if now.identity()[:2] != job.info.stamp:
+            raise StepError("It has changed since the scan.")
+        for file in files:
+            self._keep_going()
+            self._copy_that_stays(file)
+        journal.keep_going = self._keep_going  # to another drive it goes file by file
+        try:
+            journal.move(job.path, os.path.join(self.destination, os.path.basename(job.path)))
+        except StepError as exc:
+            if self.isInterruptionRequested():
+                raise StepError(_PARTWAY) from exc
+            raise
 
     def _carry_out_file(self, journal, job):
-        moving = self.action == _MOVE
-        kept = "" if moving and self._unchanged(job.path, job.info) else self._copy_that_stays(job)
-        if moving:
+        kept = self._copy_that_stays(job)
+        if self.action == _MOVE:
             journal.move(job.path, os.path.join(self.destination, os.path.basename(job.path)))
         elif self.action == _LINK:
             if job.info.is_perceptual:
@@ -898,6 +927,8 @@ class DuplicatePanel(QWidget):
         text = f"{self._worker.stopped} This is what it had found." if self._worker.stopped else "Scan complete."
         if not self._scan_id:
             text += " It couldn't be saved, so it's gone when you close UniFile."
+        if self._worker.more_videos:
+            text += f" {self._worker.more_videos}"
         self.lbl_status.setText(f"{text}{self._left_alone_text()}")
 
     def _show_groups(self, dup_map, ticked=()):

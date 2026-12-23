@@ -3,6 +3,7 @@ import ctypes
 import os
 import random
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -802,3 +803,108 @@ def test_a_saved_scan_opens_with_its_folders(home, panel, qtbot):
     assert folder_groups(again) == [["Keep", "Spare"]]
     assert rows(again)["Spare"].text(4) == "CHANGED" and ticked(again) == ["loose.txt"]
     assert "2 files are gone. 1 was changed" in again.lbl_status.text()
+
+
+@pytest.mark.parametrize("what", ["file", "folder"])
+@pytest.mark.parametrize("change", ["gone", "other content"])
+def test_nothing_is_moved_when_the_copy_that_stays_does_not_match_anymore(
+        home, panel, qtbot, tmp_path, monkeypatch, what, change):
+    for name in ("Keep", "Spare"):
+        fill(home / name, {f"{name}.txt": "text"} if what == "file" else TRIP)
+    scan(panel, qtbot, home)
+    spare = "Spare.txt" if what == "file" else "Spare"
+    tick(panel, spare)
+    if change == "gone":
+        shutil.rmtree(home / "Keep")
+    else:
+        fill(home / "Keep", {"Keep.txt": "TEXT"} if what == "file" else {"deep/er/c.txt": "THREE" * 900})
+    before = sorted(home.rglob("*"))
+    monkeypatch.setattr(module.QFileDialog, "getExistingDirectory", lambda *_args: str(tmp_path / "Moved"))
+    apply(panel, qtbot, MOVE)
+    assert "The copy to keep is gone or has changed since the scan." in rows(panel)[spare].text(4)
+    assert sorted(home.rglob("*")) == before and not (tmp_path / "Moved").exists()
+
+
+def test_a_date_that_cannot_be_shown_does_not_break_the_list(home, panel, qtbot):
+    for name in ("a.txt", "b.txt"):
+        (home / name).write_text("text")
+    os.utime(home / "b.txt", ns=(-10**18, -10**18))  # 1938
+    scan(panel, qtbot, home)
+    assert sorted(rows(panel)) == ["a.txt", "b.txt"] and panel.btn_apply.isEnabled()
+    if os.name == "nt":
+        assert rows(panel)["b.txt"].text(3) == "-"
+
+
+def test_a_name_that_is_not_proper_text_is_compared_but_not_saved(home, panel, qtbot):
+    odd = "party \udcff.txt"
+    for name in ("a.txt", "b.txt", odd):
+        (home / name).write_text("text")
+    os.utime(home / "a.txt", (4_000_000_000, 4_000_000_000))  # the newest one is kept
+    scan(panel, qtbot, home)
+    assert sorted(rows(panel)) == ["a.txt", "b.txt", odd]
+    panel._auto_select()
+    assert ticked(panel) == ["b.txt", odd]
+    again = reopened(panel, qtbot)
+    assert (sorted(rows(again)), ticked(again)) == (["a.txt", "b.txt"], ["b.txt"])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows keeps a folder because it's marked as read-only")
+@pytest.mark.parametrize("action", [RECYCLE, DELETE])
+def test_read_only_folders_go_with_what_was_in_them(home, panel, qtbot, monkeypatch, action):
+    for name in ("Keep", "Spare"):
+        fill(home / name, TRIP)
+    for folder in ("Spare", "Spare/deep"):
+        os.chmod(home / folder, stat.S_IREAD)
+    monkeypatch.setattr(fileops, "recycle", os.remove)
+    scan(panel, qtbot, home)
+    tick(panel, "Spare")
+    apply(panel, qtbot, action)
+    assert not (home / "Spare").exists() and panel._groups == {}
+
+
+@pytest.mark.parametrize("action", [RECYCLE, DELETE])
+def test_a_folder_that_stays_behind_empty_is_reported(home, panel, qtbot, monkeypatch, action):
+    for name in ("Keep", "Spare"):
+        fill(home / name, {**TRIP, "more/d.txt": "four" * 900})
+    real = os.rmdir
+
+    def in_use(folder):
+        if os.path.basename(folder) == "er":
+            raise PermissionError(13, "It's in use")
+        real(folder)
+
+    monkeypatch.setattr(fileops, "recycle", os.remove)
+    monkeypatch.setattr(os, "rmdir", in_use)
+    scan(panel, qtbot, home)
+    tick(panel, "Spare")
+    apply(panel, qtbot, action)
+    assert "Its files are gone, but the folder itself couldn't be removed." in rows(panel)["Spare"].text(4)
+    assert [path.name for path in sorted((home / "Spare").rglob("*"))] == ["deep", "er"]
+
+
+@pytest.mark.parametrize("action", [LINK, MOVE])
+def test_stop_ends_the_work_on_a_folder_between_two_files(home, panel, qtbot, tmp_path, monkeypatch, action):
+    for name in ("Keep", "Spare"):
+        fill(home / name, {f"{number}.txt": f"{number}" * 900 for number in range(5)})
+    owner, name = (module.Journal, "hard_link") if action == LINK else (fileops, "move_file")
+    real, done = getattr(owner, name), []
+
+    def stopped_after_the_first(*args):
+        real(*args)
+        done.append(args)
+        panel._stop_scan()
+
+    def to_another_drive(_src, _dst):
+        raise fileops.OtherDrive("The folder is going to another drive.")
+
+    monkeypatch.setattr(owner, name, stopped_after_the_first)
+    monkeypatch.setattr(fileops, "rename_folder", to_another_drive)
+    monkeypatch.setattr(module.QFileDialog, "getExistingDirectory", lambda *_args: str(tmp_path / "Moved"))
+    scan(panel, qtbot, home)
+    tick(panel, "Spare")
+    apply(panel, qtbot, action)
+    assert len(done) == 1
+    assert "It was stopped partway, so only part of it is done." in rows(panel)["Spare"].text(4)
+    result = cache.replay_operation_log()
+    assert (result["restored"], result["problems"]) == (1, [])
+    assert len(list((home / "Spare").iterdir())) == 5

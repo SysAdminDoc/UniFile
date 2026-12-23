@@ -129,3 +129,23 @@ def test_onnx_clip_embedder_batches_and_normalizes_images(tmp_path):
     assert session.calls == [2, 1]
     assert all(abs(math.sqrt(sum(value * value for value in vector)) - 1.0) < 1e-6
                for vector in result.values())
+
+
+def test_a_picture_that_cannot_be_opened_for_semantic_matches_is_counted(tmp_path):
+    from unifile.duplicates import ProgressiveDuplicateDetector
+
+    paths = [tmp_path / name for name in ("a.jpg", "b.jpg", "damaged.jpg", "gone.jpg")]
+    for number, path in enumerate(paths, start=1):
+        path.write_bytes(b"x" * number)
+
+    class Embedder(_FakeEmbedder):
+        def embed_paths(self, asked):
+            paths[3].unlink()
+            return super().embed_paths(asked)
+
+    detector = ProgressiveDuplicateDetector(
+        enable_perceptual=False, enable_audio=False, enable_semantic=True,
+        semantic_embedder=Embedder({str(path): [1.0, 0.0] for path in paths[:2]}))
+    found = detector.detect([(str(path), path.stat().st_size) for path in paths])
+    assert sorted(found) == [str(paths[0]), str(paths[1])]
+    assert detector.unreadable == {str(paths[3])}

@@ -1,12 +1,14 @@
 """What duplicate scans leave behind for the next one."""
 import os
 import sqlite3
+from array import array
 
 import pytest
 
 from unifile import duplicate_store, keep_rules
 from unifile.duplicate_store import DuplicateStore
-from unifile.duplicates import DupInfo
+from unifile.duplicates import DupInfo, ProgressiveDuplicateDetector
+from unifile.similar_videos import Video
 
 RULES = keep_rules.normalize([])
 
@@ -97,6 +99,13 @@ def test_a_scan_takes_the_place_of_the_last_one_of_its_folder(path, files):
         assert [scan[1] for scan in store.scans()] == ["C:/Two"]
 
 
+def test_ticks_that_are_saved_late_do_not_end_up_on_a_newer_scan(path, files):
+    with DuplicateStore() as store:
+        first, second = (store.save_scan(os.path.dirname(files[0]), found(files), finished=True) for _scan in range(2))
+        store.save_marks(first, {files[1]: (True, False)})
+        assert store.open_scan(second, RULES).ticked == set()
+
+
 def test_the_database_stays_small(path, files, monkeypatch):
     monkeypatch.setattr(duplicate_store, "_KEEP_SCANS", 3)
     monkeypatch.setattr(duplicate_store, "_FACT_BYTES", 200_000)
@@ -113,3 +122,54 @@ def test_the_database_stays_small(path, files, monkeypatch):
         assert store.fact(files[0], "3 5", lambda _path: "again") == "x" * 200  # the last scan's come before older ones
         assert store.fact(files[0], "0 5", lambda _path: "again") == "again"
     assert path.stat().st_size <= 400_000
+
+
+@pytest.mark.parametrize(("kind", "value", "damaged"), [
+    ("video", Video(9.0, 320, 180, 500, {1: (5, 7)}).pack(), b"x\x9cnot a video"),
+    ("video", Video(9.0, 320, 180, 500, {1: (5, 7)}).pack(), "text"),
+    ("sound", array("I", [9, 1, 2]).tobytes(), b"123"),
+    ("picture", "0110" * 16, 5),
+    ("all", "a hash", None)], ids=["torn video", "video as text", "sound", "picture", "nothing"])
+def test_a_damaged_value_is_worked_out_again(path, files, kind, value, damaged):
+    with DuplicateStore() as store:
+        assert store.fact(files[0], kind, lambda _path: value) == value
+    db = sqlite3.connect(path)
+    db.execute("UPDATE facts SET value=?", (damaged,))
+    db.commit()
+    db.close()
+    asked = []
+    for _scan in range(2):
+        with DuplicateStore() as store:
+            assert store.fact(files[0], kind, lambda _path: asked.append(1) or value) == value
+    assert len(asked) == 1
+
+
+def test_a_database_with_unreadable_names_in_it_is_replaced(path, files):
+    with DuplicateStore() as store:
+        ask(store, files[0])
+    data = path.read_bytes()
+    assert b"CREATE TABLE facts" in data
+    path.write_bytes(data.replace(b"CREATE TABLE facts", b"CREATE TABL\xff\xff\xffacts"))
+    with DuplicateStore() as store:
+        assert ask(store, files[0], ["fine"]) == "fine"
+    with DuplicateStore() as store:
+        assert ask(store, files[0]) == "fine"
+
+
+@pytest.mark.parametrize("size", [1000, 65_536, 200_000])
+def test_a_file_that_grows_during_a_scan_is_compared_as_it_is_then(path, tmp_path, size):
+    short, grown, copy = (tmp_path / name for name in ("short.bin", "grown.bin", "copy.bin"))
+    for file in (short, grown):
+        file.write_bytes(b"x" * size)
+    copy.write_bytes(b"x" * size + b"and more")
+
+    def grow(line):
+        if "Stage 2: Prefix hash" in line:
+            grown.write_bytes(copy.read_bytes())
+
+    with DuplicateStore() as store:
+        detector = ProgressiveDuplicateDetector(store=store)
+        assert detector.detect([(str(file), size) for file in (short, grown)], log_cb=grow) == {}
+    with DuplicateStore() as store:
+        found = ProgressiveDuplicateDetector(store=store).detect([(str(file), size + 8) for file in (grown, copy)])
+        assert sorted(found) == [str(copy), str(grown)]

@@ -848,7 +848,7 @@ class MetadataExtractor:
                 filepath
             ]
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=10,
+                cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=10,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
             )
             if result.returncode != 0:

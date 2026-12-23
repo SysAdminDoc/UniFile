@@ -8,6 +8,7 @@ import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QFileDialog
 
+from tests.test_duplicates_panel import junction
 from unifile import duplicates, keep_rules
 from unifile.dialogs.keep_rules import KeepRulesDialog
 from unifile.duplicates import DupInfo, ProgressiveDuplicateDetector
@@ -198,3 +199,30 @@ def test_the_dialog_orders_and_changes_the_rules(qtbot, tmp_path, monkeypatch):
     assert given == keep_rules.normalize([])  # nothing changes until it's saved
     for name in ("lst_rules", "lst_folders", "cmb_choice", "txt_formats", "btn_up", "btn_down", "btn_add", "btn_drop"):
         assert getattr(dialog, name).accessibleName()
+
+
+def test_a_folder_listed_as_a_whole_only_breaks_a_tie_between_exact_copies():
+    members = copies(A, B, C)
+    members[2][1].with_folder = at("Desktop")
+    for decides, stays in ((rule("resolution"), A), (rule("folder", [at("Downloads")]), B)):
+        keep_rules.settle(members, only(decides))
+        assert kept(members) == stays[0] and "whole folder" not in members[0][1].reason
+    keep_rules.settle(members, only())
+    assert (kept(members), members[0][1].reason) == (C[0], "whole folder")
+    for _path, info in members:
+        info.is_perceptual = True
+    keep_rules.settle(members, only())
+    assert (kept(members), members[0][1].reason) == (A[0], "first in the list")
+
+
+def test_folders_of_the_rules_are_known_by_every_path_that_leads_there(tmp_path):
+    for folder in ("Photos/2024", "Other"):
+        (tmp_path / folder).mkdir(parents=True)
+    junction(tmp_path / "Link", tmp_path / "Photos")
+    through_link, direct, other = (str(tmp_path / name) for name in ("Link/2024/a.jpg", "Photos/2024/a.jpg", "Other/a.jpg"))
+    for copy, folder in ((through_link, "Photos"), (direct, "Link"), (direct, "Link/2024")):
+        for kind, reason in (("protected", "protected folder"), ("folder", f"{os.path.basename(folder)} folder")):
+            members = copies((other, 900, 30, 0, 0), (copy, 500, 10, 0, 0))
+            keep_rules.settle(members, only(rule(kind, [os.path.normpath(tmp_path / folder)])))
+            assert (kept(members), members[0][1].reason) == (copy, reason)
+            assert [info.protected for _path, info in members] == [False, kind == "protected"]

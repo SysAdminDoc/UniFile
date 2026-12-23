@@ -197,7 +197,7 @@ class FolderCompareDialog(QDialog):
         left = [f"{skipped.summary()} in the {where}" for skipped, where in (
             (result.skipped, "folder"), (result.library_skipped, "library")) if skipped.summary()]
         text = ("There are no files in the folder." if not counts
-                else "Everything in the folder is already in the library." if counts.keys() == {IDENTICAL}
+                else "Everything in the folder is already in the library." if counts.keys() == {IDENTICAL} and not left
                 else f"{', '.join(counts.values())}.")
         self.lbl_status.setText(text + (f" Left alone: {', '.join(left)}." if left else ""))
 

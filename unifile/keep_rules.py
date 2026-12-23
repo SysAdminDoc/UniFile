@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
-from unifile.config import _APP_DATA_DIR, load_json_safe, save_json_safe
+from unifile.config import _APP_DATA_DIR, load_json_safe, real_path, save_json_safe
 from unifile.fileops import path_key
 
 _RULES_FILE = os.path.join(_APP_DATA_DIR, "duplicate_keep_rules.json")
@@ -61,19 +62,58 @@ def save_rules(rules: list[dict[str, Any]], path: str | None = None) -> bool:
     return save_json_safe(path or _RULES_FILE, {"version": _VERSION, "rules": normalize(rules)})
 
 
-def _inside(path: str, folder: str) -> bool:
-    """Return whether *path* is *folder* or something in it."""
-    return f"{path_key(path).rstrip(os.sep)}{os.sep}".startswith(path_key(folder).rstrip(os.sep) + os.sep)
+_real_folders: dict[str, tuple[str, float]] = {}
+
+
+def _real_folder(folder: str) -> str:
+    """Like real_path. It's asked for the folder of every copy, so the answer is kept for a few seconds."""
+    real, until = _real_folders.get(folder, ("", 0.0))
+    began = time.monotonic()
+    if began > until:
+        if len(_real_folders) > 10_000:
+            _real_folders.clear()
+        real = real_path(folder)
+        now = time.monotonic()
+        _real_folders[folder] = (real, now + max(3, 100 * (now - began)))  # a drive that's off takes long to say so
+    return real
+
+
+def _spellings(path: str, real: str) -> list[str]:
+    return [path_key(place).rstrip(os.sep) + os.sep for place in (path, real)]
+
+
+def _copy_spellings(path: str) -> list[str]:
+    """Return how a copy is named, and how without links, mapped or SUBST drives on the way."""
+    folder, name = os.path.split(path)
+    return _spellings(path, os.path.join(_real_folder(folder), name))
+
+
+def _folder_spellings(folder: str) -> list[str]:
+    """Return the same for a folder of a rule."""
+    on_a_server = folder.startswith(("\\\\", "//"))  # one that's off would hold this up for seconds
+    return _spellings(folder, folder if on_a_server else _real_folder(folder))
+
+
+def _inside(path: list[str], folder: list[str]) -> bool:
+    """Return whether *path* is *folder* or something in it, in any of their spellings."""
+    return any(place.startswith(tuple(folder)) for place in path)
 
 
 def _is_protected(path: str, folders: list[str]) -> bool:
     """Return whether *path* is in one of *folders*, or is a folder with one of them in it."""
-    return any(_inside(path, folder) or _inside(folder, path) for folder in folders)
+    if not folders:
+        return False
+    copy = _copy_spellings(path)
+    return any(_inside(copy, folder) or _inside(folder, copy) for folder in map(_folder_spellings, folders))
 
 
 def _place(path: str, folders: list[str]) -> int:
     """Return which of *folders* holds *path*, or how many there are when none does."""
-    return next((number for number, folder in enumerate(folders) if _inside(path, folder)), len(folders))
+    if not folders:
+        return 0
+    copy = _copy_spellings(path)
+    return next((number for number, folder in enumerate(folders) if _inside(copy, _folder_spellings(folder))),
+                len(folders))
 
 
 def _extension(path: str) -> str:
@@ -119,13 +159,10 @@ def settle(members: list[tuple[str, Any]], rules: list[dict[str, Any]]) -> None:
     """Mark which one of *members* stays and why. Each is a path with what the scan found out about it.
 
     There's always exactly one. Copies in a protected folder stay as well, whichever rule decides. A file in a folder
-    that's listed as a whole goes or stays with that one, so what's outside of such a folder is what can go.
+    that's listed as a whole goes or stays with that one, so when no rule tells exact copies apart, one of those is
+    what stays.
     """
-    left, reasons = [member for member in members if member[1].with_folder], []
-    if left:
-        reasons.append("whole folder")
-    else:
-        left = members
+    left, reasons = members, []
     for rule in rules:
         if not rule["on"] or len(left) < 2:
             continue
@@ -134,6 +171,10 @@ def settle(members: list[tuple[str, Any]], rules: list[dict[str, Any]]) -> None:
         if min(ranks) < best:
             left = [member for member, rank in zip(left, ranks, strict=True) if rank == best]
             reasons.append(_reason(rule, left[0][0]))
+    with_folder = [member for member in left if member[1].with_folder and not member[1].is_perceptual]
+    if 0 < len(with_folder) < len(left):
+        left = with_folder
+        reasons.append("whole folder")
     kept, kept_info = left[0]
     if len(left) > 1:
         reasons.append("first in the list")

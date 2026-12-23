@@ -10,6 +10,7 @@ import logging
 import os
 import sqlite3
 import time
+from array import array
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +19,7 @@ from unifile.config import _APP_DATA_DIR
 from unifile.duplicates import DupInfo, ScanCancelled, mark_folders
 from unifile.fileops import path_key
 from unifile.folder_compare import contents
+from unifile.similar_videos import Video
 from unifile.sqlite_policy import connect_sqlite
 
 logger = logging.getLogger(__name__)
@@ -29,10 +31,12 @@ _FACT_BYTES = 300 << 20  # room for what's known about files, the rest is for re
 _MAX_BYTES = 500 << 20
 _BATCH = 500
 _DAMAGE = (sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+_READ = {"picture": lambda bits: int(bits, 2), "sound": lambda packed: array("I", packed), "video": Video.unpack}
 _TABLES = """
 CREATE TABLE facts (path TEXT, kind TEXT, size INTEGER, mtime_ns INTEGER, number TEXT, value, seen INTEGER,
                     PRIMARY KEY (path, kind)) WITHOUT ROWID;
-CREATE TABLE scans (id INTEGER PRIMARY KEY, root TEXT, taken REAL, finished INTEGER, groups INTEGER, files INTEGER);
+CREATE TABLE scans (id INTEGER PRIMARY KEY AUTOINCREMENT, root TEXT, taken REAL, finished INTEGER, groups INTEGER,
+                    files INTEGER);
 CREATE TABLE members (scan INTEGER REFERENCES scans ON DELETE CASCADE, path TEXT, place INTEGER, grp INTEGER,
                       kind TEXT, files INTEGER, size INTEGER, mtime_ns INTEGER, pixels INTEGER, bitrate INTEGER,
                       kept INTEGER, ticked INTEGER DEFAULT 0, PRIMARY KEY (scan, path)) WITHOUT ROWID;
@@ -46,6 +50,25 @@ def identity(path: str) -> tuple[int, int, str] | None:
     except OSError:
         return None
     return info.st_size, info.st_mtime_ns, f"{info.st_dev}-{info.st_ino}" if info.st_ino else ""
+
+
+def _can_be_saved(path: str) -> bool:
+    """Return whether the database takes a path. Windows allows names with half a character in them."""
+    try:
+        path.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _is_whole(kind: str, value: Any) -> bool:
+    """Return whether what's stored about a file still makes sense."""
+    try:
+        if kind in _READ:
+            _READ[kind](value)
+    except Exception:  # there's no telling what a damaged value leads to
+        return False
+    return bool(value)
 
 
 class DuplicateStore:
@@ -64,7 +87,7 @@ class DuplicateStore:
             try:
                 self._open()
                 return
-            except (sqlite3.Error, RuntimeError, OSError) as exc:
+            except (sqlite3.Error, UnicodeDecodeError, RuntimeError, OSError) as exc:
                 if not self._give_up(exc):
                     return
 
@@ -87,7 +110,8 @@ class DuplicateStore:
         if db is not None:
             db.close()
         code = getattr(problem, "sqlite_errorcode", None)
-        if not isinstance(problem, sqlite3.DatabaseError) or (code is not None and code & 0xff not in _DAMAGE):
+        damaged = isinstance(problem, (sqlite3.DatabaseError, UnicodeDecodeError))
+        if not damaged or (code is not None and code & 0xff not in _DAMAGE):
             return False
         for name in (self.path, f"{self.path}-wal", f"{self.path}-shm"):
             try:
@@ -102,7 +126,7 @@ class DuplicateStore:
             try:
                 with self._db:
                     return work(self._db)
-            except sqlite3.Error as exc:
+            except (sqlite3.Error, UnicodeDecodeError) as exc:
                 if self._give_up(exc) and not self._restarted:
                     self._restarted = True
                     self._connect()
@@ -121,11 +145,11 @@ class DuplicateStore:
 
     def fact(self, path: str, kind: str, compute) -> Any:
         """Return what *compute* says about a file, or what it said before if the file hasn't changed since."""
-        before = identity(path)
+        before = identity(path) if _can_be_saved(path) else None
         key = path_key(path)
-        known = self._run(lambda db: db.execute(
+        known = before and self._run(lambda db: db.execute(
             "SELECT size, mtime_ns, number, value FROM facts WHERE path=? AND kind=?", (key, kind)).fetchone())
-        if known and before and tuple(known[:3]) == before:
+        if known and tuple(known[:3]) == before and _is_whole(kind, known[3]):
             value = known[3]
         else:
             value = compute(path)
@@ -164,6 +188,9 @@ class DuplicateStore:
         A scan that was stopped never takes the place of one that got to the end.
         """
         self._flush()
+        if not _can_be_saved(root):
+            return 0
+        found = {path: info for path, info in found.items() if _can_be_saved(path)}
 
         def write(db):
             for old, folder, whole in db.execute("SELECT id, root, finished FROM scans").fetchall():
@@ -192,8 +219,9 @@ class DuplicateStore:
     def save_marks(self, scan: int, marks: dict[str, tuple[bool, bool]]) -> None:
         """Save which files are ticked now, and which ones the ticks were made to keep."""
         if marks:
-            self._run(lambda db: db.executemany("UPDATE members SET ticked=?, kept=? WHERE scan=? AND path=?",
-                                                [(*mark, scan, path) for path, mark in marks.items()]))
+            self._run(lambda db: db.executemany(
+                "UPDATE members SET ticked=?, kept=? WHERE scan=? AND path=?",
+                [(*mark, scan, path) for path, mark in marks.items() if _can_be_saved(path)]))
 
     def open_scan(self, scan: int, rules: list[dict[str, Any]], cancel=lambda: False) -> SavedScan | None:
         """Return a saved scan with every file held against what's on the disk now, or None when that's cancelled."""

@@ -54,6 +54,8 @@ All notable changes to UniFile will be documented in this file.
 - Moving files out of the inbox and undoing it no longer leaves tag files behind.
 - You can stop a duplicate scan at any point and keep what it found. Files another program has locked are listed as unreadable.
 - A video with cover art shows its own size and format, not the picture's.
+- Video details, Windows file properties and scheduled tasks keep letters from every alphabet. Some names used to come out garbled or left the details empty.
+- Moving duplicates checks first that the copy you're keeping is still there and still the same.
 - Messages at the start and after a scan show at the bottom of the page. In a short window they used to appear below the edge, where nobody saw them.
 - The MusicBrainz tagger and Media Lookup share one connection that keeps to MusicBrainz's limit of one request per second. Songs by more than one artist show "Queen & David Bowie" and no longer "QueenDavid Bowie". A lookup that failed says why, where it used to say "No match".
 - An error in a background task could crash UniFile while it was showing the error message.

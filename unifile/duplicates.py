@@ -59,7 +59,7 @@ def _audio_fingerprint(filepath: str, duration: int = 120) -> tuple:
     try:
         result = subprocess.run(
             [fpcalc, '-raw', '-length', str(duration), filepath],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=30,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         )
         if result.returncode != 0:
@@ -398,6 +398,7 @@ class ProgressiveDuplicateDetector:
         self.semantic_batch_size = max(1, int(semantic_batch_size))
         self.dup_map = {}        # filepath → DupInfo
         self.unreadable = set()  # files nothing could be read from, so they weren't compared
+        self.more_videos = ''    # says how many look like one with exact copies, which isn't compared with them
         self._group_counter = 0
         self._cancel = None
         self._stamps = {}
@@ -454,9 +455,9 @@ class ProgressiveDuplicateDetector:
                 return 0  # the groups start at 1
             if path not in self._small:
                 return None  # it was compared, and there's no copy of it
-            if sizes[path] > self.PARTIAL_SIZE:
+            if sizes[path] >= self.PARTIAL_SIZE:
                 return self._fact(path, 'all', self._hash_full)
-            return self._fact(path, 'start', lambda path: self._hash_partial(path, offset=0, size=self.PARTIAL_SIZE))
+            return self._fact(path, 'start', self._hash_start)
 
         groups = identical_folders(self._root, sizes, {*self.dup_map, *names}, content, self._keep_going)
         for folders in groups:
@@ -490,6 +491,7 @@ class ProgressiveDuplicateDetector:
         """
         self.dup_map.clear()
         self.unreadable.clear()
+        self.more_videos = ''
         self._group_counter = 0
         self._cancel = cancel
         self._root, self._small = root, small or {}
@@ -578,8 +580,7 @@ class ProgressiveDuplicateDetector:
                 step += 1
                 if progress_cb:
                     progress_cb(step, n_candidates)
-                h = self._fact(fpath, 'start', lambda path, size=min(self.PARTIAL_SIZE, sz):
-                               self._hash_partial(path, offset=0, size=size))
+                h = self._fact(fpath, 'start', self._hash_start)
                 if h:
                     bucket.setdefault(h, []).append(fpath)
             for h, group_paths in bucket.items():
@@ -598,14 +599,13 @@ class ProgressiveDuplicateDetector:
             log_cb(f"  [DEDUP] Stage 3: Suffix hash ({n_prefix} files)…")
         suffix_groups = {}
         for (sz, ph), paths in prefix_groups.items():
-            if sz <= self.PARTIAL_SIZE:
+            if sz < self.PARTIAL_SIZE:
                 # File is small enough that prefix covered entire file — already confirmed
                 suffix_groups[(sz, ph, 'full')] = paths
                 continue
             bucket = {}
             for fpath in paths:
-                h = self._fact(fpath, 'end', lambda path, offset=max(0, sz - self.PARTIAL_SIZE):
-                               self._hash_partial(path, offset=offset, size=self.PARTIAL_SIZE))
+                h = self._fact(fpath, 'end', self._hash_end)
                 if h:
                     bucket.setdefault(h, []).append(fpath)
             for sh, group_paths in bucket.items():
@@ -636,7 +636,7 @@ class ProgressiveDuplicateDetector:
     def _identical(self, suffix_groups: dict):
         """Yield each group that's the same from the first byte to the last, as soon as it's known."""
         for key, paths in suffix_groups.items():
-            if key[0] <= self.PARTIAL_SIZE:
+            if key[0] < self.PARTIAL_SIZE:
                 # Prefix hash already covered entire file — no need to re-hash
                 yield paths
                 continue
@@ -746,8 +746,11 @@ class ProgressiveDuplicateDetector:
             embeddings = {}
             for start in range(0, len(images), self.semantic_batch_size):
                 self._keep_going()
-                embeddings.update(embedder.embed_paths(
-                    [fp for fp, _ in images[start:start + self.semantic_batch_size]]) or {})
+                batch = [fp for fp, _ in images[start:start + self.semantic_batch_size]]
+                embeddings.update(embedder.embed_paths(batch) or {})
+                for path in batch:
+                    if path not in embeddings:
+                        self._note_unreadable(path)
         except ScanCancelled:
             raise
         except Exception as exc:
@@ -844,18 +847,25 @@ class ProgressiveDuplicateDetector:
             return
         videos = [path for path, _size in file_entries
                   if os.path.splitext(path)[1].lower() in VIDEO_EXTS and path not in self.dup_map]
+        copied = list({info.group_id: path for path, info in self.dup_map.items() if info.kind == 'Exact'
+                       and os.path.splitext(path)[1].lower() in VIDEO_EXTS}.values()) if videos else []
+        total = len(videos) + len(copied)
         finder = Finder()
-        try:
-            for number, path in enumerate(videos if len(videos) > 1 else [], start=1):
+
+        def look_at_all(paths, first):
+            for number, path in enumerate(paths, start=first):
                 self._keep_going()
                 if log_cb:
-                    log_cb(f"  [DEDUP] Stage 8: Looking at video {number:,} of {len(videos):,}…")
+                    log_cb(f"  [DEDUP] Stage 8: Looking at video {number:,} of {total:,}…")
                 if self._progress:
-                    self._progress(number - 1, len(videos))
+                    self._progress(number - 1, total)
                 if video := video_of(path, self._fact, self._keep_going):
                     finder.add(path, video, self._keep_going)
                 else:
                     self._note_unreadable(path)
+
+        try:
+            look_at_all(videos if total > 1 else [], 1)
         finally:  # a stopped scan keeps the ones it found
             groups = finder.groups()
             for paths, match in groups:
@@ -863,6 +873,14 @@ class ProgressiveDuplicateDetector:
                                 {path: finder.videos[path].quality for path in paths})
         if log_cb and groups:
             log_cb(f"  [DEDUP] Stage 8: {len(groups)} group(s) of similar videos")
+        alone = [path for path in videos if path in finder.videos and path not in self.dup_map]
+        look_at_all(copied if alone else [], len(videos) + 1)
+        if more := sum(not finder.matches[path].keys().isdisjoint(copied) for path in alone):
+            self.more_videos = (
+                f"{more:,} more video{' looks' if more == 1 else 's look'} like one that has exact copies. "
+                f"Remove those copies and scan again to see {'it' if more == 1 else 'them'}.")
+            if log_cb:
+                log_cb(f"  [DEDUP] Stage 8: {self.more_videos}")
 
     def _note_unreadable(self, filepath: str) -> None:
         """Count a file that gave no hash because it can't be opened, not one that's only damaged."""
@@ -872,13 +890,21 @@ class ProgressiveDuplicateDetector:
         except OSError:
             self.unreadable.add(filepath)
 
+    def _hash_start(self, filepath: str) -> str:
+        """Hash the first 64KB. A file can be longer by now than it was listed with."""
+        return self._hash_partial(filepath, offset=0, size=self.PARTIAL_SIZE)
+
+    def _hash_end(self, filepath: str) -> str:
+        """Hash the last 64KB a file has now."""
+        return self._hash_partial(filepath, offset=-self.PARTIAL_SIZE, size=self.PARTIAL_SIZE)
+
     def _hash_partial(self, filepath: str, offset: int, size: int) -> str:
-        """Hash a portion of a file. Returns hex digest or None."""
+        """Hash a portion of a file. A negative offset counts from the end. Returns hex digest or None."""
         self._keep_going()
         try:
             h = hashlib.sha256()
             with open(filepath, 'rb') as f:
-                f.seek(offset)
+                f.seek(offset if offset >= 0 else max(0, os.fstat(f.fileno()).st_size + offset))
                 remaining = size
                 while remaining > 0:
                     chunk = f.read(min(65536, remaining))

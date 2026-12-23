@@ -80,6 +80,7 @@ class Journal:
         self._finished: list[int] = []
         self._position = 0
         self._tidied: set[str] = set()
+        self.keep_going: Callable[[], None] = lambda: None  # may raise to end a move that goes file by file
 
     def __enter__(self) -> Journal:
         return self
@@ -347,6 +348,7 @@ class Journal:
         created = not os.path.lexists(dst)
         self.make_folders(dst)
         for name in sorted(os.listdir(src)):
+            self.keep_going()
             source, target = os.path.join(src, name), os.path.join(dst, name)
             if is_folder(source):
                 if is_folder(target):
@@ -504,7 +506,8 @@ class Journal:
         except OSError:
             return
         try:
-            os.rmdir(folder)
+            with fileops.unlocked(folder):
+                os.rmdir(folder)
         except OSError:
             self._drop(entry)
         else:

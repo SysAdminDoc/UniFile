@@ -3,6 +3,7 @@ import os
 import random
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import pytest
 from PyQt6.QtCore import Qt, QThread
 from PyQt6.QtGui import qGray
 
-from unifile import similar_videos
+from unifile import duplicates, similar_videos
 from unifile.duplicate_store import DuplicateStore
 from unifile.duplicates import ProgressiveDuplicateDetector, ScanCancelled
 from unifile.similar_videos import RATE, Finder, Video, look_at
@@ -428,3 +429,44 @@ def test_the_option_is_off_and_says_why_without_ffmpeg(history, tmp_path, monkey
     assert panel.chk_video.text() == "Similar videos (needs FFmpeg)"
     assert "it isn't on this PC" in panel.chk_video.toolTip()
     panel.stop()
+
+
+@needs_ffmpeg
+def test_a_video_that_looks_like_one_with_exact_copies_is_mentioned(clips, tmp_path, panel, qtbot):
+    trimmed = "holiday without the start and end.mp4"
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    for name in ("holiday.mp4", trimmed, "party.mp4"):
+        shutil.copy(clips / name, folder / name)
+    shutil.copy(clips / "holiday.mp4", folder / "holiday again.mp4")
+    note = ("1 more video looks like one that has exact copies. "
+            "Remove those copies and scan again to see it.")
+    log = []
+    detector = ProgressiveDuplicateDetector(enable_video=True)
+    found = detector.detect([(str(path), path.stat().st_size) for path in folder.iterdir()], log_cb=log.append)
+    assert groups(found) == [{"holiday.mp4", "holiday again.mp4"}]
+    assert [line for line in log if note in line] == [f"  [DEDUP] Stage 8: {note}"]
+
+    panel.chk_video.setChecked(True)
+    scan(panel, qtbot, folder)
+    assert sorted(boxes(panel)) == ["holiday again.mp4", "holiday.mp4"]
+    assert note in panel.lbl_status.text()
+    (folder / "holiday again.mp4").unlink()
+    scan(panel, qtbot, folder)
+    assert sorted(boxes(panel)) == [trimmed, "holiday.mp4"]
+    assert "more video" not in panel.lbl_status.text()
+
+
+@pytest.mark.parametrize("tool", ["ffprobe", "fpcalc"])
+def test_tags_that_are_not_proper_text_do_not_stop_a_scan(monkeypatch, tool):
+    answer = {"ffprobe": b'{"format": {"tags": {"title": "\x81"}}, "streams": [{"codec_type": "video", "width": 320}]}',
+              "fpcalc": b"FILE=\x81\nDURATION=9\nFINGERPRINT=1,2,3\n"}[tool]
+    run = subprocess.run
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    monkeypatch.setattr(duplicates, "_find_fpcalc", lambda: "fpcalc")
+    monkeypatch.setattr(subprocess, "run", lambda _command, **options: run(
+        [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({answer!r})"], **options))
+    if tool == "ffprobe":
+        assert similar_videos.MetadataExtractor._extract_video("a.mp4")["width"] == 320
+    else:
+        assert duplicates._audio_fingerprint("a.mp3") == (9, [1, 2, 3])
