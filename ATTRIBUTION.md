@@ -41,6 +41,12 @@ use.
 | [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), by Shiqi Yu and others | MIT | `face_detection_yunet_2026may.onnx`, kept in this repository. |
 | [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface), contributed by Yaoyao Zhong | Apache-2.0 | `face_recognition_sface_2021dec_int8bq.onnx`, put into the packaged app by `make build` and downloaded on first use everywhere else. |
 
+## Map data
+
+| Data | License | What UniFile uses |
+|------|---------|-------------------|
+| [Natural Earth](https://www.naturalearthdata.com) 5.1.2 | Public domain | The coasts, lakes, borders and city names on the photo map. `tools/build_world_map.py` packs them into `unifile/world_map.json.gz`. |
+
 ## Third-party runtime dependencies
 
 Core + optional dependencies are listed in `requirements.txt` and

@@ -110,6 +110,7 @@ from unifile.library_profiles import LibraryProfileStore
 from unifile.metadata import MetadataExtractor, _load_envato_api_key, _save_envato_api_key
 from unifile.models import FileItem
 from unifile.ollama import load_ollama_settings
+from unifile.photo_map import PhotoMapWidget
 from unifile.plugins import CategoryPresetManager, CloudPathResolver, ProfileManager
 from unifile.profiles import (
     ARCHIVE_MODE_INDEX,
@@ -151,7 +152,6 @@ from unifile.watch_mixin import WatchMixin
 from unifile.widgets import (
     CategoryBarChart,
     FilePreviewPanel,
-    PhotoMapWidget,
     _load_watch_settings,
 )
 from unifile.window_controllers import WindowControllers
@@ -1435,6 +1435,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
 
         # Map View (hidden by default)
         self.map_widget = PhotoMapWidget()
+        self.map_widget.problem.connect(self._log)
         self.map_widget.hide()
 
         # Relationship Graph (hidden by default)
@@ -1460,7 +1461,8 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.preview_panel.hide()
         self._content_splitter.addWidget(self.preview_panel)
         self._content_splitter.setSizes([800, 300])
-        self._content_splitter.setMinimumHeight(230)
+        for view in (self.tbl, self.virtual_tbl, self.grid_scroll, self.preview_panel):  # the map wants more
+            view.setMinimumHeight(230)
         main.addWidget(self._content_splitter, 1)
 
         # ── System Tray (for Watch Mode) ─────────────────────────────────
@@ -2823,7 +2825,8 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
 
     def _show_results(self):
         """In a short window, bring the results up from below the setup."""
-        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)  # what the scan just added takes its room
+        for _ in range(5):  # What was just added takes its room, one level of nested layouts at a time.
+            QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
         area = self._organizer_scroll
         top = self._content_splitter.mapTo(area.widget(), QPoint(0, 0)).y()
         # The list is the last thing on the page, so the end of the page shows it with as much above it as fits.
@@ -4192,17 +4195,18 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             self.btn_graph_toggle.setChecked(False)
             self.map_widget.show()
             self.map_widget.load_markers(self.file_items)
+            self._show_results()
         else:
             self.map_widget.hide()
             self.tbl.show()
 
     def _update_map_button_visibility(self):
-        """Show map button only when GPS data exists in file_items."""
-        if self.cmb_op.currentIndex() == self.OP_FILES and self.file_items:
-            has_gps = self.map_widget.has_gps_items(self.file_items)
-            self.btn_map_toggle.setVisible(has_gps)
-        else:
-            self.btn_map_toggle.setVisible(False)
+        """Show map button only when GPS data exists in file_items, and bring an open map up to date."""
+        has_gps = self.cmb_op.currentIndex() == self.OP_FILES and self.map_widget.has_gps_items(self.file_items)
+        self.btn_map_toggle.setVisible(has_gps)
+        if self.btn_map_toggle.isChecked():
+            self.btn_map_toggle.setChecked(has_gps)
+            self._toggle_map_view()
 
     # ═══ WATCH FOLDER MODE ═══════════════════════════════════════════════════
     # Tray setup/lifecycle moved to unifile.tray_mixin.TrayMixin in v9.3.10.

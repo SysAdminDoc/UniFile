@@ -49,6 +49,7 @@ All notable changes to UniFile will be documented in this file.
 - The Nexa SDK backend. The package it needs changed and it could no longer load a model. If you had it turned on, UniFile tells you once and uses Ollama.
 
 ### Fixed
+- The photo map works again, and it works offline. Scan a folder with geotagged photos and click Map to see where they were taken. Nearby photos share a marker, and clicking a photo opens it. The map comes with the app, the ZIP included, and it doesn't connect to anything.
 - A folder rule that copies or zips a file and then recycles it checks that an earlier copy is still there, with the same content, before the original goes.
 - Moving files out of the inbox and undoing it no longer leaves tag files behind.
 - You can stop a duplicate scan at any point and keep what it found. Files another program has locked are listed as unreadable.

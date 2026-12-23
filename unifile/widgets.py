@@ -1,4 +1,4 @@
-"""UniFile — Custom Qt widgets: charts, flow layout, thumbnails, map, preview panel."""
+"""UniFile — Custom Qt widgets: charts, flow layout, thumbnails, preview panel."""
 import json
 import os
 import subprocess
@@ -338,82 +338,6 @@ class ThumbnailCard(QWidget):
         self._selected = not self._selected
         self._update_style()
         self.clicked.emit(self.index)
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# MAP VIEW — Leaflet-based geotagged photo map (optional PyQtWebEngine)
-# ══════════════════════════════════════════════════════════════════════════════
-
-try:
-    from PyQt6.QtWebEngineWidgets import QWebEngineView
-    HAS_WEBENGINE = True
-except ImportError:
-    HAS_WEBENGINE = False
-
-
-
-class PhotoMapWidget(QWidget):
-    """Map view for geotagged photos using Leaflet via QWebEngineView."""
-
-    _TILE_URL = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-    _TILE_ATTR = '&copy; <a href="https://carto.com/">CARTO</a>'
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._t = get_active_theme()
-        _t = self._t
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        if HAS_WEBENGINE:
-            self._web = QWebEngineView()
-            self._web.setStyleSheet(f"background: {_t['header_bg']};")
-            lay.addWidget(self._web)
-        else:
-            lbl = QLabel("Map view requires PyQtWebEngine.\npip install PyQt6-WebEngine")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setStyleSheet(f"color: {_t['muted']}; font-size: 13px; padding: 40px;")
-            lay.addWidget(lbl)
-            self._web = None
-
-    def load_markers(self, items: list):
-        """Load markers from file items that have GPS metadata.
-        Each item should have .full_src and optionally ._photo_lat, ._photo_lon attributes."""
-        if not self._web:
-            return
-        markers = []
-        for it in items:
-            lat = getattr(it, '_photo_lat', None)
-            lon = getattr(it, '_photo_lon', None)
-            if lat is not None and lon is not None:
-                name = os.path.basename(getattr(it, 'full_src', ''))
-                markers.append((lat, lon, name.replace("'", "\\'")))
-        if not markers:
-            _t = self._t
-            self._web.setHtml(
-                f"<html><body style='background:{_t['header_bg']};color:{_t['muted']};display:flex;"
-                "align-items:center;justify-content:center;height:100vh;font-family:sans-serif;'>"
-                "<p>No geotagged photos found</p></body></html>")
-            return
-        center_lat = sum(m[0] for m in markers) / len(markers)
-        center_lon = sum(m[1] for m in markers) / len(markers)
-        marker_js = "\n".join(
-            f"L.marker([{lat},{lon}]).addTo(map).bindPopup('{name}');"
-            for lat, lon, name in markers
-        )
-        html = f"""<!DOCTYPE html><html><head>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>body{{margin:0;padding:0;background:{self._t['header_bg']};}} #map{{width:100%;height:100vh;}}</style>
-</head><body><div id="map"></div><script>
-var map = L.map('map').setView([{center_lat},{center_lon}], 10);
-L.tileLayer('{self._TILE_URL}', {{attribution: '{self._TILE_ATTR}', subdomains: 'abcd', maxZoom: 19}}).addTo(map);
-{marker_js}
-</script></body></html>"""
-        self._web.setHtml(html)
-
-    def has_gps_items(self, items: list) -> bool:
-        """Check if any items have GPS coordinates."""
-        return any(getattr(it, '_photo_lat', None) is not None for it in items)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

@@ -17,6 +17,7 @@ a = Analysis(
     datas=[
         ('unifile/translations', 'unifile/translations'),
         ('unifile/models', 'unifile/models'),
+        ('unifile/world_map.json.gz', 'unifile'),
         ('icon.ico', '.'),
         ('icon.png', '.'),
         # Packages PyInstaller has no hook for.

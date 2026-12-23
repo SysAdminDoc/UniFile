@@ -295,7 +295,7 @@ require the dialog's review button.
 
 - EXIF metadata extraction (date, camera, GPS)
 - HEIC and WebP photos become JPGs only when you ask, under Tools > Convert Photos to JPG. The originals go to the Recycle Bin and undo brings them back.
-- Photo map view with geotagged markers (Leaflet)
+- Photo map that works offline. A scan with geotagged photos adds a Map button. Photos taken near each other share a marker, and clicking a photo's marker opens it. UniFile draws the map itself from [Natural Earth](https://www.naturalearthdata.com) outlines that come with the app, so looking at it never sends your photo locations anywhere.
 - AI event grouping, which clusters photos by what a vision model sees in them
 - Face recognition that groups photos by person, once you turn it on in the photo settings. It runs on your PC with OpenCV and two small models, [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) and [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface). Both come with the packaged app. If you run UniFile from source, the first photo scan downloads SFace (11 MB) from OpenCV's GitHub page.
 - Virtualized thumbnail grid with fixed-size item delegates and visible-item loading; large PC result tables use a lazy `QAbstractTableModel`/`QTableView` surface instead of one widget per result
@@ -390,7 +390,8 @@ unifile/
 ├── similar_videos.py    # Finds re-encoded and trimmed videos
 ├── folder_compare.py    # Identical folders and files missing from a library
 ├── duplicate_store.py   # Saved duplicate scans
-├── widgets.py           # Custom Qt widgets (charts, map, preview)
+├── widgets.py           # Custom Qt widgets (charts, preview)
+├── photo_map.py         # Offline photo map drawn with Qt
 ├── main_window.py       # Main application window (UniFile class)
 ├── scan_mixin.py        # Scan pipeline + auto-tag integration
 ├── apply_mixin.py       # Apply/move operations

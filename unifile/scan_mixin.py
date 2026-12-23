@@ -856,6 +856,7 @@ class ScanMixin:
         self.btn_export_html.setEnabled(total > 0)
         self._stats_files()
         self._log(f"Scan complete: {total} items found")
+        self._update_map_button_visibility()
         if total > 0:
             if hasattr(self, 'timeline_view'):
                 self.timeline_view.set_items(self.file_items)
@@ -870,7 +871,6 @@ class ScanMixin:
             self._populate_face_filter()
             self._resolve_conflicts()
             self._update_dashboard()
-            self._update_map_button_visibility()
             # Show new v7 toolbar buttons
             self.btn_graph_toggle.setVisible(True)
             self.btn_preview_toggle.setVisible(True)

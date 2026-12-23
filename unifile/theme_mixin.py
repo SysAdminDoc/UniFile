@@ -334,6 +334,8 @@ class ThemeMixin:
         if hasattr(self, 'grid_scroll'):
             self.grid_scroll.setStyleSheet(
                 f"QScrollArea {{ background: {t['header_bg']}; border: none; }}")
+        if hasattr(self, 'map_widget'):
+            self.map_widget.apply_theme(t)
         for attr in ('_tag_panel', '_media_panel', '_vlib_panel'):
             panel = getattr(self, attr, None)
             if panel and hasattr(panel, 'apply_theme'):
