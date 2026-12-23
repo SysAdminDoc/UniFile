@@ -74,7 +74,8 @@ def _docx_text(path: str) -> FileText:
     except (OSError, KeyError, zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError) as exc:
         raise OcrError("The document can't be opened. It may be damaged or need a password.") from exc
     text = re.sub(r"<[^>]+>", "", raw.decode("utf-8", "replace").replace("</w:p>", "\n"))
-    return FileText(text, more=len(raw) == _DOCX_TEXT_LIMIT)
+    cut = len(raw) == _DOCX_TEXT_LIMIT
+    return FileText(text, more=cut, cut=cut)
 
 
 def _parse_taken(value: Any) -> datetime | None:
@@ -189,6 +190,12 @@ class FileFacts:
         return self.file_text.text
 
     @property
+    def goes_on(self) -> bool:
+        """Return whether the document has more text than was read."""
+        found = self.file_text
+        return found.more or self._source_ext == "pdf" and not found.scan and self.meta.get("pages", 0) > self.pages
+
+    @property
     def source_url(self) -> str:
         return getattr(self, "_origin", self)._source_url
 
@@ -225,10 +232,7 @@ class FileFacts:
         from unifile.engine import text_limit
         if self.pages not in self._receipts:
             found, limit = self.file_text, text_limit(self.pages)
-            more = found.more or len(found.text) >= limit
-            if self._source_ext == "pdf" and not found.scan:
-                more = more or self.meta.get("pages", 0) > self.pages
-            self._receipts[self.pages] = read_receipt(found.text[:limit], cut_off=more)
+            self._receipts[self.pages] = read_receipt(found.text[:limit], cut_off=self.goes_on or len(found.text) >= limit)
         return self._receipts[self.pages]
 
     @cached_property
@@ -259,7 +263,8 @@ class FileFacts:
     def _read_text(self) -> FileText:
         if self._source_ext == "docx":
             return _docx_text(self.source)
-        return file_text(self.source, pages=self.pages, cancel=self._cancel, only_known=self._only_known)
+        return file_text(self.source, pages=self.pages, cancel=self._cancel, only_known=self._only_known,
+                         every_picture=True)
 
     @cached_property
     def _source_url(self) -> str:

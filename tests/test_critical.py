@@ -345,6 +345,26 @@ def test_only_shortcuts_that_certainly_lead_nowhere_are_offered(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows shortcuts")
+def test_a_shortcut_through_a_folder_on_an_unplugged_drive_is_kept(tmp_path):
+    import string
+
+    from unifile import cleanup
+    pytest.importorskip("win32com.shell")
+    links, there = tmp_path / "links", tmp_path / "there"
+    links.mkdir()
+    there.mkdir()
+    free = next(letter for letter in reversed(string.ascii_uppercase) if not os.path.exists(f"{letter}:\\"))
+    try:
+        os.symlink(there, tmp_path / "here", target_is_directory=True)
+        os.symlink(rf"{free}:\Photos", tmp_path / "unplugged", target_is_directory=True)
+    except OSError:
+        pytest.skip("this account can't make links")
+    for name in ("here", "unplugged"):
+        _shortcut(links / f"{name}.lnk", tmp_path / name / "a.jpg")
+    assert [os.path.basename(item.path) for item in cleanup.scan_orphaned_shortcuts(str(links))] == ["here.lnk"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shortcuts")
 @pytest.mark.parametrize("way", ["delete_items", "quarantine_items"])
 def test_what_is_fine_again_since_the_scan_is_kept(tmp_path, monkeypatch, history, way):
     from unifile import cleanup

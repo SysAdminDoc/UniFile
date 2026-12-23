@@ -1427,7 +1427,7 @@ class FolderRulesDialog(QDialog):
         if not self.dirty and self._stored() not in (None, self._base):
             self.discard()
             self.say("")
-        elif not event.spontaneous():  # closing the window stopped these
+        if not event.spontaneous():  # closing the window stopped these
             self._test_timer.start()
             self._tab_changed(self.tabs.currentIndex())
         super().showEvent(event)

@@ -425,6 +425,19 @@ def test_results_come_into_view_after_a_scan(qapp, qtbot, main_window):
     assert not main_window.btn_grid_toggle.visibleRegion().isEmpty()
 
 
+def test_file_info_opens_with_the_selected_file(main_window, tmp_path):
+    _scan_done(main_window)
+    main_window.btn_preview_toggle.click()
+    assert main_window.preview_panel.isVisibleTo(main_window)
+    main_window.btn_preview_toggle.click()
+    chosen = tmp_path / "photo 3.txt"
+    chosen.write_text("x", encoding="utf-8")
+    main_window.file_items[3].full_src = str(chosen)
+    main_window.virtual_tbl.selectRow(3)
+    main_window.btn_preview_toggle.click()
+    assert main_window.preview_panel.lbl_preview_name.text() == "photo 3.txt"
+
+
 def test_the_wheel_does_not_change_a_setting_below_the_pointer(qapp, main_window):
     main_window.cmb_op.setCurrentIndex(main_window.OP_FILES)
     qapp.processEvents()

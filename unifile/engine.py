@@ -1,4 +1,5 @@
 """UniFile — Rule engine, event grouping, scheduling, rename templates."""
+import codecs
 import json
 import os
 import re
@@ -46,6 +47,8 @@ _TEXT_EXTS = {
     '.bat', '.ps1', '.sql', '.r', '.go', '.rs', '.swift', '.kt', '.lua',
 }
 _CONTENT_READ_LIMIT = 8192
+_BYTE_ORDER_MARKS = {codecs.BOM_UTF32_LE: 'utf-32', codecs.BOM_UTF32_BE: 'utf-32',  # before the shorter ones they start with
+                     codecs.BOM_UTF16_LE: 'utf-16', codecs.BOM_UTF16_BE: 'utf-16'}
 
 
 def text_limit(pages: int) -> int:
@@ -65,7 +68,10 @@ def extract_file_text(path: str, pages: int = 3) -> str:
     ext = os.path.splitext(path)[1].lower()
     if ext in _TEXT_EXTS:
         try:
-            with open(path, encoding='utf-8', errors='replace') as f:
+            with open(path, 'rb') as f:
+                start = f.read(4)
+            encoding = next((name for mark, name in _BYTE_ORDER_MARKS.items() if start.startswith(mark)), 'utf-8-sig')
+            with open(path, encoding=encoding, errors='replace') as f:
                 return f.read(text_limit(pages))
         except Exception:
             return ''

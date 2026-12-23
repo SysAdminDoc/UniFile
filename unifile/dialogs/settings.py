@@ -209,6 +209,7 @@ class OllamaSettingsDialog(QDialog):
         self.settings = load_ollama_settings()
         self._look_worker = None
         self._look_again = False
+        self._late_look = None  # its answer comes after a download ended, and mustn't hide how
         self._download = None
         self._build_ui()
         self._shown = self._values()
@@ -299,6 +300,7 @@ class OllamaSettingsDialog(QDialog):
             item.setForeground(QColor(t['accent'] if entry.get('vision') else t['fg']))
             self.lst_models.addItem(item)
         self.lst_models.currentItemChanged.connect(self._on_preset_picked)
+        self.lst_models.itemClicked.connect(self._on_preset_picked)  # the marked one can be picked again
         page.addWidget(self.lst_models, 1)
 
         self.lbl_desc = QLabel("A preset also fills in the settings under Options.")
@@ -471,7 +473,7 @@ class OllamaSettingsDialog(QDialog):
                 here = entry['name'] in models or f"{entry['name']}:latest" in models
                 item.setText(f"{entry['label']}  (downloaded)" if here else entry['label'])
         self.btn_get.setVisible(state == 'off')
-        if self._download is not None:
+        if self._download is not None or self._look_worker is self._late_look:
             return  # the status line belongs to the download
         t = get_active_theme()
         self.btn_pull.setVisible(state == 'no_model')
@@ -509,6 +511,7 @@ class OllamaSettingsDialog(QDialog):
 
     def _on_download_done(self, success: bool, model: str):
         worker, self._download = self._download, None
+        self._late_look = self._look_worker
         self.btn_pull.setText("Download model")
         self.btn_pull.setEnabled(True)
         if success:

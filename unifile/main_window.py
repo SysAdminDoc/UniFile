@@ -4237,8 +4237,9 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         """Toggle file preview side panel."""
         show = self.btn_preview_toggle.isChecked()
         self.preview_panel.setVisible(show)
-        if show and self.tbl.currentRow() >= 0:
-            self._on_row_selected(self.tbl.currentRow(), 0, -1, -1)
+        row = self.tbl.currentIndex().row()
+        if show and row >= 0:
+            self._on_row_selected(row, 0, -1, -1)
 
     def _on_related_requested(self, path: str) -> None:
         """Focus an in-scan related file or inspect a linked external path."""

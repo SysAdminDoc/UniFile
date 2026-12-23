@@ -354,6 +354,21 @@ def test_a_closed_window_reads_nothing_until_it_opens_again(window, qtbot, box, 
     qtbot.waitUntil(lambda: len(looks) == 2, timeout=5000)  # the preview and the list of matches
 
 
+def test_the_activity_tab_is_up_to_date_when_the_window_opens_again(window, qtbot, box):
+    box.file("bill.pdf")
+    box.rules(rule(PDF, move("Bills")))
+    dialog = window()
+    dialog.show()
+    dialog.tabs.setCurrentIndex(2)
+    dialog.close()
+    document = box.service.document()
+    document["sets"][0]["rules"][0]["actions"] = [move("Paid")]
+    assert box.service.store.save(document)  # the command line or another window did this
+    box.service.organize(document["sets"][0])
+    dialog.show()
+    qtbot.waitUntil(lambda: dialog.tbl_activity.rowCount() == 1, timeout=5000)
+
+
 def test_unsaved_edits_survive_closing_and_can_be_discarded(window, box):
     box.rules(rule(PDF, move("Out")))
     dialog = window()

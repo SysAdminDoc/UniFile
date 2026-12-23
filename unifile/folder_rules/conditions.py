@@ -64,6 +64,7 @@ _ASKING = {"is", "contains", "starts", "ends", "one_of", "like", "regex"}  # the
 _TEXT_FIELDS = {"content", "doc_date", "amount"}
 _TEXT_TAG = re.compile(r"\{\s*(?:doc_date|amount|vendor)\b", re.IGNORECASE)
 _LISTS = re.compile(r"[,;\n]")
+_ABSENT = {"is_not", "not_contains", "not_one_of", "not_like", "empty"}  # they match when something isn't there
 _SIZE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(b|bytes?|kb|mb|gb|tb)?\s*", re.IGNORECASE)
 _SIZE_UNITS = {"b": 1, "byte": 1, "bytes": 1, "kb": 1024, "mb": 1024**2, "gb": 1024**3, "tb": 1024**4}
 _AGE = re.compile(r"\s*(\d+)\s*(minute|hour|day|week|month|year)s?\s*", re.IGNORECASE)
@@ -225,8 +226,11 @@ def _text_matches(actual: str, op: str, value: str, extension: bool) -> bool:
     return left.startswith(right) if op == "starts" else left.endswith(right)
 
 
-def matches(row: dict[str, str], facts: FileFacts, now: datetime) -> bool:
-    """Check one valid condition. A value the file doesn't have never matches a comparison."""
+def matches(row: dict[str, str], facts: FileFacts, now: datetime, *, applies: bool = True) -> bool:
+    """Check one valid condition. A value the file doesn't have never matches a comparison.
+
+    *applies* is the answer that lets the rule apply, which is no for an exception.
+    """
     field, op, value = row["field"], row["op"], row.get("value", "")
     kind = FIELDS[field][1]
     if kind == "any":
@@ -235,7 +239,13 @@ def matches(row: dict[str, str], facts: FileFacts, now: datetime) -> bool:
     if kind == "kind":
         return (value in actual) == (op == "is")
     if kind == "text":
-        return _text_matches(actual or "", op, value, field == "extension")
+        answer = _text_matches(actual or "", op, value, field == "extension")
+        # What isn't in the text can be in the part that wasn't read. Pages the rule doesn't look at only
+        # count when the rule would apply because of it.
+        if field == "content" and op != "starts" and (op == "ends" or answer == (op in _ABSENT)) \
+                and (facts.file_text.cut or answer == applies and facts.goes_on):
+            raise Uncertain("The document is too long to read to the end, so what it says isn't certain.")
+        return answer
     if op in ("empty", "not_empty"):
         return (actual is not None) == (op == "not_empty")
     if actual is None:
@@ -277,22 +287,22 @@ def rule_matches(rule: dict[str, Any], facts: FileFacts, now: datetime) -> bool:
     doubts: list[Uncertain] = []
     easy_exceptions = [row for row in rule["except"] if not _reads_text(row)]
 
-    def check(rows: list[dict[str, str]]) -> Iterator[bool]:
+    def check(rows: list[dict[str, str]], applies: bool) -> Iterator[bool]:
         # Lazy, and text comes last. Reading a scan takes a second, and often the answer is known before.
         for row in sorted(rows, key=_reads_text):
             if _reads_text(row) and any(matches(other, facts, now) for other in easy_exceptions):
                 return  # an exception applies, whatever the text says
             try:
-                yield matches(row, facts, now)
+                yield matches(row, facts, now, applies=applies)
             except Uncertain as exc:
                 doubts.append(exc)
 
     mode = rule["match"]
-    results = check(rule["conditions"])
+    results = check(rule["conditions"], mode != "none")
     hit = any(results) if mode == "any" else not any(results) if mode == "none" else all(results)
     if hit == (mode == "any"):  # one clear answer was enough
         doubts.clear()
-    if not hit and not doubts or any(check(rule["except"])):
+    if not hit and not doubts or any(check(rule["except"], False)):
         return False
     if doubts:
         raise doubts[0]
@@ -319,10 +329,10 @@ def asks_for(rule: dict[str, Any], name: str, main: str) -> bool:
 def explain(rule: dict[str, Any], facts: FileFacts, now: datetime) -> list[tuple[str, bool | None]]:
     """List every condition with its answer, for the rule tester. None means it isn't certain."""
     answers: list[tuple[str, bool | None]] = []
-    for start, rows in (("", rule["conditions"]), ("Except when: ", rule["except"])):
+    for start, rows, applies in (("", rule["conditions"], rule["match"] != "none"), ("Except when: ", rule["except"], False)):
         for row in rows:
             try:
-                answers.append((start + describe(row), matches(row, facts, now)))
+                answers.append((start + describe(row), matches(row, facts, now, applies=applies)))
             except Uncertain as exc:
                 answers.append((f"{start}{describe(row)}. {exc}", None))
     return answers

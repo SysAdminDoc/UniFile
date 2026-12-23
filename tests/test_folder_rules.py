@@ -641,10 +641,18 @@ SHOP = "Oak Tools Inc\n1 Low St\n"
     (SHOP + "April 28, 2026\nPolicy start date: June 1, 2026", "more than one date"),
     (SHOP + "April 28, 2026\nPayment date May 12, 2026", "more than one date"),
     (SHOP + "Invoice No Date Due Date\n1001 03/04/2026 04/03/2026\nTotal $5.00", "isn't clear which is which"),
+    ("KAFFE STUGAN\nDatum 26-03-17\nSumma 45,00 SEK", "could be March 26, 2017 or March 17, 2026"),
+    ("KIS BOLT\n26.03.17\nTotal 4500 HUF", "could be March 26, 2017 or March 17, 2026"),
 ])
 def test_uncertain_document_date(text, problem):
     found = read_receipt(text).date
     assert found.value is None and problem in found.problem
+
+
+@pytest.mark.parametrize("text", ["1 1/05/2026", "1 4 May 2026", "05/14/20 26", "2026-05-1 4"])
+def test_a_date_with_a_stray_space_in_it_is_uncertain(text):
+    found = read_receipt(SHOP + text + "\nTotal $5.00").date
+    assert found.value is None and "may be part of a longer one" in found.problem
 
 
 @pytest.mark.parametrize(("text", "expected"), [
@@ -658,6 +666,7 @@ def test_uncertain_document_date(text, problem):
     ("MAPLE CAFE\nDATE/TIME: 25/11/24 14:32:10\nTotal $45.00", "2025-11-24"),
     ("Purchased 28 April 2026\nDate: 12 June 2026 7:30 PM\nVenue: Hall", "2026-04-28"),
     ("Print date: 05/20/2026", "2026-05-20"), ("Date of birth 03/14/1980\nReg 2 Date 03/14/2026", "2026-03-14"),
+    ("Reg 2 05/14/2026 12:30\nTotal $5.00", "2026-05-14"), ("#1 14 May 2026 10:15", "2026-05-14"), ("05/14/20 12:30", "2020-05-14"),
     ("Qty 3 May 24\n1 SET 24 pcs\n2 MARS 24 g\n1 SET 24 $45.00", None), ("3 May 24", "2024-05-03"),
     ("Payment due 03/14/2026", None), ("31/02/2026", None), ("Tel. 01.02.26.53.00", None), ("INV-2026-03-04-001", None),
 ])
@@ -680,6 +689,10 @@ def test_document_date_among_other_dates(text, expected):
     ("Total fees $3.00", "no amount that's marked"),
     ("New balance $950.00\nTotal fees $0.00\nAmount due $35.00", "more than one total: 35.00 and 950.00"),
     ("Total $80.00\nAmount due $95.00", "more than one total"), ("Total $80.00\nAmount due $35.00", "more than one total"),
+    ("Order total $40.00\nTax $3.20\nTotal $43.20", "more than one total: 40.00 and 43.20"),
+    *((f"Total {amount}", "more than one amount") for amount in (
+        "$45. 99", "$45 .99", "45 .99", "$1 ,234.56", "$1,\n234.56", "$1O.99", "$5O.OO", "$4S.99", "$45.O9", "$45*99", "$45:99",
+        "45€99", "$1 234", "1 23.45", "$12 3.45", "$45.9 9")),
 ])
 def test_uncertain_amount(text, problem):
     found = read_receipt(text).amount
@@ -702,6 +715,8 @@ def test_uncertain_amount(text, problem):
     ("Total $54.00\nAmount paid $60.00\nChange $6.00", "54"), ("Total $45⁹⁹", "45.99"), ("Total $45.00¹", "45"),
     ("03/04/2026 Total 3 items $14.31", "14.31"), ("Gift card balance $25.00\nTotal $10.00", "10"),
     ("Total 1 234,50 kr", "1234.50"), ("Total 5", None), ("Total 19%", None), ("Total weight 12.50 lbs", None),
+    ("Total $45 - paid", "45"), ("Total $45.99*", "45.99"), ("Total $45, thank you", "45"), ("Total $45 (3 items)", "45"),
+    ("Grand total $43.20\nTotal $40.00", "43.20"),
 ])
 def test_amount_among_other_amounts(text, expected):
     found = read_receipt(text).amount
@@ -729,6 +744,42 @@ def test_a_total_after_the_part_that_was_read_is_uncertain(box):
     plan, _result = box.run(rule(ANY, rename("{amount}")))
     assert {Path(item.path).name: item.status for item in plan.files} == {
         "long.txt": "blocked", "pages.pdf": "blocked", "short.pdf": "ready"}
+
+
+@pytest.mark.parametrize("item", [
+    rule([("content", "not_contains", "secret")], move("Out")),
+    rule([("content", "contains", "secret")], move("Out"), match="none"),
+    rule(ANY, move("Out"), **{"except": [{"field": "content", "op": "contains", "value": "secret"}]}),
+    rule(ANY, move("Out"), **{"except": [{"field": "amount", "op": "gt", "value": "1000"}]}),
+    rule([("doc_date", "empty")], move("Out")),
+])
+def test_what_was_not_read_does_not_count_as_missing(box, item):
+    filler, end = "The usual words and nothing else.\n", "\nSecret\nMarch 3, 2026\nTotal $5000.00"
+    box.file("long.txt", filler * 300 + end)
+    (box.inbox / "full pages.pdf").write_bytes(make_pdf(filler * 90, filler * 90, filler * 90 + end))
+    (box.inbox / "many pages.pdf").write_bytes(make_pdf("One", "Two", "Three", end))
+    box.file("short.txt", filler)
+    plan, _result = box.run(item)
+    assert box.tree() == ["Out/short.txt", "full pages.pdf", "long.txt", "many pages.pdf"]
+    blocked = [found.message for found in plan.files if found.status == "blocked"]
+    assert len(blocked) == 3 and all("too long to read to the end" in message for message in blocked)
+
+
+def test_a_word_that_may_be_further_on_keeps_later_rules_away(box):
+    box.file("late.txt", "filler\n" * 1500 + "Secret")
+    box.file("early.txt", "Secret\n" + "filler\n" * 1500)
+    secret = [("content", "contains", "secret")]
+    box.run(rule(secret, move("Secret")), rule(ANY, move("Rest")))
+    assert box.tree() == ["Secret/early.txt", "late.txt"]
+    box.run(rule(secret, move("Secret"), pages=10), rule(ANY, move("Rest")))
+    assert box.tree() == ["Secret/early.txt", "Secret/late.txt"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+def test_text_files_are_read_in_the_encoding_they_name(box, encoding):
+    (box.inbox / "note.txt").write_bytes("\ufeffInvoice für März".encode(encoding))
+    box.run(rule([("content", "starts", "invoice für märz")], move("Bills")))
+    assert box.tree() == ["Bills/note.txt"]
 
 
 RECEIPT = "Harbor Lane Bakery\n218 Harbor Lane, Portsville, OH 43999\n03/04/2026\nTOTAL $14.31\n"
@@ -1281,6 +1332,17 @@ def test_an_archive_that_cannot_be_extracted_changes_nothing(box, monkeypatch, f
             "large": "50-byte"}[fault] in message
     assert box.tree() == ["a.zip"] and not (box.inbox / "Out").exists() and not (box.root / "two.txt").exists()
     assert list((box.root / "temp").iterdir()) == [] and list(box.trash.iterdir()) == []
+
+
+def test_an_archive_that_is_cut_off_is_never_recycled(box):
+    path = box.inbox / "a.tar"
+    with tarfile.open(path, "w") as archive:
+        for number in range(3):
+            archive.add(box.file("inside.txt", "x", folder=box.root), f"{number}.txt")
+    path.write_bytes(path.read_bytes()[:2 * 1024 + 100])  # in the header of the last file
+    _plan, result = box.run(rule(ANY, extract("Out"), RECYCLE))
+    assert result.failed == [(str(path), "The archive is damaged or part of it is missing.")]
+    assert box.tree() == ["a.tar"] and not (box.inbox / "Out").exists() and list(box.trash.iterdir()) == []
 
 
 def test_an_extraction_that_breaks_off_is_taken_back(box, monkeypatch):

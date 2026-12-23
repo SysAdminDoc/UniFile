@@ -463,10 +463,15 @@ def _surely_missing(target: str, drives: dict[str, bool]) -> bool:
     # Windows cuts off targets that are too long for a shortcut, and a variable can be known to another user.
     if len(target) >= 259 or _VARIABLE.search(target):
         return False
-    drive = os.path.splitdrive(target)[0] + os.sep
-    if drive not in drives:
-        drives[drive] = _is_fixed(drive)
-    return drives[drive] and is_gone(target)
+
+    def is_fixed(path: str) -> bool:
+        drive = os.path.splitdrive(path)[0] + os.sep
+        if drive not in drives:
+            drives[drive] = _is_fixed(drive)
+        return drives[drive]
+
+    # A folder on the way can be a link to another drive.
+    return is_fixed(target) and is_gone(target) and is_fixed(os.path.realpath(target))
 
 
 def _shortcut_targets(shortcut: str, *, resolve: bool = False) -> list[str]:

@@ -6,7 +6,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QEvent
+from PyQt6.QtCore import QEvent, Qt
 from PyQt6.QtWidgets import QApplication, QPushButton
 
 from tests.test_ai_status import MODEL, Ollama
@@ -90,6 +90,19 @@ def test_picking_a_preset_fills_in_its_settings(qtbot, saved):
     assert {key: now[key] for key in ("num_predict", "batch_size", "temperature")} == {
         key: entry[key] for key in ("num_predict", "batch_size", "temperature")}
     assert now["model"] == "qwen3.5:4b"
+
+
+def test_clicking_the_marked_preset_fills_in_its_settings(qtbot, saved):
+    dialog = open_settings(qtbot)
+    entry = ollama_module._MODEL_CATALOG_MAP["qwen3.5:9b"]
+    assert dialog.spn_tokens.value() != entry["num_predict"]
+    row = dialog.lst_models.visualItemRect(dialog.lst_models.currentItem())
+    qtbot.mouseClick(dialog.lst_models.viewport(), Qt.MouseButton.LeftButton, pos=row.center())
+    dialog._save()
+    now = saved()
+    assert now["model"] == "qwen3.5:9b"
+    assert {key: now[key] for key in ("num_predict", "batch_size", "temperature")} == {
+        key: entry[key] for key in ("num_predict", "batch_size", "temperature")}
 
 
 @pytest.mark.parametrize("typed,used", [
@@ -179,6 +192,19 @@ def test_the_settings_follow_a_download_started_in_the_model_manager(qtbot, save
     assert "Downloading llama3.2:3b" in dialog.lbl_status.text()
     dialog.btn_pull.click()
     qtbot.waitUntil(lambda: "llama3.2:3b was stopped" in dialog.lbl_status.text(), timeout=20_000)
+
+
+def test_a_late_answer_doesnt_hide_how_a_download_ended(qtbot, saved, ollama):
+    dialog = open_settings(qtbot)
+    dialog.btn_pull.click()
+    qtbot.waitUntil(lambda: ollama.pulls == ["qwen3.5:9b"], timeout=20_000)
+    dialog.btn_pull.click()
+    qtbot.waitUntil(lambda: "was stopped" in dialog.lbl_status.text(), timeout=20_000)
+    dialog._look_worker.found.emit("no_model", "", [MODEL])
+    assert "was stopped" in dialog.lbl_status.text()
+    dialog.cmb_model.setCurrentText(MODEL)
+    dialog.cmb_model.textActivated.emit(MODEL)
+    qtbot.waitUntil(lambda: f"has {MODEL}" in dialog.lbl_status.text(), timeout=20_000)
 
 
 def test_a_failed_download_says_why(qtbot, saved, ollama):

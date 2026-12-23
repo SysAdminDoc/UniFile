@@ -54,7 +54,8 @@ _SHORTEST, _LONGEST = 2000, 3200
 _MOST_ENLARGED = 4
 _PDF_SIDE = 2400
 _TALL = 2.5  # a receipt or a screenshot longer than this many times its width is read in pieces
-_STAMP = 200  # a page that's mostly a picture and has fewer letters than this is a scan with something stamped on it
+_STAMP = 200  # a page with a large picture and fewer letters than this is a scan with something stamped on it
+_LARGE = 1 / 3  # how much of a page pictures have to cover to be more than a logo
 _PDF_SCALE = 300 / 72
 _TESSERACT_SECONDS = 120
 _READING = 2  # part of the cache key. Raise it when pages are prepared or put together differently.
@@ -103,6 +104,7 @@ class FileText:
     text: str = ""
     scan: bool = False  # it was read off a picture
     more: bool = False  # the file has more text than this
+    cut: bool = False  # even the pages that were read have more
     fresh: bool = False  # a page was read just now, and not only looked up
 
 
@@ -356,24 +358,37 @@ def _too_wide(size: tuple[float, float], scale: float, least: float) -> None:
         raise OcrError("The picture is too wide to read.")
 
 
-def _is_scan(page: Any) -> bool:
-    """Tell whether a page of a PDF says more than its own text does."""
+def _count_letters(text: str) -> int:
+    return sum(not char.isspace() for char in text)
+
+
+def _is_scan(page: Any, every_picture: bool) -> bool:
+    """Tell whether a page of a PDF says more than its own text does.
+
+    One with plenty of text only does with *every_picture*, and not when a scanner put that text there, out of sight.
+    """
     from pypdfium2 import raw
-    letters = sum(not char.isspace() for char in page.get_textpage().get_text_bounded())
+    words = page.get_textpage()
+    letters = _count_letters(words.get_text_bounded())
     if letters >= _STAMP:
-        return False
-    half, covered = page.get_width() * page.get_height() / 2, 0.0
+        if not every_picture:
+            return False
+        hidden = sum(_count_letters(item.extract()) for item in page.get_objects([raw.FPDF_PAGEOBJ_TEXT], textpage=words)
+                     if raw.FPDFTextObj_GetTextRenderMode(item) == raw.FPDF_TEXTRENDERMODE_INVISIBLE)
+        if hidden >= _STAMP:
+            return False
+    large, covered = page.get_width() * page.get_height() * _LARGE, 0.0
     for item in page.get_objects():
         if item.type == raw.FPDF_PAGEOBJ_IMAGE:
             left, bottom, right, top = item.get_bounds()
             covered += (right - left) * (top - bottom)
-        if covered >= half or not letters and item.type != raw.FPDF_PAGEOBJ_TEXT:
+        if covered >= large or not letters and item.type != raw.FPDF_PAGEOBJ_TEXT:
             return True
     return False
 
 
-def _own_pages(path: str, pages: int) -> dict[int, tuple[str, bool]] | None:
-    """The text of the pages of a PDF that aren't scans, and whether each is the last. None when no page is a scan."""
+def _own_pages(path: str, pages: int, every_picture: bool) -> dict[int, tuple[str, bool, bool]] | None:
+    """The own text of the pages of a PDF, and whether each is the last and a scan. None when no page is a scan."""
     try:
         import pypdfium2
         from pdfminer.high_level import extract_text
@@ -381,13 +396,13 @@ def _own_pages(path: str, pages: int) -> dict[int, tuple[str, bool]] | None:
             document = pypdfium2.PdfDocument(path)
             try:
                 count = len(document)
-                scans = {number for number in range(min(pages, count)) if _is_scan(document[number])}
+                scans = {number for number in range(min(pages, count)) if _is_scan(document[number], every_picture)}
             finally:
                 document.close()
         if not scans:
             return None
-        return {number: (extract_text(path, page_numbers=[number]).strip()[:PAGE_CHARS], number + 1 == count)
-                for number in range(min(pages, count)) if number not in scans}
+        return {number: (extract_text(path, page_numbers=[number]).strip()[:PAGE_CHARS], number + 1 == count, number in scans)
+                for number in range(min(pages, count))}
     except Exception as exc:  # whatever a damaged file sets off. Its text was found, and that has to do.
         logger.info("Couldn't look for scanned pages: %s", exc)
         return None
@@ -575,7 +590,7 @@ def _content(path: str, *, only_known: bool) -> tuple[str, tuple[int, int]]:
 
 # Text -------------------------------------------------------------------------------
 def _scan_text(path: str, pages: int, engine: str, language: str, cancel: Callable[[], bool] | None,
-               only_known: bool, own: dict[int, tuple[str, bool]] | None = None) -> FileText:
+               only_known: bool, own: dict[int, tuple[str, bool, bool]] | None = None) -> FileText:
     reader, language = choose(engine, language)
     name = f"{reader.key} {language} {_READING}"
     texts: list[str] = []
@@ -585,9 +600,8 @@ def _scan_text(path: str, pages: int, engine: str, language: str, cancel: Callab
         for number in range(pages):
             if cancel and cancel():
                 raise OcrStopped
-            known = own.get(number) if own else None
-            if known is None:
-                known = cache.get(file, name, number)
+            text, ends, scanned = own[number] if own else ("", False, True)
+            known = cache.get(file, name, number) if scanned else (text, ends)
             if known is None:
                 if only_known:
                     raise NotRead("Its text hasn't been read.")
@@ -598,13 +612,15 @@ def _scan_text(path: str, pages: int, engine: str, language: str, cancel: Callab
                 cache.put(file, name, number, *known)
                 fresh = True
             texts.append(known[0])
+            if scanned:  # what's drawn is read, and what the page says itself has no mistakes
+                texts.append(text)
             last = known[1]
             if last:
                 break
     except OSError as exc:
         raise OcrError(f"The file can't be read: {exc.strerror or exc}.") from exc
-    more = not last or any(len(text) >= PAGE_CHARS for text in texts)
-    return FileText("\n\n".join(filter(None, texts)), scan=True, more=more, fresh=fresh)
+    cut = any(len(text) >= PAGE_CHARS for text in texts)
+    return FileText("\n\n".join(filter(None, texts)), scan=True, more=cut or not last, cut=cut, fresh=fresh)
 
 
 def _read_page(reader: Engine, image: Image, language: str) -> list[Word]:
@@ -641,12 +657,13 @@ def _read(reader: Engine, image: Image, language: str) -> list[Word]:
 
 
 def file_text(path: str, *, pages: int = PAGES, engine: str = "auto", language: str = "",
-              cancel: Callable[[], bool] | None = None, only_known: bool = False) -> FileText:
+              cancel: Callable[[], bool] | None = None, only_known: bool = False, every_picture: bool = False) -> FileText:
     """Return the text in a file. A picture and the pages of a PDF without text of their own are read as scans.
 
     Raises OcrError when there's a scan that can't be read, because "no text" would be the
     wrong answer. ``cancel`` is asked before every page, and OcrStopped is raised when it says
     yes. ``only_known`` reads no scan: it returns what's in the cache or raises NotRead.
+    ``every_picture`` reads the large pictures on pages with plenty of text of their own too.
     """
     from unifile.engine import extract_file_text, text_limit
     if is_placeholder_file(path):
@@ -654,7 +671,8 @@ def file_text(path: str, *, pages: int = PAGES, engine: str = "auto", language: 
     ext, own = os.path.splitext(path)[1].lower(), None
     if ext not in IMAGE_EXTS:
         text = extract_file_text(path, pages)
-        own = _own_pages(path, pages) if text and ext == ".pdf" else None
+        own = _own_pages(path, pages, every_picture) if text and ext == ".pdf" else None
         if own is None and (text or ext != ".pdf"):
-            return FileText(text, more=len(text) >= text_limit(pages))
+            cut = len(text) >= text_limit(pages)
+            return FileText(text, more=cut, cut=cut)
     return _scan_text(path, pages, engine, language, cancel, only_known, own)

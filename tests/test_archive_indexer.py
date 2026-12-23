@@ -1,6 +1,9 @@
 """Archive indexing and safe extraction regression coverage."""
 
+import bz2
+import gzip
 import io
+import lzma
 import os
 import stat
 import struct
@@ -75,7 +78,7 @@ def test_an_archive_that_could_not_be_read_is_tried_again(isolated_archive_db, m
     assert [entry.name for entry in archive_indexer.scan_file(str(archive_path)).entries] == ["notes.txt"]
 
 
-def _write_rar(path, *members):
+def _write_rar(path, *members, version=29):
     """Write a RAR of plain, uncompressed members: (name, data) or (name, data, mode)."""
     def block(kind, flags, body):
         head = struct.pack("<BHH", kind, flags, 7 + len(body)) + body
@@ -85,9 +88,9 @@ def _write_rar(path, *members):
     for name, data, *mode in members:
         name = name.encode()
         parts += [block(0x74, 0x8000, struct.pack(
-            "<IIBIIBBHI", len(data), len(data), 3, zlib.crc32(data), (46 << 25) | (1 << 21) | (1 << 16), 29, 0x30,
+            "<IIBIIBBHI", len(data), len(data), 3, zlib.crc32(data), (46 << 25) | (1 << 21) | (1 << 16), version, 0x30,
             len(name), *(mode or [stat.S_IFREG | 0o644])) + name), data]
-    path.write_bytes(b"".join(parts) + block(0x7B, 0x4000, b""))
+    path.write_bytes(b"".join(parts) + (block(0x7B, 0x4000, b"") if version >= 29 else b""))
 
 
 def _write_7z(path, *members):
@@ -143,6 +146,109 @@ def test_a_missing_package_is_an_error_until_it_is_there(isolated_archive_db, mo
         without.setitem(sys.modules, package, None)
         assert package in archive_indexer.scan_file(str(path)).error
     assert [entry.name for entry in archive_indexer.scan_file(str(path)).entries] == ["notes.txt"]
+
+
+def _names_in(path):
+    """Return what's in an archive, or None when neither listing nor extracting takes it."""
+    listed = archive_indexer.scan_file(str(path), force=True)
+    try:
+        with archive_indexer.extracted_archive(str(path), temp_root=str(path.parent / "temp")) as root:
+            names = sorted(os.listdir(root))
+    except archive_indexer.ArchiveExtractionError as exc:
+        assert str(exc) == "The archive is damaged or part of it is missing"
+        assert (listed.entries, listed.error) == ([], str(exc))
+        return None
+    assert (sorted(entry.inner_path for entry in listed.entries), listed.error) == (names, "")
+    return names
+
+
+THREE = [("0.txt", b"0" * 100), ("1.txt", b"1" * 100), ("2.txt", b"2" * 100)]
+THREE_NAMES = ["0.txt", "1.txt", "2.txt"]
+
+
+def test_a_rar_that_is_not_whole_is_refused(isolated_archive_db):
+    pytest.importorskip("rarfile")
+    path = isolated_archive_db / "a.rar"
+    _write_rar(path, *THREE, version=20)  # these had no end block
+    old = path.read_bytes()
+    assert _names_in(path) == THREE_NAMES
+    _write_rar(path, *THREE)
+    data = path.read_bytes()
+    assert _names_in(path) == THREE_NAMES
+    last = data.index(b"2.txt") - 32
+    for broken in (data.replace(b"1.txt", b"X.txt"), data[:last], data[:last + 20], data[:-20], data[:7], old[:-20]):
+        path.write_bytes(broken)
+        assert _names_in(path) is None, len(broken)
+
+
+def test_a_rar_with_locked_names_is_not_an_empty_one(tmp_path):
+    pytest.importorskip("rarfile")
+    path = tmp_path / "locked.rar"
+    head = struct.pack("<BHH", 0x73, 0x80, 13) + bytes(6)
+    path.write_bytes(b"Rar!\x1a\x07\x00" + struct.pack("<H", zlib.crc32(head) & 0xFFFF) + head + b"x" * 100)
+    _refused(path, "locked with a password")
+
+
+@pytest.mark.parametrize("kind", ["tar", "tar.gz", "tar.bz2", "tar.xz"])
+def test_a_tar_that_is_not_whole_is_refused(isolated_archive_db, kind):
+    path = isolated_archive_db / f"a.{kind}"
+    whole = io.BytesIO()
+    with tarfile.open(fileobj=whole, mode="w") as archive:
+        for name, data in THREE:
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    pack = {"tar": bytes, "tar.gz": gzip.compress, "tar.bz2": bz2.compress, "tar.xz": lzma.compress}[kind]
+    data = whole.getvalue()
+    end = 3 * 1024  # some programs write one empty block here, or none
+    for content in (data, data[:end], data[:end + 512]):
+        path.write_bytes(pack(content))
+        assert _names_in(path) == THREE_NAMES
+    for content in (data.replace(b"1.txt", b"X.txt"), data[:1024] + bytes(512) + data[1536:], data[:1024 + 100],
+                    data[:end - 500]):
+        path.write_bytes(pack(content))
+        assert _names_in(path) is None
+    if kind != "tar":
+        path.write_bytes(pack(data)[:-5])
+        assert _names_in(path) is None
+    if kind == "tar.gz":  # its checksum doesn't match what's in it
+        path.write_bytes(pack(data)[:-8] + b"\x00\x00\x00\x00" + pack(data)[-4:])
+        assert _names_in(path) is None
+
+
+def test_a_zip_that_is_cut_off_is_not_taken_for_one_inside_it(isolated_archive_db):
+    inner, path = isolated_archive_db / "inner.zip", isolated_archive_db / "a.zip"
+    _write_zip(inner, {"inner.txt": b"inner"})
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in [("0.txt", b"0"), ("1.zip", inner.read_bytes()), ("2.txt", b"2" * 100)]:
+            archive.writestr(name, data)
+    data = path.read_bytes()
+    for whole in (data, b"MZ" + bytes(500) + data):  # a program that unpacks itself has the ZIP at its end
+        path.write_bytes(whole)
+        assert _names_in(path) == ["0.txt", "1.zip", "2.txt"]
+    last = data.index(b"2.txt") - 30
+    for cut in (last, last + 60):
+        path.write_bytes(data[:cut])
+        assert _names_in(path) is None
+
+
+def test_listing_a_tar_stops_at_the_limits(isolated_archive_db, monkeypatch):
+    monkeypatch.setattr(archive_indexer, "_DEFAULT_MAX_FILES", 5)
+    monkeypatch.setattr(archive_indexer, "_DEFAULT_MAX_TOTAL_SIZE", 100_000)
+    path = isolated_archive_db / "a.tar"
+    for sizes, after, limit in [([200_000], 0, "100,000-byte"), ([0] * 6, 0, "5-file"), ([1], 200_000, "100,000-byte")]:
+        whole = io.BytesIO()
+        with tarfile.open(fileobj=whole, mode="w") as archive:
+            for number, size in enumerate(sizes):
+                member = tarfile.TarInfo(f"{number}.txt")
+                member.size = size
+                archive.addfile(member, io.BytesIO(bytes(size)))
+        data = whole.getvalue() + bytes(after)
+        path.write_bytes(gzip.compress(data))
+        result = archive_indexer.scan_file(str(path))
+        assert result.entries == [] and f"{limit} safety limit" in result.error
+        path.write_bytes(data)  # not compressed, it can't hold more than its own size
+        assert len(archive_indexer.scan_file(str(path)).entries) == len(sizes)
 
 
 def _refused(path, match, **limits):

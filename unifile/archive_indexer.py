@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import lzma
 import os
 import re
 import shutil
@@ -31,6 +32,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -58,12 +60,27 @@ _TAR_NOTES = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE, tarfile
 _TAR_NOTE_LIMIT = 1024 * 1024
 
 
+_NOT_WHOLE = "The archive is damaged or part of it is missing"
+
+
 class ArchiveExtractionError(RuntimeError):
     """Raised when an archive cannot be extracted safely."""
 
 
 class _TarInfo(tarfile.TarInfo):
-    """Refuses a long name or note of many megabytes, because tarfile reads each one into memory whole."""
+    """Refuses a long name or note of many megabytes, because tarfile reads each one into memory whole.
+
+    A damaged header is refused as well. To tarfile it's the end of the archive.
+    """
+
+    @classmethod
+    def fromtarfile(cls, archive):
+        try:
+            return super().fromtarfile(archive)
+        except (tarfile.InvalidHeaderError, tarfile.TruncatedHeaderError) as exc:
+            if archive.offset == 0:  # it isn't a tar, or it's a compressed one
+                raise
+            raise ArchiveExtractionError(_NOT_WHOLE) from exc
 
     @classmethod
     def frombuf(cls, buf, encoding, errors):
@@ -215,11 +232,68 @@ def _zip_member_is_link(info) -> bool:
     return stat.S_ISLNK(mode)
 
 
-def _extract_zip(path: str, root: str, *, max_files: int,
-                 max_total_size: int) -> None:
+@contextlib.contextmanager
+def _open_zip(path: str):
+    """Open a ZIP that's whole. In one that was cut off, zipfile can find a ZIP that was packed inside."""
     import zipfile
 
-    with zipfile.ZipFile(path, "r") as archive:
+    with zipfile.ZipFile(path, "r") as archive, open(path, "rb") as handle:
+        if handle.read(4) == b"PK\x03\x04" and all(info.header_offset for info in archive.infolist()):
+            raise ArchiveExtractionError(_NOT_WHOLE)
+        yield archive
+
+
+def _open_tar(path: str) -> tarfile.TarFile:
+    try:
+        return tarfile.open(path, "r:*", tarinfo=_TarInfo)
+    except tarfile.ReadError as exc:
+        raise ArchiveExtractionError(_NOT_WHOLE) from exc
+
+
+def _tar_members(archive: tarfile.TarFile, max_total_size: int):
+    """Yield the members one by one. After the last one, a tar that's whole has nothing but zeros."""
+    rest = 0
+    try:
+        yield from archive
+        while block := archive.fileobj.read(1 << 20):
+            rest += len(block)
+            _validate_limits(0, rest, max_files=0, max_total_size=max_total_size)
+            if block.strip(b"\0"):
+                raise ArchiveExtractionError(_NOT_WHOLE)
+    except (tarfile.ReadError, EOFError, OSError, lzma.LZMAError, zlib.error) as exc:
+        if isinstance(exc, OSError) and exc.errno:
+            raise
+        raise ArchiveExtractionError(_NOT_WHOLE) from exc
+
+
+@contextlib.contextmanager
+def _open_rar(path: str):
+    """Open a RAR that's whole. On its own, rarfile lists what comes before the damage."""
+    try:
+        import rarfile
+    except ImportError as exc:
+        raise ArchiveExtractionError("Reading RAR files needs the rarfile package") from exc
+    blocks = []
+    try:
+        archive = rarfile.RarFile(path, "r", errors="strict", info_callback=blocks.append)
+    except rarfile.BadRarFile as exc:
+        raise ArchiveExtractionError(_NOT_WHOLE) from exc
+    with archive:
+        members = archive.infolist()
+        if not members and archive.needs_password():
+            raise ArchiveExtractionError("The names of its files are locked with a password")
+        last = blocks[-1] if blocks else None
+        # Archives from before RAR 2.9 have no end block.
+        if last is None or last.type != rarfile.RAR_BLOCK_ENDARC and (
+                not members or max(info.extract_version for info in members) >= 29
+                or last.data_offset + last.add_size > os.path.getsize(last.volume_file)):
+            raise ArchiveExtractionError(_NOT_WHOLE)
+        yield archive
+
+
+def _extract_zip(path: str, root: str, *, max_files: int,
+                 max_total_size: int) -> None:
+    with _open_zip(path) as archive:
         contents = _Contents(root, max_files, max_total_size)
         destinations = [(info, contents.add(info.filename, info.file_size, is_folder=info.is_dir(),
                                             is_link=_zip_member_is_link(info))) for info in archive.infolist()]
@@ -234,11 +308,12 @@ def _extract_zip(path: str, root: str, *, max_files: int,
 
 def _extract_tar(path: str, root: str, *, max_files: int,
                  max_total_size: int) -> None:
-    with tarfile.open(path, "r:*", tarinfo=_TarInfo) as archive:
+    with _open_tar(path) as archive:
         contents = _Contents(root, max_files, max_total_size)
         # One at a time: listing them all would unpack a small archive that holds terabytes of nothing.
         destinations = [(member, contents.add(member.name, member.size, is_folder=member.isdir(),
-                                              is_link=not (member.isdir() or member.isfile()))) for member in archive]
+                                              is_link=not (member.isdir() or member.isfile())))
+                        for member in _tar_members(archive, max_total_size)]
         for member, destination in destinations:
             if destination is None:
                 continue
@@ -268,13 +343,7 @@ def _validate_optional_archive_members(path: str, root: str, *, max_files: int,
                 contents.add(info.filename, info.uncompressed, is_folder=info.is_directory,
                              is_link=info.is_symlink or info.is_junction or info.is_socket)
         return
-    try:
-        import rarfile
-    except ImportError as exc:
-        raise ArchiveExtractionError(
-            "RAR extraction requires the optional rarfile dependency"
-        ) from exc
-    with rarfile.RarFile(path, "r") as archive:
+    with _open_rar(path) as archive:
         for info in archive.infolist():
             contents.add(info.filename, info.file_size, is_folder=info.is_dir(),
                          is_link=not (info.is_dir() or info.is_file()))
@@ -583,9 +652,8 @@ def _db() -> sqlite3.Connection:
 # ── Archive readers ───────────────────────────────────────────────────────────
 
 def _read_zip(path: str) -> list[ArchiveEntry]:
-    import zipfile
     entries = []
-    with zipfile.ZipFile(path, "r") as zf:
+    with _open_zip(path) as zf:
         for info in zf.infolist():
             entries.append(ArchiveEntry(
                 archive_path=path,
@@ -616,12 +684,8 @@ def _read_7z(path: str) -> list[ArchiveEntry]:
 
 
 def _read_rar(path: str) -> list[ArchiveEntry]:
-    try:
-        import rarfile
-    except ImportError as exc:
-        raise ArchiveExtractionError("Reading RAR files needs the rarfile package") from exc
     entries = []
-    with rarfile.RarFile(path, "r") as rf:
+    with _open_rar(path) as rf:
         for info in rf.infolist():
             entries.append(ArchiveEntry(
                 archive_path=path,
@@ -630,15 +694,20 @@ def _read_rar(path: str) -> list[ArchiveEntry]:
                 size=info.file_size,
                 is_dir=info.is_dir(),
             ))
-        if not entries and rf.needs_password():
-            raise ArchiveExtractionError("The names of its files are locked with a password")
     return entries
 
 
 def _read_tar(path: str) -> list[ArchiveEntry]:
     entries = []
-    with tarfile.open(path, "r:*", tarinfo=_TarInfo) as tf:
-        for member in tf:
+    # A compressed tar has to be unpacked to list it. One that isn't can't hold more than its own size.
+    packed = os.path.getsize(path)
+    max_files = max(_DEFAULT_MAX_FILES, packed // tarfile.BLOCKSIZE)
+    max_total_size = max(_DEFAULT_MAX_TOTAL_SIZE, packed)
+    total_size = 0
+    with _open_tar(path) as tf:
+        for member in _tar_members(tf, max_total_size):
+            total_size += member.size
+            _validate_limits(len(entries) + 1, total_size, max_files=max_files, max_total_size=max_total_size)
             entries.append(ArchiveEntry(
                 archive_path=path,
                 inner_path=member.name,

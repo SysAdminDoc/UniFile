@@ -21,7 +21,7 @@ All notable changes to UniFile will be documented in this file.
 - Folder Rules waits for a drive that isn't connected. The files stay where they are, Activity says which drive they're waiting for, and they're sorted once it's back.
 - A watched folder asks first when a run would change more than 25 files. The plan waits under Activity until you choose Run or Skip. You can change the number or turn it off.
 - Lists and folders with a name that any folder rule can use. Change one and every rule follows. You can also replace a folder in all rules at once, see which rules it affects first, and undo it.
-- Folder rules can use the date, total and vendor on a receipt or an invoice. If a date or total could be read two ways, the file stays put and you're told why.
+- Folder rules can use the date, total and vendor on a receipt or an invoice. If a date or total could be read two ways, or the answer could be in a part of the document that wasn't read, the file stays put and you're told why.
 - Folder rules read the text in photos and scanned PDFs, right on your computer. Windows does the reading with the languages you've added in its settings, and RapidOCR does it on Linux and macOS. A file whose text can't be read stays put and you're told why.
 - Each folder rule can set how many pages of a document it reads. The live list shows the text it found and whether it came from a scan.
 - Folder rules can compress a file to a ZIP or extract an archive. Neither replaces a file, both can be undone, and the original stays unless the rule recycles it. Files from a downloaded archive keep Windows' warning.
@@ -129,7 +129,10 @@ All notable changes to UniFile will be documented in this file.
 - Cleanup leaves a file alone that changed since the scan.
 - `unifile watch` stops sorting when another drive takes the place of the one you're watching, and says so. Giving a folder a capital letter doesn't make the files in it new.
 - A folder with an installed app in it is no longer moved because there's a project file next to the app.
-- A damaged RAR, 7z or tar file was indexed as if it were empty or complete. The archive index shows an error for it now and tries again next time.
+- A small compressed tar file that unpacks to a huge size no longer holds up a scan.
+- Text files saved as UTF-16 or UTF-32 are read correctly. They used to come out as gibberish.
+- File Info works in the file organizer and opens with the selected file.
+- A damaged or cut-off archive was indexed as if it were empty or complete. The archive index shows an error for it now and tries again next time.
 
 ## [v9.3.34] - Roadmap Drain
 

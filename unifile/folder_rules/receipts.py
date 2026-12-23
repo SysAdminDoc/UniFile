@@ -101,6 +101,12 @@ _MONEY = re.compile(
     r"(\d{1,3}(?:[.,']\d{3})+(?:[.,]\d\d)?|\d{1,3}(?: \d{3})+(?:,\d\d|(?=\s?" + _CURRENCY + r"))|\d+(?:[.,]\d{1,2})?)"
     r"(?:[.,]-{1,2})?(?![.,']?\d)\s?(" + _CURRENCY + r"?)(?!\s?%|\w\w)")
 
+_CENTS = re.compile(r"[.,]\d\d$")
+# What comes after a number that's only the start of an amount: "$45 .99", "$4S.99", "45€99",
+# then "$45*99", "$1 ,234" and "$45.9 9".
+_MORE_CENTS = re.compile(r"[oilsbz]?(?:\s?[.,][\doilsbz]{2}|[.,]\s\d\d|€\d\d)(?!\w|[-/.,:]\s?\d)")
+_MORE = re.compile(_MORE_CENTS.pattern + r"|[a-z]|[^\w\s]?\d|\s?[.,]?\s?\d{3}(?!\d)| \d\d\s*$|(?<=[.,]\d) \d(?!\w)|,$")
+
 _GRAND_TOTAL = re.compile(
     r"\b(?:grand total|(?:invoice|order|purchase|bill) total|total (?:amount|price|cost|charged?|ttc|general|(?:de )?factura"
     r"|da fatura)|montant (?:total|ttc)|gesamt(?:betrag|summe|preis)|end(?:betrag|summe)|rechnungsbetrag"
@@ -183,6 +189,7 @@ class _Day:
     text: str
     readings: list[date]
     day_first: bool | None = None  # known when only one of the two numbers can be a month
+    torn: bool = False
     rank: int = 0
 
 
@@ -210,15 +217,17 @@ def read_receipt(text: str, *, cut_off: bool = False) -> Receipt:
     """Read a document. *cut_off* means *text* isn't all of it."""
     originals = [line.strip() for line in text.splitlines()]
     lines = [_Line(_fold(line)) for line in originals if line]
-    if not lines:
+    if not lines and not cut_off:
         return Receipt()
     for number, line in enumerate(lines):
         line.days = _find_days(line.text, number)
         line.money = _find_money(line.text)
-    amount = _amount(lines)
-    if cut_off and (amount.value is not None or amount.problem):
+    amount, day = _amount(lines), _date(lines, text)
+    if cut_off:
         amount = Found(problem="The document is too long to read to the end, so its total isn't certain.")
-    return Receipt(_date(lines, text), amount, _vendor(originals, amount.value is not None))
+        if day == Found():
+            day = Found(problem="The document is too long to read to the end, so its date isn't certain.")
+    return Receipt(day, amount, _vendor(originals, amount.value is not None))
 
 
 def _label_above(lines: list[_Line], number: int, known: Callable[[str], Any], has: Callable[[_Line], bool]) -> str | None:
@@ -248,10 +257,20 @@ def _label_above(lines: list[_Line], number: int, known: Callable[[str], Any], h
 
 
 # Date -------------------------------------------------------------------------
+def _torn(text: str, match: re.Match, second: int = 1) -> bool:
+    """Return whether a date may be part of a longer one, as in "1 4 May 2026", "1 1/05/2026" and "05/14/20 26"."""
+    more = re.search(r"(?<![\w.,/:-])[1-3]\W$", text[:match.start()])
+    if more and len(match[1]) == 1:
+        first = int(more[0][0] + match[1])
+        if first <= 31 and min(first, second) <= 12:
+            return True
+    return match[match.lastindex] in ("19", "20") and re.match(r"\W\d\d" + _END, text[match.end():]) is not None
+
+
 def _find_days(text: str, line: int) -> list[_Day]:
     found: list[_Day] = []
 
-    def add(match: re.Match, *readings: tuple[str, int, int], day_first: bool | None = None) -> None:
+    def add(match: re.Match, *readings: tuple[str, int, int], day_first: bool | None = None, torn: bool = False) -> None:
         days = []
         for year, month, day in readings:
             try:
@@ -263,15 +282,16 @@ def _find_days(text: str, line: int) -> list[_Day]:
                 days.append(value)
         days = list(dict.fromkeys(days))
         if days and not any(match.start() < other.end and other.start < match.end() for other in found):
-            found.append(_Day(line, match.start(), match.end(), match.group().strip(" .,"), days, day_first))
+            found.append(_Day(line, match.start(), match.end(), match.group().strip(" .,"), days, day_first, torn))
 
     for match in _YMD.finditer(text):
-        add(match, (match[1], int(match[3]), int(match[4])))
+        add(match, (match[1], int(match[3]), int(match[4])),
+            torn=match[4] in ("1", "2", "3") and re.match(r"\W\d" + _END, text[match.end():]) is not None)
     for match in _DAY_MONTH.finditer(text):
         if len(match[3]) == 2 and match[2] in _MONTHS_OR_WORDS and (
                 _COUNTED.search(text, 0, match.start()) or _COUNTS.match(text, match.end())):
             continue
-        add(match, (match[3], _MONTHS[match[2]], int(match[1])))
+        add(match, (match[3], _MONTHS[match[2]], int(match[1])), torn=_torn(text, match))
     for match in _MONTH_DAY.finditer(text):
         add(match, (match[3].strip("'"), _MONTHS[match[1]], int(match[2])))
     for match in _NUMERIC.finditer(text):
@@ -282,7 +302,7 @@ def _find_days(text: str, line: int) -> list[_Day]:
         if len(year) == 2 and this_year - 3 <= first <= this_year:
             readings.append((f"20{first}", second, int(year)))  # 26/03/17 can start with the year
             shown = None
-        add(match, *readings, day_first=shown)
+        add(match, *readings, day_first=shown, torn=_torn(text, match, second))
     return sorted(found, key=lambda day: day.start)
 
 
@@ -352,7 +372,8 @@ def _date(lines: list[_Line], text: str) -> Found:
     day_first = _day_first(days, text)
     for day in days:
         if day_first or day_first is None and "." in day.text:
-            day.readings = day.readings[:1]
+            if day.readings[0].year == day.readings[-1].year:  # otherwise it can also start with the year
+                day.readings = day.readings[:1]
         elif day_first is False and "." not in day.text:  # Americans who write dots could mean either
             day.readings = day.readings[-1:]
     usable = [day for day in days if day.rank != -1]
@@ -363,6 +384,9 @@ def _date(lines: list[_Line], text: str) -> Found:
     chosen = [day for day in usable if (day.rank or 4) == best or best >= 4 and day.rank == -2]
     if any(day.rank == -2 for day in chosen):
         return Found(problem="The document has more than one kind of date, and it isn't clear which is which.")
+    torn = next((day.text for day in chosen if day.torn), None)
+    if torn:
+        return Found(problem=f"The date {torn} may be part of a longer one.")
     known = {day.readings[0] for day in chosen if len(day.readings) == 1}
     if not known:
         first = chosen[0]
@@ -392,9 +416,8 @@ def _number(text: str) -> Decimal:
 
 def _split_number(text: str, match: re.Match) -> bool:
     """Return whether an amount may be part of a longer one, as in "1 234.56", "1, 234.56" and "45 99"."""
-    digits = match[4]
-    more_before = re.match(r"\d{3}(?!\d)", digits) and re.search(r"(?<![\d.,])\d{1,3}[.,']? $", text[:match.start(4)])
-    more_behind = digits.isdigit() and re.match(r" \d\d\s*$", text[match.end():])
+    more_before = re.search(r"(?<![\d.,/:-])\d{1,3}[.,']? $", text[:match.start(4)])
+    more_behind = not _CENTS.search(match[4]) and _MORE.match(text, match.end(5) if match[5] else match.end(4))
     return bool(more_before or more_behind)
 
 
@@ -405,11 +428,13 @@ def _find_money(text: str) -> list[tuple[int, int, Decimal, bool]]:
     for match in _MONEY.finditer(text):
         minus, before, minus_too, digits, after = match.groups()
         marked = bool(before or after)
-        if not marked and not re.search(r"[.,]\d\d$", digits) or re.match(r"0[.,]\d{3}", digits):
+        if not marked and not _CENTS.search(digits) and not _MORE_CENTS.match(text, match.end(4)) \
+                or re.match(r"0[.,]\d{3}", digits):
             continue
         value = _number(digits)
         behind = text[match.end():]
-        if minus or minus_too or text[:match.start()].endswith("(") and behind.startswith(")") or re.match(r"-(?!\d)", behind):
+        if minus or minus_too or text[:match.start()].endswith("(") and behind.startswith(")") \
+                or re.match(r"-(?!\d)", behind) and not re.match(r"\s- *\w", text[match.end() - 1:]):  # "$45 - paid"
             value = -value
         if _split_number(text, match):
             found.append((match.start(), match.start(), value + 1000, marked))  # two readings, so it's never certain
@@ -481,6 +506,9 @@ def _amount(lines: list[_Line]) -> Found:
     if by_label.get("pay"):  # "Balance due 0.00" is on every receipt that's been paid
         by_label["pay"] = [value for value in by_label["pay"] if value] or by_label["pay"]
     label = next((label for label in ("grand", "total", "pay") if label in by_label), None)
+    if label == "grand":  # an "order total" can come before the tax
+        largest = max(map(abs, by_label["grand"]))
+        by_label["grand"] += [value for value in by_label.get("total", []) if abs(value) > largest]
     unsure = set(by_label.get("unsure", []))
     if label is None and not alone:
         return Found()

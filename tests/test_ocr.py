@@ -363,6 +363,25 @@ def test_a_receipt_photo_gives_its_date_amount_and_vendor(scans, box):
     assert "could be" in next(item.message for item in plan.files if item.path.endswith("IMG_2.jpg"))
 
 
+def test_rules_read_a_large_picture_on_a_page_with_text(scans, box):
+    receipt = Image.open(scans.make("receipt.png", "TOTAL 33.75"))
+    for name, text, cover in (("report.pdf", "Expense report for May", 0.45), ("stamped.pdf", "CONFIDENTIAL\n" * 20, 0.7),
+                              ("logo.pdf", "Expense report for May", 0.25)):
+        (box.inbox / name).write_bytes(make_pdf(text))
+        add_picture(box.inbox / name, receipt, cover=cover, above=0.3)
+    box.run(rule([("content", "contains", "expense report"), ("content", "contains", "33.75")], move("Reports")),
+            rule([("content", "not_contains", "33.75")], move("No total")))
+    assert box.tree() == ["No total/logo.pdf", "Reports/report.pdf", "stamped.pdf"]
+
+
+def test_a_scan_with_the_text_a_scanner_added_is_not_read_again(scans, box):
+    path = box.inbox / "scan.pdf"
+    path.write_bytes(make_pdf("Invoice 12 from the oak tool shop\n" * 9).replace(b"50 750 Td", b"3 Tr 9 750 Td"))
+    add_picture(path, Image.open(scans.make("page.png", "lnvoice 1Z")))
+    box.run(rule([("content", "contains", "invoice 12")], move("Bills")))
+    assert box.tree() == ["Bills/scan.pdf"] and scans.read_pages == []
+
+
 @pytest.mark.parametrize("extra", [
     {"conditions": [("name", "contains", "bill")]},
     {"conditions": [("content", "contains", "invoice"), ("name", "contains", "bill")]},
