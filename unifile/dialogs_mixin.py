@@ -12,6 +12,9 @@ inside the methods preserves the fast-start behavior.
 """
 import os
 
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+
+from unifile import settings_file
 from unifile.config import protection_is_damaged
 from unifile.dialogs import (
     BatchMetadataEditorDialog,
@@ -33,6 +36,11 @@ from unifile.voice import (
     matches_voice_selector,
     provider_voice_classifier,
 )
+
+
+class _Messenger(QObject):
+    """Brings a message from any thread to the window's own."""
+    text = pyqtSignal(str)
 
 
 class DialogsMixin:
@@ -182,8 +190,8 @@ class DialogsMixin:
         from unifile.categories import save_custom_categories
         dlg = CustomCategoriesDialog(self)
         if dlg.exec():
-            save_custom_categories(dlg.get_categories())
-            self._log(f"Custom categories saved ({len(dlg.get_categories())} categories)")
+            if save_custom_categories(dlg.get_categories()):
+                self._log(f"Custom categories saved ({len(dlg.get_categories())} categories)")
 
     def _open_ollama_settings(self):
         dlg = OllamaSettingsDialog(self)
@@ -383,6 +391,34 @@ class DialogsMixin:
                        "Add them again in Settings > Protected Paths.")
             self._log(problem)
             self._show_scan_toast(problem, duration_ms=15000)
+
+    def watch_settings_files(self):
+        """Tell the user from now on when a settings file was damaged or couldn't be saved."""
+        self._settings_news = []
+        self._settings_timer = QTimer(self)
+        self._settings_timer.setSingleShot(True)
+        self._settings_timer.timeout.connect(self._show_settings_news)
+        messenger = _Messenger(self)
+        messenger.text.connect(self._hear_settings_news)
+
+        def tell(text):
+            try:
+                messenger.text.emit(text)
+            except RuntimeError:  # the window is gone
+                stop()
+        stop = settings_file.listen(tell)
+
+    def _hear_settings_news(self, text):
+        self._log(text)
+        self._settings_news.append(text)
+        self._settings_timer.start(300)  # after a power cut there may be several
+
+    def _show_settings_news(self):
+        news, self._settings_news = self._settings_news, []
+        if protection_is_damaged():  # that one matters more, and says so itself
+            return
+        more = f" {len(news) - 1} more in the log." if len(news) > 1 else ""
+        self._show_scan_toast(news[0] + more, duration_ms=15000)
 
     def _open_sort_rules(self):
         """Open the CSV sort rules editor."""

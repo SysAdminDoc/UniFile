@@ -21,6 +21,7 @@ from unifile.plugin_manifest import (
     read_manifest,
     resolve_entrypoint,
 )
+from unifile.settings_file import read_settings, remove_settings
 
 _MANIFEST_HIGH_RISK_HOOKS = frozenset(("post_move", "post_scan"))
 _MANIFEST_HOOK_CAPABILITIES = {
@@ -204,25 +205,19 @@ class ProfileManager:
             return []
 
     @staticmethod
-    def save(name: str, config: dict):
+    def save(name: str, config: dict) -> bool:
         """Save a profile to disk."""
-        path = os.path.join(_PROFILES_DIR, f"{_safe_name(name)}.json")
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=2)
+        return save_json_safe(os.path.join(_PROFILES_DIR, f"{_safe_name(name)}.json"), config)
 
     @staticmethod
     def load(name: str) -> dict:
         """Load a profile from disk."""
-        path = os.path.join(_PROFILES_DIR, f"{_safe_name(name)}.json")
-        with open(path, encoding='utf-8') as f:
-            return json.load(f)
+        return read_settings(os.path.join(_PROFILES_DIR, f"{_safe_name(name)}.json"))
 
     @staticmethod
     def delete(name: str):
         """Delete a profile."""
-        path = os.path.join(_PROFILES_DIR, f"{_safe_name(name)}.json")
-        if os.path.exists(path):
-            os.remove(path)
+        remove_settings(os.path.join(_PROFILES_DIR, f"{_safe_name(name)}.json"))
 
 
 
@@ -268,16 +263,12 @@ class CategoryPresetManager:
     }
 
     @staticmethod
-    def save(name, categories):
-        path = os.path.join(_PRESETS_DIR, f"{_safe_name(name)}.json")
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(categories, f, indent=2)
+    def save(name, categories) -> bool:
+        return save_json_safe(os.path.join(_PRESETS_DIR, f"{_safe_name(name)}.json"), categories)
 
     @staticmethod
     def load(name) -> list:
-        path = os.path.join(_PRESETS_DIR, f"{_safe_name(name)}.json")
-        with open(path, encoding='utf-8') as f:
-            return json.load(f)
+        return read_settings(os.path.join(_PRESETS_DIR, f"{_safe_name(name)}.json"))
 
     @staticmethod
     def list_presets() -> list:
@@ -288,9 +279,7 @@ class CategoryPresetManager:
 
     @staticmethod
     def delete(name):
-        path = os.path.join(_PRESETS_DIR, f"{_safe_name(name)}.json")
-        if os.path.exists(path):
-            os.remove(path)
+        remove_settings(os.path.join(_PRESETS_DIR, f"{_safe_name(name)}.json"))
 
     @staticmethod
     def builtin_presets() -> dict:

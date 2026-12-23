@@ -57,6 +57,9 @@ All notable changes to UniFile will be documented in this file.
 - Names with `<` or `&` in them no longer break the exported HTML report.
 - Protected folders with letters like `ë`, `Ł` or `写` in their name stay protected after a restart.
 - If your list of protected folders is ever damaged, UniFile tells you and moves nothing until you've saved a new one. The damaged file is kept next to it as `protected_paths.json.bad`.
+- Settings survive a power cut or a full disk. Categories, rules, profiles, corrections, watch jobs, server users and everything else you've set up are saved in one step with a spare copy beside them. If a file is ever damaged, UniFile loads the spare copy, tells you what it restored and keeps the damaged file with `.bad` at the end of its name.
+- UniFile no longer says a profile or preset was saved when the save failed.
+- Scheduled scans can use a named time zone like `America/New_York` on Windows. It used to be refused unless another program had installed the time zone data.
 - Saving tags or a rating to an `.xmp` file keeps the color label and capture date that Lightroom wrote there. The old category goes away when you pick another one.
 - An `.xmp` file that's damaged is left as it is. Saving tags used to replace it, along with everything another app had put in it.
 - Tags saved after a scan go along when the file is moved. They used to stay behind in the old folder.

@@ -11,12 +11,11 @@ from __future__ import annotations
 import csv
 import json
 import os
-import tempfile
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 
-from unifile.config import _APP_DATA_DIR
+from unifile.config import _APP_DATA_DIR, load_json_safe, save_json_safe
 
 _SEARCHES_FILE = os.path.join(_APP_DATA_DIR, 'saved_searches.json')
 
@@ -40,31 +39,11 @@ class SavedSearch:
 # ── Persistence ───────────────────────────────────────────────────────────────
 
 def _read() -> list[dict]:
-    try:
-        with open(_SEARCHES_FILE, encoding='utf-8') as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except (OSError, ValueError):
-        return []
+    return load_json_safe(_SEARCHES_FILE, [], expected_type=list)
 
 
 def _write(searches: list[SavedSearch]) -> None:
-    try:
-        os.makedirs(_APP_DATA_DIR, exist_ok=True)
-        fd, temp_path = tempfile.mkstemp(
-            prefix='.saved-searches-', suffix='.tmp', dir=_APP_DATA_DIR)
-        os.close(fd)
-        try:
-            with open(temp_path, 'w', encoding='utf-8') as f:
-                json.dump([asdict(s) for s in searches], f, indent=2)
-            os.replace(temp_path, _SEARCHES_FILE)
-        finally:
-            try:
-                os.remove(temp_path)
-            except FileNotFoundError:
-                pass
-    except OSError:
-        pass
+    save_json_safe(_SEARCHES_FILE, [asdict(s) for s in searches])
 
 
 def load_saved_searches() -> list[SavedSearch]:

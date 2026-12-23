@@ -1,9 +1,8 @@
 """UniFile — Scan Profiles: switchable behavior sets for different organizing scenarios."""
-import json
 import os
 
 from unifile.confidence import ConfidenceTiers, normalize_confidence_tiers
-from unifile.config import _APP_DATA_DIR
+from unifile.config import _APP_DATA_DIR, load_json_safe, save_json_safe
 
 _PROFILES_FILE = os.path.join(_APP_DATA_DIR, 'active_profile.json')
 
@@ -431,20 +430,28 @@ def get_active_profile() -> dict:
     return BUILTIN_PROFILES.get(_active_profile_name, BUILTIN_PROFILES["Design Assets"])
 
 
+def _read_profile_file() -> dict:
+    return load_json_safe(_PROFILES_FILE, {}, expected_type=dict)
+
+
+def _save_for_profile(key: str, name: str, value) -> bool:
+    """Save one choice for one scan profile and keep all the others."""
+    data = _read_profile_file()
+    if not isinstance(data.get(key), dict):
+        data[key] = {}
+    data[key][name] = value
+    return save_json_safe(_PROFILES_FILE, data)
+
+
 def get_archive_mode(profile_name: str | None = None) -> str:
     """Return the persisted archive workflow for a scan profile."""
     name = profile_name or _active_profile_name
     profile = BUILTIN_PROFILES.get(name, BUILTIN_PROFILES["Design Assets"])
     default = profile.get("archive_mode", ARCHIVE_MODE_INDEX)
-    try:
-        with open(_PROFILES_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        modes = data.get("archive_modes", {})
-        mode = modes.get(name)
-        if mode in ARCHIVE_MODE_LABELS:
-            return mode
-    except (FileNotFoundError, OSError, json.JSONDecodeError, AttributeError):
-        pass
+    modes = _read_profile_file().get("archive_modes")
+    mode = modes.get(name) if isinstance(modes, dict) else None
+    if mode in ARCHIVE_MODE_LABELS:
+        return mode
     return default if default in ARCHIVE_MODE_LABELS else ARCHIVE_MODE_INDEX
 
 
@@ -452,27 +459,7 @@ def set_archive_mode(mode: str, profile_name: str | None = None) -> bool:
     """Persist the archive workflow choice for one scan profile."""
     if mode not in ARCHIVE_MODE_LABELS:
         return False
-    name = profile_name or _active_profile_name
-    try:
-        data = {}
-        try:
-            with open(_PROFILES_FILE, encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    data = loaded
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
-            pass
-        modes = data.setdefault("archive_modes", {})
-        if not isinstance(modes, dict):
-            modes = {}
-            data["archive_modes"] = modes
-        modes[name] = mode
-        os.makedirs(os.path.dirname(_PROFILES_FILE), exist_ok=True)
-        with open(_PROFILES_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        return True
-    except OSError:
-        return False
+    return _save_for_profile("archive_modes", profile_name or _active_profile_name, mode)
 
 
 def get_confidence_tiers(profile_name: str | None = None) -> ConfidenceTiers:
@@ -480,41 +467,16 @@ def get_confidence_tiers(profile_name: str | None = None) -> ConfidenceTiers:
     name = profile_name or _active_profile_name
     profile = BUILTIN_PROFILES.get(name, BUILTIN_PROFILES["Design Assets"])
     default = normalize_confidence_tiers(profile.get("confidence_tiers"))
-    try:
-        with open(_PROFILES_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        overrides = data.get("confidence_tiers", {})
-        if isinstance(overrides, dict) and name in overrides:
-            return normalize_confidence_tiers(overrides[name])
-    except (FileNotFoundError, OSError, json.JSONDecodeError, AttributeError):
-        pass
+    overrides = _read_profile_file().get("confidence_tiers")
+    if isinstance(overrides, dict) and name in overrides:
+        return normalize_confidence_tiers(overrides[name])
     return default
 
 
 def set_confidence_tiers(tiers: ConfidenceTiers | dict, profile_name: str | None = None) -> bool:
     """Persist a confidence policy override for one built-in scan profile."""
-    name = profile_name or _active_profile_name
     normalized = normalize_confidence_tiers(tiers.as_dict() if isinstance(tiers, ConfidenceTiers) else tiers)
-    try:
-        data = {}
-        try:
-            with open(_PROFILES_FILE, encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    data = loaded
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
-            pass
-        overrides = data.setdefault("confidence_tiers", {})
-        if not isinstance(overrides, dict):
-            overrides = {}
-            data["confidence_tiers"] = overrides
-        overrides[name] = normalized.as_dict()
-        os.makedirs(os.path.dirname(_PROFILES_FILE), exist_ok=True)
-        with open(_PROFILES_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        return True
-    except OSError:
-        return False
+    return _save_for_profile("confidence_tiers", profile_name or _active_profile_name, normalized.as_dict())
 
 
 def set_active_profile(name: str):
@@ -586,33 +548,14 @@ def get_llm_system_prompt_prefix(profile_name: str = None) -> str:
 def _load_active_profile():
     """Load the last-used profile from disk."""
     global _active_profile_name
-    try:
-        with open(_PROFILES_FILE, encoding='utf-8') as f:
-            data = json.load(f)
-        name = data.get('active_profile', 'Design Assets')
-        if name in BUILTIN_PROFILES:
-            _active_profile_name = name
-    except (OSError, ValueError):
-        pass
+    name = _read_profile_file().get('active_profile')
+    if isinstance(name, str) and name in BUILTIN_PROFILES:
+        _active_profile_name = name
 
 
 def _save_active_profile(name: str):
     """Persist the active profile choice."""
-    try:
-        data = {}
-        try:
-            with open(_PROFILES_FILE, encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    data = loaded
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
-            pass
-        data['active_profile'] = name
-        os.makedirs(os.path.dirname(_PROFILES_FILE), exist_ok=True)
-        with open(_PROFILES_FILE, 'w', encoding='utf-8') as f:
-            json.dump(data, f)
-    except OSError:
-        pass
+    save_json_safe(_PROFILES_FILE, {**_read_profile_file(), 'active_profile': name})
 
 
 # Auto-load on import

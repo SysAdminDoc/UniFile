@@ -11,15 +11,15 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import threading
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from unifile.config import _APP_DATA_DIR, is_protected, load_json_safe, save_json_safe
+from unifile.config import _APP_DATA_DIR, is_protected, save_json_safe
 from unifile.ocr import MAX_PAGES, PAGES
+from unifile.settings_file import read_settings, write_json
 
 FORMAT_VERSION = 1
 RULES_FILE = os.path.join(_APP_DATA_DIR, "folder_rules.json")
@@ -291,7 +291,7 @@ class RuleStore:
         self._turn = threading.RLock()  # the window saves while the watcher reads
 
     def _read(self) -> dict[str, Any] | None:
-        """Return the file's content, or None when it's missing or damaged.
+        """Return the file's content, or None when it's missing, or damaged with no good copy.
 
         Windows refuses to open a file in the moment another program replaces it, so
         a refusal is tried again for a second. After that it's an error: "no rules"
@@ -299,9 +299,9 @@ class RuleStore:
         """
         for attempt in range(FILE_TRIES):
             try:
-                with self._turn, open(self.path, encoding="utf-8") as handle:
-                    data = json.load(handle)
-                return data if isinstance(data, dict) else None
+                with self._turn:
+                    return read_settings(self.path, lambda data: isinstance(data, dict), tries=1,
+                                         aside=f".unreadable-{int(time.time())}")
             except (FileNotFoundError, ValueError):
                 return None
             except OSError:
@@ -325,23 +325,17 @@ class RuleStore:
     def save(self, document: dict[str, Any]) -> bool:
         # A file that can't be read is kept aside rather than overwritten.
         try:
-            if os.path.exists(self.path) and self._read() is None:
-                shutil.copy2(self.path, f"{self.path}.unreadable-{int(time.time())}")
+            self._read()
         except OSError:
             return False
-        content = normalize_document(document)
-        for _ in range(FILE_TRIES):  # replacing the file fails while something else reads it
-            with self._turn:
-                if save_json_safe(self.path, content):
-                    return True
-            time.sleep(FILE_WAIT)
-        return False
+        with self._turn:
+            return save_json_safe(self.path, normalize_document(document))
 
 
 def export_sets(path: str, sets: list[dict[str, Any]], tags: list[dict[str, str]],
                 shared: dict[str, Any] | None = None) -> bool:
     shared = shared or {}
-    return save_json_safe(path, {
+    return write_json(path, {
         "kind": EXPORT_KIND, "version": FORMAT_VERSION,
         "sets": [normalize_set(item) for item in sets], "tags": copy.deepcopy(tags),
         "lists": copy.deepcopy(shared.get("lists", [])), "folders": copy.deepcopy(shared.get("folders", [])),
@@ -354,8 +348,12 @@ def read_export(path: str) -> tuple[dict[str, Any], list[str]]:
     Watching is switched off, and rules that run a program are switched off too,
     because the file may have come from somebody else.
     """
-    data = load_json_safe(path, None, expected_type=dict)
-    if data is None or data.get("kind") != EXPORT_KIND:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict) or data.get("kind") != EXPORT_KIND:
         raise ValueError("This isn't a UniFile folder rules file.")
     if data.get("version", 1) > FORMAT_VERSION:
         raise ValueError("This file was made by a newer version of UniFile.")

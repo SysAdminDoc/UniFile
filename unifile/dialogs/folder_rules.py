@@ -70,6 +70,7 @@ from unifile.folder_rules.shared import (
 from unifile.folder_rules.tokens import Expander, Uncertain
 from unifile.ocr import FileText
 from unifile.plain_text import QLabel, plain
+from unifile.settings_file import remove_settings
 
 TEST_LIMIT = 300
 TEXT_SHOWN = 5000
@@ -1390,9 +1391,7 @@ class FolderRulesDialog(QDialog):
 
     def _forget_draft(self) -> None:
         try:
-            os.remove(self._draft_file)
-        except FileNotFoundError:
-            pass
+            remove_settings(self._draft_file)
         except OSError as exc:
             self.say(f"The old draft couldn't be removed: {exc}")
 

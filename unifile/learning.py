@@ -1,5 +1,4 @@
 """UniFile -- Adaptive Learning engine for classification improvements."""
-import json
 import os
 import re
 import threading
@@ -8,7 +7,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, TypedDict
 
-from unifile.config import _APP_DATA_DIR
+from unifile.config import _APP_DATA_DIR, load_json_safe, save_json_safe
 
 _LEARNING_DB = os.path.join(_APP_DATA_DIR, 'learning_patterns.json')
 
@@ -55,11 +54,8 @@ class PatternLearner:
 
     def _load(self) -> None:
         """Load learned patterns from disk."""
-        if not os.path.isfile(_LEARNING_DB):
-            return
+        data: dict[str, Any] = load_json_safe(_LEARNING_DB, {}, expected_type=dict)
         try:
-            with open(_LEARNING_DB, encoding='utf-8') as f:
-                data: dict[str, Any] = json.load(f)
             self._ext_patterns = defaultdict(Counter, {
                 k: Counter(v) for k, v in data.get('ext', {}).items()
             })
@@ -73,7 +69,7 @@ class PatternLearner:
                 k: Counter(v) for k, v in data.get('sizes', {}).items()
             })
             self._total_corrections = int(data.get('total', 0))
-        except (json.JSONDecodeError, OSError):
+        except (AttributeError, TypeError, ValueError):  # a value of the wrong kind
             pass
 
     def _save(self) -> None:
@@ -86,42 +82,39 @@ class PatternLearner:
             'total': self._total_corrections,
             'updated': datetime.now().isoformat(),
         }
-        try:
-            with open(_LEARNING_DB, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=2)
-        except OSError:
-            pass
+        save_json_safe(_LEARNING_DB, data)
 
     def record_correction(self, filename: str, filepath: str, category: str,
                           old_category: str = "") -> None:
         """Record a user correction to strengthen patterns."""
-        with self._lock:
-            self._total_corrections += 1
+        self.record_batch_corrections([{'filename': filename, 'filepath': filepath, 'category': category}])
 
-            # Extension pattern
-            ext = os.path.splitext(filename)[1].lower()
-            if ext:
-                self._ext_patterns[ext][category] += 1
+    def _learn(self, filename: str, filepath: str, category: str) -> None:
+        """Count one correction. The caller holds the lock and saves."""
+        self._total_corrections += 1
 
-            # Token patterns (words from filename)
-            tokens = re.findall(r'[a-zA-Z]{3,}', os.path.splitext(filename)[0].lower())
-            for tok in tokens:
-                self._token_patterns[tok][category] += 1
+        # Extension pattern
+        ext = os.path.splitext(filename)[1].lower()
+        if ext:
+            self._ext_patterns[ext][category] += 1
 
-            # Folder structure pattern (parent folder name)
-            parent = os.path.basename(os.path.dirname(filepath)).lower()
-            if parent and parent not in ('.', ''):
-                self._folder_patterns[parent][category] += 1
+        # Token patterns (words from filename)
+        tokens = re.findall(r'[a-zA-Z]{3,}', os.path.splitext(filename)[0].lower())
+        for tok in tokens:
+            self._token_patterns[tok][category] += 1
 
-            # Size range pattern
-            try:
-                size = os.path.getsize(filepath)
-                size_bucket = self._size_bucket(size)
-                self._size_patterns[size_bucket][category] += 1
-            except OSError:
-                pass
+        # Folder structure pattern (parent folder name)
+        parent = os.path.basename(os.path.dirname(filepath)).lower()
+        if parent and parent not in ('.', ''):
+            self._folder_patterns[parent][category] += 1
 
-            self._save()
+        # Size range pattern
+        try:
+            size = os.path.getsize(filepath)
+            size_bucket = self._size_bucket(size)
+            self._size_patterns[size_bucket][category] += 1
+        except OSError:
+            pass
 
     def record_batch_corrections(
         self, corrections: list[Mapping[str, str]]
@@ -130,10 +123,10 @@ class PatternLearner:
 
         Each dict: {'filename': str, 'filepath': str, 'category': str}
         """
-        for c in corrections:
-            self.record_correction(
-                c['filename'], c['filepath'], c['category'],
-                c.get('old_category', ''))
+        with self._lock:
+            for c in corrections:
+                self._learn(c['filename'], c['filepath'], c['category'])
+            self._save()
 
     @staticmethod
     def _size_bucket(size: int) -> str:

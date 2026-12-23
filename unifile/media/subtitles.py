@@ -21,7 +21,6 @@ from threading import Lock
 from typing import Any
 
 from unifile import __version__
-from unifile.config import save_json_safe
 from unifile.media.providers import (
     ProviderAuthError,
     ProviderError,
@@ -31,6 +30,7 @@ from unifile.media.providers import (
     _set_provider_error,
     get_media_api_key,
 )
+from unifile.settings_file import write_json
 
 OPEN_SUBTITLES_BASE = "https://api.opensubtitles.com/api/v1"
 OPEN_SUBTITLES_USER_AGENT = f"UniFile v{__version__}"
@@ -432,7 +432,7 @@ def write_chapter_sidecar(
         "media_file": path.name,
         "chapters": chapter_list,
     }
-    if not save_json_safe(str(sidecar), payload):
+    if not write_json(str(sidecar), payload):
         raise OSError(f"Could not write chapter sidecar: {sidecar}")
     return str(sidecar)
 

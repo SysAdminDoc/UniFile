@@ -9,8 +9,9 @@ from collections import Counter
 from datetime import datetime, timedelta
 
 from unifile.cloud_storage import is_placeholder_file
-from unifile.config import _APP_DATA_DIR
+from unifile.config import _APP_DATA_DIR, load_json_safe, save_json_safe
 from unifile.library_context import active_library_settings_path
+from unifile.settings_file import write_json
 
 _RULES_FILE = os.path.join(_APP_DATA_DIR, 'rules.json')
 
@@ -154,21 +155,11 @@ class RuleEngine:
 
     @staticmethod
     def load_rules(library_root: str | None = None) -> list:
-        path = _rules_file(library_root)
-        if os.path.isfile(path):
-            try:
-                with open(path, encoding='utf-8') as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return []
+        return load_json_safe(_rules_file(library_root), [], expected_type=list)
 
     @staticmethod
-    def save_rules(rules: list, library_root: str | None = None):
-        path = _rules_file(library_root)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(rules, f, indent=2)
+    def save_rules(rules: list, library_root: str | None = None) -> bool:
+        return save_json_safe(_rules_file(library_root), rules)
 
     @staticmethod
     def _get_field_value(item, field: str, metadata: dict):
@@ -407,8 +398,7 @@ class EventGrouper:
 
     @staticmethod
     def save_cache(data: dict):
-        with open(_EVENT_CACHE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2)
+        write_json(_EVENT_CACHE_FILE, data)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

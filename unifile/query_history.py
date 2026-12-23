@@ -6,20 +6,16 @@ dropdown.
 """
 from __future__ import annotations
 
-import json
 import os
+
+from unifile.settings_file import load_json_safe, remove_settings, save_json_safe
 
 _HISTORY_FILE = os.path.join(os.environ.get("APPDATA", ""), "UniFile", "query_history.json")
 _MAX_HISTORY = 20
 
 
 def load_history() -> list[str]:
-    try:
-        with open(_HISTORY_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        return [str(q) for q in data if q][:_MAX_HISTORY]
-    except Exception:
-        return []
+    return [str(q) for q in load_json_safe(_HISTORY_FILE, [], expected_type=list) if q][:_MAX_HISTORY]
 
 
 def add_to_history(query: str) -> None:
@@ -30,17 +26,8 @@ def add_to_history(query: str) -> None:
     if query in history:
         history.remove(query)
     history.insert(0, query)
-    history = history[:_MAX_HISTORY]
-    os.makedirs(os.path.dirname(_HISTORY_FILE), exist_ok=True)
-    try:
-        with open(_HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(history, f, indent=2)
-    except OSError:
-        pass
+    save_json_safe(_HISTORY_FILE, history[:_MAX_HISTORY])
 
 
 def clear_history() -> None:
-    try:
-        os.remove(_HISTORY_FILE)
-    except FileNotFoundError:
-        pass
+    remove_settings(_HISTORY_FILE)

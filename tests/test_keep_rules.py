@@ -148,15 +148,21 @@ def test_a_scan_knows_resolution_and_bitrate(tmp_path, monkeypatch):
     assert len(found) == 4
 
 
-def test_rules_are_saved_and_a_damaged_file_gives_the_usual_ones(tmp_path):
+def test_rules_are_saved_and_a_damaged_file_gives_the_copy_or_the_usual_ones(tmp_path):
     path = str(tmp_path / "rules.json")
     assert keep_rules.load_rules(path) == keep_rules.normalize([])
     rules = only(rule("path", "longest path"), rule("folder", [at("Photos")]))
     assert keep_rules.save_rules(rules, path)
     assert keep_rules.load_rules(path) == rules
-    for damaged in ("{not json", "[]", json.dumps({"rules": 7})):
+    (tmp_path / "rules.json").write_text(json.dumps({"rules": 7}))
+    assert keep_rules.load_rules(path) == keep_rules.normalize([])
+    for damaged in ("{not json", "[]"):
         (tmp_path / "rules.json").write_text(damaged)
+        assert keep_rules.load_rules(path) == rules  # from the copy the save kept
+        (tmp_path / "rules.json").write_text(damaged)
+        (tmp_path / "rules.json.bak").rename(tmp_path / "copy")
         assert keep_rules.load_rules(path) == keep_rules.normalize([])
+        (tmp_path / "copy").rename(tmp_path / "rules.json.bak")
     odd = [{"kind": "size", "value": "huge"}, {"kind": "size", "value": "smallest"}, {"kind": "magic"}, None,
            {"kind": "folder", "value": [" C:\\x ", 3, ""]}, {"kind": "format", "value": [".JPG", "jpg"]}]
     (tmp_path / "rules.json").write_text(json.dumps({"version": 1, "rules": odd}))

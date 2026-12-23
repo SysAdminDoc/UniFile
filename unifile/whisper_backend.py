@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from unifile.config import _APP_DATA_DIR
+from unifile.settings_file import write_json
 
 _TRANSCRIPTION_CACHE_DIR = os.path.join(_APP_DATA_DIR, 'transcriptions')
 os.makedirs(_TRANSCRIPTION_CACHE_DIR, exist_ok=True)
@@ -43,7 +44,7 @@ def _get_cached_transcription(filepath: str) -> str | None:
             with open(cache_file, encoding='utf-8') as f:
                 data = json.load(f)
             return data.get('text', '')
-        except (json.JSONDecodeError, OSError):
+        except (OSError, ValueError, AttributeError):
             pass
     return None
 
@@ -53,16 +54,12 @@ def _save_transcription(filepath: str, text: str, language: str = "",
     """Save transcription to cache."""
     cache_key = _file_hash(filepath)
     cache_file = os.path.join(_TRANSCRIPTION_CACHE_DIR, f"{cache_key}.json")
-    try:
-        with open(cache_file, 'w', encoding='utf-8') as f:
-            json.dump({
-                'file': os.path.basename(filepath),
-                'text': text,
-                'language': language,
-                'duration': duration,
-            }, f, indent=2)
-    except OSError:
-        pass
+    write_json(cache_file, {
+        'file': os.path.basename(filepath),
+        'text': text,
+        'language': language,
+        'duration': duration,
+    })
 
 
 def is_audio_file(filepath: str) -> bool:

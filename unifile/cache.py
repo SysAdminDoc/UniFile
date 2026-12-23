@@ -14,6 +14,8 @@ from unifile.config import (
     _CSV_LOG_FILE,
     _UNDO_LOG_FILE,
     _UNDO_STACK_FILE,
+    load_json_safe,
+    save_json_safe,
 )
 from unifile.sqlite_policy import connect_sqlite
 
@@ -101,11 +103,7 @@ def format_few_shot_prompt(limit: int = 10) -> str:
 
 def load_corrections():
     """Load user corrections: {folder_name_pattern: category}"""
-    try:
-        with open(_CORRECTIONS_FILE, encoding='utf-8') as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+    return load_json_safe(_CORRECTIONS_FILE, {}, expected_type=dict)
 
 # In-memory corrections cache for scan performance (avoids re-reading JSON per folder)
 _corrections_cache = None
@@ -129,7 +127,6 @@ def save_correction(folder_name, category):
     if key:
         corrections[key] = category
     corrections[folder_name.lower()] = category
-    from unifile.config import save_json_safe
     save_json_safe(_CORRECTIONS_FILE, corrections)
     _invalidate_corrections_cache()
 
@@ -309,8 +306,8 @@ def import_rules_bundle(filepath):
     if 'custom_categories' in bundle:
         save_custom_categories(bundle['custom_categories'])
     if 'corrections' in bundle:
-        with open(_CORRECTIONS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(bundle['corrections'], f, indent=2)
+        save_json_safe(_CORRECTIONS_FILE, bundle['corrections'])
+        _invalidate_corrections_cache()
     for example in bundle.get('few_shot_examples', []):
         if isinstance(example, dict):
             save_few_shot_example(
@@ -705,21 +702,14 @@ def _load_undo_stack() -> list:
             if old_ops:
                 batch = {'timestamp': datetime.now().isoformat(), 'ops': old_ops,
                          'count': len(old_ops)}
-                with open(_UNDO_STACK_FILE, 'w', encoding='utf-8') as f:
-                    json.dump([batch], f, indent=2)
+                if not save_json_safe(_UNDO_STACK_FILE, [batch]):
+                    return [batch]
             os.remove(_UNDO_LOG_FILE)
         except Exception:
             pass
-    if os.path.exists(_UNDO_STACK_FILE):
-        try:
-            with open(_UNDO_STACK_FILE, encoding='utf-8') as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return []
+    return load_json_safe(_UNDO_STACK_FILE, [], expected_type=list)
 
 def _save_undo_stack(stack: list):
-    from unifile.config import save_json_safe
     save_json_safe(_UNDO_STACK_FILE, stack)
 
 def save_undo_log(operations, **meta):

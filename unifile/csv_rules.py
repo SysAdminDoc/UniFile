@@ -10,10 +10,12 @@ Set the UNIFILE_RULES_CSV environment variable to a semicolon-separated list
 of additional CSV paths to layer on top of the primary rules file.
 """
 import csv
+import io
 import os
 import re
 
 from unifile.config import _APP_DATA_DIR
+from unifile.settings_file import read_settings, save_settings
 
 _RULES_FILE = os.path.join(_APP_DATA_DIR, 'sort_rules.csv')
 _rules_cache: list | None = None  # [(compiled_regex, category, raw_pattern), ...]
@@ -40,27 +42,38 @@ def load_rules(extra_paths: list | None = None) -> list:
             continue
         seen.add(path)
         try:
-            with open(path, encoding='utf-8', newline='') as f:
-                for row in csv.reader(f):
-                    if not row:
-                        continue
-                    cell = row[0].strip()
-                    if not cell or cell.startswith('#'):
-                        continue
-                    if len(row) < 2:
-                        continue
-                    category = cell
-                    pattern = row[1].strip()
-                    if not pattern:
-                        continue
-                    try:
-                        compiled = re.compile(pattern, re.IGNORECASE)
-                        rules.append((compiled, category, pattern))
-                    except re.error:
-                        pass
-        except (OSError, UnicodeDecodeError):
+            if path == _RULES_FILE:
+                text = read_settings(path, parse=_text, leave=True)
+            else:
+                with open(path, 'rb') as f:
+                    text = _text(f.read())
+            for row in csv.reader(io.StringIO(text, newline='')):
+                if not row:
+                    continue
+                cell = row[0].strip()
+                if not cell or cell.startswith('#'):
+                    continue
+                if len(row) < 2:
+                    continue
+                category = cell
+                pattern = row[1].strip()
+                if not pattern:
+                    continue
+                try:
+                    compiled = re.compile(pattern, re.IGNORECASE)
+                    rules.append((compiled, category, pattern))
+                except re.error:
+                    pass
+        except (OSError, ValueError, csv.Error):
             pass
     return rules
+
+
+def _text(raw: bytes) -> str:
+    """Return the CSV text. A file cut short by a crash is empty or full of zeros."""
+    if not raw or b'\0' in raw:
+        raise ValueError("not a CSV file")
+    return raw.decode('utf-8-sig')
 
 
 def preload_csv_rules() -> None:
@@ -114,18 +127,20 @@ def save_rules(rules_list: list) -> None:
     """Save list of (category, pattern) tuples to the primary rules CSV.
 
     rules_list: list of (category, pattern) tuples — comment rows are ignored.
+    Raises OSError when they can't be saved.
     """
-    os.makedirs(os.path.dirname(_RULES_FILE), exist_ok=True)
-    with open(_RULES_FILE, 'w', encoding='utf-8', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow(['# category', '# regex_pattern'])
-        writer.writerow(['# Example: Fonts & Typography', r'\bfont(s)?\b'])
-        writer.writerow(['# Example: Stock Music & Audio', r'(?:music|audio|sound|sfx)\b'])
-        for category, pattern in rules_list:
-            cat_str = str(category).strip()
-            if not cat_str or cat_str.startswith('#'):
-                continue
-            writer.writerow([cat_str, str(pattern).strip()])
+    out = io.StringIO(newline='')
+    writer = csv.writer(out)
+    writer.writerow(['# category', '# regex_pattern'])
+    writer.writerow(['# Example: Fonts & Typography', r'\bfont(s)?\b'])
+    writer.writerow(['# Example: Stock Music & Audio', r'(?:music|audio|sound|sfx)\b'])
+    for category, pattern in rules_list:
+        cat_str = str(category).strip()
+        if not cat_str or cat_str.startswith('#'):
+            continue
+        writer.writerow([cat_str, str(pattern).strip()])
+    if not save_settings(_RULES_FILE, out.getvalue().encode('utf-8'), _text):
+        raise OSError(f"{_RULES_FILE} couldn't be written")
     invalidate_csv_rules_cache()
 
 

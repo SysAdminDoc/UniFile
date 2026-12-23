@@ -186,9 +186,9 @@ def _cmd_scan(args) -> int:
 
     output_path = getattr(args, "output_json", None)
     if output_path:
-        from unifile.config import save_json_safe
+        from unifile.settings_file import write_json
 
-        if not save_json_safe(output_path, result):
+        if not write_json(output_path, result):
             print(f"error: could not write scan plan: {output_path}", file=sys.stderr)
             return 2
 
@@ -249,9 +249,9 @@ def _cmd_watch(args) -> int:
         return 2
 
     if args.output_json:
-        from unifile.config import save_json_safe
+        from unifile.settings_file import write_json
 
-        if not save_json_safe(args.output_json, result):
+        if not write_json(args.output_json, result):
             print(f"error: could not write watch report: {args.output_json}", file=sys.stderr)
             return 2
     if args.json:
@@ -1576,6 +1576,7 @@ def main():
         QTimer.singleShot(800, window.find_unfinished_runs)
     if crashed:
         QTimer.singleShot(600, lambda: crash_log.tell(window, crashed))
+    QTimer.singleShot(850, window.watch_settings_files)
     QTimer.singleShot(900, window.check_protected_paths)
     QTimer.singleShot(1200, window.start_update_check)
 

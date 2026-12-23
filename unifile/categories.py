@@ -1,10 +1,9 @@
 """UniFile — Category definitions, keyword index, and AEP scoring."""
-import json
 import math
 import os
 import re
 
-from unifile.config import _CUSTOM_CATS_FILE
+from unifile.config import _CUSTOM_CATS_FILE, load_json_safe, save_json_safe
 
 
 # Late imports to avoid circular dependency with unifile.naming
@@ -662,21 +661,14 @@ TOPIC_CATEGORIES.update({
 
 def load_custom_categories():
     """Load user-defined categories from JSON file."""
-    if os.path.exists(_CUSTOM_CATS_FILE):
-        try:
-            with open(_CUSTOM_CATS_FILE, encoding='utf-8') as f:
-                data = json.load(f)
-            return [(c['name'], c['keywords']) for c in data]
-        except Exception:
-            pass
-    return []
+    data = load_json_safe(_CUSTOM_CATS_FILE, [], expected_type=list)
+    return [(c['name'], c['keywords']) for c in data if isinstance(c, dict) and 'name' in c and 'keywords' in c]
 
-def save_custom_categories(custom_cats):
+def save_custom_categories(custom_cats) -> bool:
     """Save user-defined categories to JSON file."""
-    data = [{'name': name, 'keywords': kws} for name, kws in custom_cats]
-    with open(_CUSTOM_CATS_FILE, 'w', encoding='utf-8') as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    saved = save_json_safe(_CUSTOM_CATS_FILE, [{'name': name, 'keywords': kws} for name, kws in custom_cats])
     _CategoryIndex.invalidate()  # Rebuild keyword index on next scan
+    return saved
 
 def get_all_categories():
     """Return built-in + custom categories."""

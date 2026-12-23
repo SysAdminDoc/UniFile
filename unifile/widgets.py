@@ -1,5 +1,4 @@
 """UniFile — Custom Qt widgets: charts, flow layout, thumbnails, preview panel."""
-import json
 import os
 import subprocess
 import sys
@@ -43,6 +42,8 @@ from unifile.config import (
     append_watch_event,
     get_active_stylesheet,
     get_active_theme,
+    load_json_safe,
+    save_json_safe,
 )
 from unifile.metadata import ArchivePeeker
 from unifile.plain_text import QLabel, plain
@@ -350,22 +351,11 @@ _WATCH_SETTINGS_FILE = os.path.join(_APP_DATA_DIR, 'watch_settings.json')
 def _load_watch_settings() -> dict:
     defaults = {'enabled': False, 'folders': [], 'delay_seconds': 5,
                 'auto_apply': False, 'minimize_to_tray': True}
-    if os.path.isfile(_WATCH_SETTINGS_FILE):
-        try:
-            with open(_WATCH_SETTINGS_FILE, encoding='utf-8') as f:
-                data = json.load(f)
-            defaults.update(data)
-        except Exception:
-            pass
-    return defaults
+    return {**defaults, **load_json_safe(_WATCH_SETTINGS_FILE, {}, expected_type=dict)}
 
 
-def _save_watch_settings(settings: dict):
-    try:
-        with open(_WATCH_SETTINGS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(settings, f, indent=2)
-    except Exception:
-        pass
+def _save_watch_settings(settings: dict) -> bool:
+    return save_json_safe(_WATCH_SETTINGS_FILE, settings)
 
 
 class WatchSettingsDialog(QDialog):

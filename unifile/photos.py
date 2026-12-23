@@ -2,7 +2,6 @@
 import base64
 import hashlib
 import io
-import json
 import os
 import threading
 from collections.abc import Callable
@@ -52,19 +51,10 @@ _PHOTO_FOLDER_PRESETS = {
 }
 
 def load_photo_settings() -> dict:
-    try:
-        with open(_PHOTO_SETTINGS_FILE, encoding='utf-8') as f:
-            s = json.load(f)
-        return {**_PHOTO_DEFAULTS, **s}
-    except (OSError, ValueError):
-        return dict(_PHOTO_DEFAULTS)
+    return {**_PHOTO_DEFAULTS, **load_json_safe(_PHOTO_SETTINGS_FILE, {}, expected_type=dict)}
 
-def save_photo_settings(settings: dict):
-    try:
-        with open(_PHOTO_SETTINGS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(settings, f, indent=2)
-    except OSError:
-        pass
+def save_photo_settings(settings: dict) -> bool:
+    return save_json_safe(_PHOTO_SETTINGS_FILE, settings)
 
 # ═══ FACE MODELS ═════════════════════════════════════════════════════════════
 # YuNet finds the faces and SFace turns each one into 128 numbers. OpenCV runs both.

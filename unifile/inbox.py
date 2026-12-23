@@ -8,10 +8,9 @@ Config persisted at %APPDATA%\\UniFile\\inbox.json.
 
 from __future__ import annotations
 
-import json
 import os
 
-from unifile.config import _APP_DATA_DIR
+from unifile.config import _APP_DATA_DIR, load_json_safe, save_json_safe
 from unifile.walker import Skipped, Walk
 
 _INBOX_FILE = os.path.join(_APP_DATA_DIR, 'inbox.json')
@@ -20,12 +19,7 @@ _INBOX_FILE = os.path.join(_APP_DATA_DIR, 'inbox.json')
 # ── Config I/O ────────────────────────────────────────────────────────────────
 
 def _read() -> dict:
-    try:
-        with open(_INBOX_FILE, encoding='utf-8') as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return load_json_safe(_INBOX_FILE, {}, expected_type=dict)
 
 
 def load_inbox_config() -> dict:
@@ -36,13 +30,8 @@ def load_inbox_config() -> dict:
     }
 
 
-def save_inbox_config(path: str, enabled: bool = True) -> None:
-    try:
-        os.makedirs(_APP_DATA_DIR, exist_ok=True)
-        with open(_INBOX_FILE, 'w', encoding='utf-8') as f:
-            json.dump({'path': path, 'enabled': enabled}, f, indent=2)
-    except OSError:
-        pass
+def save_inbox_config(path: str, enabled: bool = True) -> bool:
+    return save_json_safe(_INBOX_FILE, {'path': path, 'enabled': enabled})
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

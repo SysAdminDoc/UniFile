@@ -3016,8 +3016,8 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             return
         name = name.strip()
         cfg = self._get_current_profile_config()
-        ProfileManager.save(name, cfg)
-        self._log(f"Profile saved: {name}")
+        if ProfileManager.save(name, cfg):
+            self._log(f"Profile saved: {name}")
         self._refresh_profiles_menu()
 
     def _load_profile_by_name(self, name: str):
@@ -4332,8 +4332,8 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         """Save current categories as a named preset."""
         name, ok = QInputDialog.getText(self, "Save Preset", "Preset name:")
         if ok and name.strip():
-            CategoryPresetManager.save(name.strip(), self._pc_categories)
-            self._log(f"Saved category preset: {name}")
+            if CategoryPresetManager.save(name.strip(), self._pc_categories):
+                self._log(f"Saved category preset: {name}")
             self._refresh_presets_menu()
 
     def _load_category_preset(self, name: str, builtin=False):
@@ -4342,7 +4342,11 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             presets = CategoryPresetManager.builtin_presets()
             categories = presets.get(name)
         else:
-            categories = CategoryPresetManager.load(name)
+            try:
+                categories = CategoryPresetManager.load(name)
+            except (OSError, ValueError) as exc:
+                self._log(f"Error loading preset '{name}': {exc}")
+                return
         if categories:
             self._pc_categories = categories
             self._log(f"Loaded preset: {name} ({len(categories)} categories)")
@@ -4360,8 +4364,8 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                     data = json.load(f)
                 if isinstance(data, list):
                     name = os.path.splitext(os.path.basename(path))[0]
-                    CategoryPresetManager.save(name, data)
-                    self._log(f"Imported preset: {name}")
+                    if CategoryPresetManager.save(name, data):
+                        self._log(f"Imported preset: {name}")
                     self._refresh_presets_menu()
             except Exception as e:
                 self._log(f"Import error: {e}")
@@ -4396,9 +4400,10 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             self._update_dashboard()
             # Record as learning corrections
             try:
-                learner = get_learner()
-                for fname, fpath, old_cat, new_cat in corrections:
-                    learner.record_correction(fname, fpath, new_cat)
+                get_learner().record_batch_corrections([
+                    {'filename': fname, 'filepath': fpath, 'category': new_cat}
+                    for fname, fpath, _old_cat, new_cat in corrections])
+                for fname, _fpath, _old_cat, new_cat in corrections:
                     save_few_shot_example(fname, new_cat)
             except Exception:
                 pass
@@ -4429,8 +4434,8 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         }
         rules = RuleEngine.load_rules()
         rules.append(rule)
-        RuleEngine.save_rules(rules)
-        self._log(f"Created rule from: {it.name}")
+        if RuleEngine.save_rules(rules):
+            self._log(f"Created rule from: {it.name}")
 
     # ═══ SCHEDULED SCANS ═════════════════════════════════════════════════════
     # `_open_schedule_dialog`, `_open_plugin_manager`, `_open_protected_paths`,
@@ -4763,8 +4768,8 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         if imported:
             existing = RuleEngine.load_rules()
             existing.extend(imported)
-            RuleEngine.save_rules(existing)
-            self._log(f"Imported {len(imported)} rule(s) from {os.path.basename(filepath)}")
+            if RuleEngine.save_rules(existing):
+                self._log(f"Imported {len(imported)} rule(s) from {os.path.basename(filepath)}")
         else:
             self._log("No rules imported (file empty or invalid)")
 

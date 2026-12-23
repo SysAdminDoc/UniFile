@@ -1,5 +1,4 @@
 """Scan logic mixin for UniFile main window."""
-import json
 import os
 import re
 import time
@@ -13,7 +12,7 @@ from unifile.cache import compute_file_fingerprint
 from unifile.categories import is_generic_aep
 from unifile.classifier import _SCAN_FILTERS
 from unifile.confidence import AUTO_APPLY, SKIP
-from unifile.config import _LAST_CONFIG_FILE
+from unifile.config import _LAST_CONFIG_FILE, load_json_safe, save_json_safe
 from unifile.duplicates import ConflictResolver
 from unifile.engine import CategoryBalancer, RenameTemplateEngine
 from unifile.files import HAS_CONTENT_DETECTION
@@ -57,19 +56,13 @@ class ScanMixin:
             'archive_mode': self.cmb_archive_mode.currentData()
                 if hasattr(self, 'cmb_archive_mode') else 'index',
         }
-        try:
-            with open(_LAST_CONFIG_FILE, 'w', encoding='utf-8') as f:
-                json.dump(cfg, f, indent=2)
+        if save_json_safe(_LAST_CONFIG_FILE, cfg):
             self.btn_replay.setEnabled(True)
-        except Exception:
-            pass
 
     def _replay_last_config(self):
         """Load last scan config and auto-start scan."""
-        try:
-            with open(_LAST_CONFIG_FILE, encoding='utf-8') as f:
-                cfg = json.load(f)
-        except Exception:
+        cfg = load_json_safe(_LAST_CONFIG_FILE, None, expected_type=dict)
+        if cfg is None:
             self._log("No saved scan config found"); return
         op = cfg.get('mode', 0)
         self.cmb_op.setCurrentIndex(op)

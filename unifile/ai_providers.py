@@ -3,14 +3,13 @@ import base64
 import json
 import logging
 import os
-import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Protocol, runtime_checkable
 from urllib.parse import quote as _url_quote
 
-from unifile.config import _APP_DATA_DIR, save_json_safe
+from unifile.config import _APP_DATA_DIR, load_json_safe, save_json_safe
 from unifile.credentials import (
     delete_credential,
     get_credential,
@@ -18,6 +17,7 @@ from unifile.credentials import (
     set_credential,
 )
 from unifile.network import NetworkError, redact_text, request_json
+from unifile.settings_file import write_json
 
 _log = logging.getLogger(__name__)
 
@@ -157,24 +157,7 @@ def _read_provider_health(path: str) -> dict:
 
 def _write_provider_health(data: dict, path: str) -> bool:
     """Atomically write the local health ledger, best effort."""
-    directory = os.path.dirname(os.path.abspath(path))
-    temp_path = ''
-    try:
-        os.makedirs(directory, exist_ok=True)
-        fd, temp_path = tempfile.mkstemp(prefix='.ai-provider-health-', suffix='.tmp',
-                                         dir=directory)
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2)
-        os.replace(temp_path, path)
-        return True
-    except OSError:
-        return False
-    finally:
-        if temp_path:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
+    return write_json(path, data)
 
 
 def load_provider_health(path: str | None = None) -> dict:
@@ -385,32 +368,22 @@ def load_providers() -> dict:
     available. They are never returned to callers when migration is not
     possible.
     """
-    providers = dict(_DEFAULT_PROVIDERS)
+    providers = {key: dict(value) for key, value in _DEFAULT_PROVIDERS.items()}
     migrated_legacy = False
-    if os.path.isfile(_PROVIDERS_FILE):
-        try:
-            with open(_PROVIDERS_FILE, encoding='utf-8') as f:
-                saved = json.load(f)
-            for key, val in saved.items():
-                if isinstance(val, dict) and val.get('api_key'):
-                    legacy_key = str(val.get('api_key', ''))
-                    if keyring_available() and _save_key_to_keyring(str(key), legacy_key):
-                        migrated_legacy = True
-                    else:
-                        _log.warning(
-                            "Ignoring legacy plaintext AI credential for provider %s; "
-                            "an OS keyring is required.",
-                            key,
-                        )
-                    val = dict(val)
-                    val['api_key'] = ''
-                    migrated_legacy = True
-                if key in providers:
-                    providers[key].update(val)
-                else:
-                    providers[key] = val
-        except (json.JSONDecodeError, OSError):
-            pass
+    for key, val in load_json_safe(_PROVIDERS_FILE, {}, expected_type=dict).items():
+        if not isinstance(val, dict):
+            continue
+        if val.get('api_key'):
+            legacy_key = str(val.get('api_key', ''))
+            if not (keyring_available() and _save_key_to_keyring(str(key), legacy_key)):
+                _log.warning(
+                    "Ignoring legacy plaintext AI credential for provider %s; "
+                    "an OS keyring is required.",
+                    key,
+                )
+            val = {**val, 'api_key': ''}
+            migrated_legacy = True
+        providers.setdefault(key, {}).update(val)
     if migrated_legacy:
         save_json_safe(
             _PROVIDERS_FILE,

@@ -23,7 +23,7 @@ except ImportError:
     _rfuzz = None
 
 from unifile.cloud_storage import is_placeholder_file
-from unifile.config import _APP_DATA_DIR, _PC_SCAN_CACHE_DB
+from unifile.config import _APP_DATA_DIR, _PC_SCAN_CACHE_DB, load_json_safe, save_json_safe
 from unifile.sqlite_policy import connect_sqlite
 
 HAS_CONTENT_DETECTION = HAS_MAGIC or _puremagic is not None
@@ -166,21 +166,12 @@ def default_pc_destination(category_name: str) -> str:
 
 def _load_pc_categories() -> list:
     """Load user-customized PC categories, falling back to defaults."""
-    try:
-        if os.path.exists(_PC_CATEGORIES_DB):
-            with open(_PC_CATEGORIES_DB, encoding='utf-8') as f:
-                cats = json.load(f)
-            if cats and isinstance(cats, list):
-                return cats
-    except Exception:
-        pass
-    return [dict(c) for c in _DEFAULT_PC_CATEGORIES]
+    cats = load_json_safe(_PC_CATEGORIES_DB, [], expected_type=list)
+    return cats or [dict(c) for c in _DEFAULT_PC_CATEGORIES]
 
 
-def _save_pc_categories(cats: list):
-    os.makedirs(os.path.dirname(_PC_CATEGORIES_DB), exist_ok=True)
-    with open(_PC_CATEGORIES_DB, 'w', encoding='utf-8') as f:
-        json.dump(cats, f, indent=2)
+def _save_pc_categories(cats: list) -> bool:
+    return save_json_safe(_PC_CATEGORIES_DB, cats)
 
 
 def _build_ext_map(categories: list) -> dict:

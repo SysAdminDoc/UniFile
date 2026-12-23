@@ -1,6 +1,5 @@
 """UniFile — Configuration, paths, thresholds, themes, and protection."""
 import atexit
-import json
 import os
 import shutil
 import stat
@@ -10,6 +9,7 @@ import weakref
 from datetime import datetime
 
 from unifile.library_context import active_library_settings_path
+from unifile.settings_file import load_json_safe, read_settings, remove_settings, save_json_safe
 
 # ── Connection registry ──────────────────────────────────────────────────────
 # Long-lived SQLite connections scattered across the codebase register
@@ -42,56 +42,6 @@ def _close_all_sqlite_connections() -> None:
 
 atexit.register(_close_all_sqlite_connections)
 
-
-# ── Defensive JSON loaders ────────────────────────────────────────────────────
-# Every settings file in _APP_DATA_DIR is JSON. If a user (or a failing write)
-# corrupts one, the app should fall back to defaults instead of crashing.
-
-def load_json_safe(path: str, default, *, expected_type: type | None = None):
-    """Load `path` as JSON, returning `default` on any failure.
-
-    Args:
-        path:           filesystem path to a JSON file
-        default:        value to return if the file is missing / unreadable /
-                        malformed / doesn't match expected_type
-        expected_type:  if set, the loaded value must be an instance of this
-                        type (e.g. dict, list). Otherwise `default` is returned.
-
-    Never raises. Callers that need to distinguish "missing" from "corrupt"
-    should check `os.path.exists(path)` separately.
-    """
-    if not path or not os.path.exists(path):
-        return default
-    try:
-        with open(path, encoding='utf-8') as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return default
-    if expected_type is not None and not isinstance(data, expected_type):
-        return default
-    return data
-
-
-def save_json_safe(path: str, data, *, indent: int = 2) -> bool:
-    """Write `data` as JSON atomically (via tmp-then-rename). Returns True on
-    success, False on any failure. Creates the parent directory as needed."""
-    if not path:
-        return False
-    try:
-        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=indent, ensure_ascii=False)
-        # os.replace is atomic on POSIX and NTFS
-        os.replace(tmp, path)
-        return True
-    except (OSError, TypeError, ValueError):
-        # Clean up tmp file if it exists
-        try:
-            os.remove(path + '.tmp')
-        except OSError:
-            pass
-        return False
 
 def _runtime_script_dir() -> str:
     """Return the directory next to the launcher, including frozen builds."""
@@ -596,12 +546,10 @@ def load_theme_name() -> str:
     if path != _THEME_SETTINGS_FILE:
         candidates.append(_THEME_SETTINGS_FILE)
     for candidate in candidates:
-        try:
-            with open(candidate, encoding='utf-8') as f:
-                name = json.load(f).get('theme', 'Steam Dark')
+        saved = load_json_safe(candidate, None, expected_type=dict)
+        if saved is not None:
+            name = saved.get('theme', 'Steam Dark')
             break
-        except (OSError, ValueError):
-            continue
     if name is None:
         name = 'Steam Dark'
     _cached_theme_names[path] = name
@@ -638,10 +586,9 @@ def load_font_size() -> int:
     if _cached_font_size is not None:
         return _cached_font_size
     try:
-        with open(_FONT_SIZE_FILE, encoding='utf-8') as f:
-            val = json.load(f).get('font_size', _DEFAULT_FONT_SIZE)
+        val = load_json_safe(_FONT_SIZE_FILE, {}, expected_type=dict).get('font_size', _DEFAULT_FONT_SIZE)
         _cached_font_size = max(8, min(20, int(val)))
-    except (OSError, ValueError):
+    except (TypeError, ValueError):
         _cached_font_size = _DEFAULT_FONT_SIZE
     return _cached_font_size
 
@@ -700,14 +647,11 @@ def load_protected_paths() -> dict:
         return _cached_protected_paths
     saved, damaged = {}, False
     try:
-        with open(_PROTECTED_PATHS_FILE, encoding='utf-8') as f:
-            saved = json.load(f)
+        saved = read_settings(_PROTECTED_PATHS_FILE, _is_protected_list, leave=True, tries=1)
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
         damaged = True
-    if damaged or not _is_protected_list(saved):
-        saved, damaged = {}, True
     _cached_protected_paths = {
         'system': _default_protected_paths(),
         'custom': saved.get('custom', []),
@@ -734,11 +678,6 @@ def save_protected_paths(custom: list, enabled: bool = True, allowed_projects: l
     global _cached_protected_paths
     if allowed_projects is None:
         allowed_projects = load_allowed_projects()
-    if protection_is_damaged():
-        try:
-            shutil.copy2(_PROTECTED_PATHS_FILE, _PROTECTED_PATHS_FILE + '.bad')
-        except OSError:
-            pass
     saved = {'custom': custom, 'enabled': enabled, 'allowed_projects': allowed_projects}
     _cached_protected_paths = {'system': _default_protected_paths(), **saved}
     return save_json_safe(_PROTECTED_PATHS_FILE, saved)
@@ -874,29 +813,18 @@ def append_watch_event(event: dict):
     """Append an event to the watch history log. Each event is a dict with
     keys like: timestamp, folder, action, files, details."""
     event.setdefault('timestamp', datetime.now().isoformat())
-    try:
-        history = load_watch_history()
-    except Exception:
-        history = []
+    history = load_watch_history()
     history.append(event)
     if len(history) > _WATCH_HISTORY_MAX:
         history = history[-_WATCH_HISTORY_MAX:]
-    try:
-        with open(_WATCH_HISTORY_FILE, 'w', encoding='utf-8') as f:
-            json.dump(history, f, indent=1)
-    except OSError:
-        pass
+    save_json_safe(_WATCH_HISTORY_FILE, history, indent=1)
 
 def load_watch_history() -> list:
-    try:
-        with open(_WATCH_HISTORY_FILE, encoding='utf-8') as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return []
+    return load_json_safe(_WATCH_HISTORY_FILE, [], expected_type=list)
 
 def clear_watch_history():
     try:
-        os.remove(_WATCH_HISTORY_FILE)
+        remove_settings(_WATCH_HISTORY_FILE)
     except OSError:
         pass
 _PROFILES_DIR = os.path.join(_APP_DATA_DIR, 'profiles')

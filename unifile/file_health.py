@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from unifile.config import is_protected, load_json_safe, save_json_safe
+from unifile.settings_file import write_json
 from unifile.walker import Skipped, Walk
 
 FILE_HEALTH_SCHEMA_VERSION = 1
@@ -283,7 +284,7 @@ def export_health_log(report: dict[str, Any], output: str | os.PathLike[str], *,
     if selected not in {"json", "csv", "txt", "text"}:
         raise FileHealthError("health log format must be json, csv, or text")
     if selected == "json":
-        if not save_json_safe(str(target), report):
+        if not write_json(str(target), report):
             raise FileHealthError(f"could not export health log: {target}")
     elif selected == "csv":
         try:
