@@ -125,8 +125,10 @@ def _read_recent_text(path: str, max_bytes: int) -> str:
             size = os.path.getsize(path)
             if size > max_bytes:
                 handle.seek(size - max_bytes)
-            data = handle.read(max_bytes)
-        return data.decode("utf-8", errors="replace")
+            text = handle.read(max_bytes).decode("utf-8", errors="replace")
+        if size > max_bytes:  # it can start with half a path, which wouldn't be recognized
+            text = re.split(r'[\r\n\t,;"<>|]', text, maxsplit=1)[-1]
+        return text
     except OSError:
         return ""
 

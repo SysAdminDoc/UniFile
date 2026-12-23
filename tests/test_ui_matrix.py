@@ -433,3 +433,14 @@ def test_the_wheel_does_not_change_a_setting_below_the_pointer(qapp, main_window
     qapp.sendEvent(source, turn)
     assert source.currentIndex() == chosen
     assert not turn.isAccepted()  # so Qt hands it on to the page
+
+
+def test_a_message_shows_without_scrolling_on_every_page(qapp, main_window):
+    toast = main_window.lbl_toast
+    for page in range(main_window._content_stack.count()):
+        main_window._content_stack.setCurrentIndex(page)
+        qapp.processEvents()
+        main_window._show_scan_toast("UniFile stopped in the middle of a run. " * 4)
+        qapp.processEvents()
+        assert toast.visibleRegion().boundingRect() == toast.rect(), page
+        toast.hide()

@@ -1527,8 +1527,8 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         empty_lay.addLayout(_btn_row)
         self.empty_state.show()
 
-        # Scan Summary Toast (overlay banner on table)
-        self.lbl_toast = QLabel("", self.tbl)
+        # Toast, over whatever page is open. The table can be below the edge of a short window.
+        self.lbl_toast = QLabel("", right_panel)
         self.lbl_toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_toast.setWordWrap(True)
         self.lbl_toast.setStyleSheet(
@@ -1878,9 +1878,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             y = max(18, (vp.height() - h) // 2 - 18)
             self.empty_state.setGeometry((vp.width() - max_w) // 2, y, max_w, h)
         if hasattr(self, 'lbl_toast') and self.lbl_toast.isVisible():
-            tw = self.tbl.viewport().width()
-            toast_w = self.lbl_toast.width()
-            self.lbl_toast.move((tw - toast_w) // 2, 12)
+            self._place_toast()
 
         # Backward compat refs (moved to menu bar)
         self.btn_custom_cats = None
@@ -2675,8 +2673,6 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             self.tbl = self._legacy_tbl
         if hasattr(self, 'empty_state'):
             self.empty_state.setParent(self.tbl.viewport())
-        if hasattr(self, 'lbl_toast'):
-            self.lbl_toast.setParent(self.tbl)
         self.tbl.show()
         self.tbl.setRowCount(0)
         self.aep_items.clear(); self.cat_items.clear(); self.file_items.clear()
@@ -2932,20 +2928,23 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self.txt_search.setText(name)
 
     def _show_scan_toast(self, text, duration_ms=6000):
-        """Show a toast banner overlaid on the table and flash the taskbar."""
+        """Show a toast banner at the bottom of the open page and flash the taskbar."""
         self.lbl_toast.setText(text)
-        tw = self.tbl.viewport().width()
-        text_w = self.lbl_toast.fontMetrics().horizontalAdvance(text)
-        toast_w = min(tw - 40, text_w + 60)
-        self.lbl_toast.setFixedSize(toast_w, max(50, self.lbl_toast.heightForWidth(toast_w)))
-        self.lbl_toast.move((tw - toast_w) // 2, 12)
-        self.lbl_toast.raise_()
+        self._place_toast()
         self.lbl_toast.show()
-        self._position_table_overlays()
         # Flash taskbar if the window isn't focused
         if not self.isActiveWindow():
             QApplication.alert(self, 0)
         self._toast_timer.start(duration_ms)
+
+    def _place_toast(self):
+        toast, panel = self.lbl_toast, self.lbl_toast.parentWidget()
+        width = min(panel.width() - 40, toast.fontMetrics().horizontalAdvance(toast.text()) + 60)
+        toast.setFixedSize(width, max(50, toast.heightForWidth(width)))
+        page = self._organizer_scroll
+        bottom = page.mapTo(panel, QPoint(0, page.height())).y() if page.isVisible() else panel.height()
+        toast.move((panel.width() - width) // 2, bottom - toast.height() - 12)
+        toast.raise_()
 
     def _browse_src(self):
         d = QFileDialog.getExistingDirectory(self, "Select Source Folder", self.txt_src.text())

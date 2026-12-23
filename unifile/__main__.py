@@ -880,43 +880,10 @@ def _write_scan_json(window, output_path: str) -> None:
 
 def main():
     """Launch the UniFile application or dispatch a CLI subcommand."""
+    import argparse
+
     from unifile import __version__
     from unifile.config import _APP_DATA_DIR
-
-    _CRASH_LOG = os.path.join(_APP_DATA_DIR, 'crash.log')
-    _CRASH_LOG_MAX = 512 * 1024  # 500 KB
-
-    def _rotate_crash_log():
-        try:
-            if os.path.exists(_CRASH_LOG) and os.path.getsize(_CRASH_LOG) > _CRASH_LOG_MAX:
-                rotated = _CRASH_LOG + '.1'
-                if os.path.exists(rotated):
-                    os.remove(rotated)
-                os.rename(_CRASH_LOG, rotated)
-        except OSError:
-            pass
-
-    def _crash_handler(exc_type, exc_value, exc_tb):
-        import traceback as _tb
-        lines = _tb.format_exception(exc_type, exc_value, exc_tb)
-        crash_text = ''.join(lines)
-        timestamp = datetime.now().isoformat()
-        entry = f"\n{'='*60}\n[{timestamp}] Unhandled {exc_type.__name__}\n{crash_text}"
-        try:
-            _rotate_crash_log()
-            with open(_CRASH_LOG, 'a', encoding='utf-8') as f:
-                f.write(entry)
-        except OSError:
-            pass
-        from PyQt6.QtWidgets import QApplication, QMessageBox
-        qapp = QApplication.instance()
-        if qapp:
-            QMessageBox.critical(None, "UniFile — Crash",
-                f"An unexpected error occurred:\n\n{exc_type.__name__}: {exc_value}\n\n"
-                f"Details saved to:\n{_CRASH_LOG}")
-        sys.__excepthook__(exc_type, exc_value, exc_tb)
-
-    import argparse
 
     parser = argparse.ArgumentParser(
         prog="unifile",
@@ -1555,8 +1522,9 @@ def main():
             print(f"Library restored from {args.zip}")
         sys.exit(0)
 
-    # GUI path — install crash handler before touching Qt.
-    sys.excepthook = _crash_handler
+    # GUI path. Loading Qt can crash too, so this comes first.
+    from unifile import crash_log
+    crashed = crash_log.start(_APP_DATA_DIR)
 
     from PyQt6.QtCore import QTimer
     from PyQt6.QtGui import QIcon
@@ -1567,6 +1535,7 @@ def main():
     from unifile.plugins import ProfileManager
 
     app = QApplication(qt_args)
+    crash_log.watch_qt()
 
     branding_icon = QIcon(str(_branding_icon_path()))
 
@@ -1605,6 +1574,8 @@ def main():
         if not args.dry_run:  # watched folders would start sorting for real
             QTimer.singleShot(500, window.start_folder_rules)
         QTimer.singleShot(800, window.find_unfinished_runs)
+    if crashed:
+        QTimer.singleShot(600, lambda: crash_log.tell(window, crashed))
     QTimer.singleShot(1200, window.start_update_check)
 
     if args.source and os.path.isdir(args.source):
@@ -1682,7 +1653,9 @@ def main():
         except ValueError:
             QTimer.singleShot(1200, app.quit)
 
-    sys.exit(app.exec())
+    code = app.exec()
+    crash_log.stop()
+    sys.exit(code)
 
 
 if __name__ == "__main__":

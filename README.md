@@ -340,7 +340,7 @@ require the dialog's review button.
 - Scans yield between items and pause on battery power by default. Pacing and battery behavior are in Settings → All Settings → System.
 - Every classification is logged to CSV with its time, method and confidence.
 - Results are labeled Auto-apply (90% and up), Suggest (70 to 89%) or Skip (under 70%). Scheduled applies only use the first group. Each profile can have its own limits in Settings → All Settings → Confidence Tiers.
-- Unhandled errors go to a crash log, with a message box to tell you.
+- Errors and crashes go to a crash log on your PC, and UniFile tells you about them.
 - Settings > Tools can export a support ZIP with paths, emails and API keys removed.
 - Local Python plugins are fingerprinted and don't run until you trust them.
 
@@ -349,7 +349,8 @@ require the dialog's review button.
 ```
 unifile/
 ├── __init__.py          # Package version
-├── __main__.py          # Entry point with crash handler
+├── __main__.py          # Entry point
+├── crash_log.py         # Local log of errors and crashes
 ├── bootstrap.py         # Optional dependency probes + explicit opt-in installer
 ├── config.py            # Settings, themes, protected paths
 ├── categories.py        # 384+ category definitions

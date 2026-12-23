@@ -26,6 +26,7 @@ All notable changes to UniFile will be documented in this file.
 - Each folder rule can set how many pages of a document it reads. The live list shows the text it found and whether it came from a scan.
 - Folder rules can compress a file to a ZIP or extract an archive. Neither replaces a file, both can be undone, and the original stays unless the rule recycles it. Files from a downloaded archive keep Windows' warning.
 - `--tray` starts UniFile in the system tray, and Folder Rules has a switch to start it there when you sign in to Windows.
+- When Windows, Qt or a photo library makes UniFile crash, the crash log gets the details and the next start tells you. Export Diagnostics includes them with your folder names taken out. Nothing is sent anywhere.
 
 ### Changed
 - UniFile needs Python 3.11 or newer when you run it from source. The Windows app brings its own.
@@ -43,6 +44,10 @@ All notable changes to UniFile will be documented in this file.
 - The Nexa SDK backend. The package it needs changed and it could no longer load a model. If you had it turned on, UniFile tells you once and uses Ollama.
 
 ### Fixed
+- Messages at the start and after a scan show at the bottom of the page. In a short window they used to appear below the edge, where nobody saw them.
+- The MusicBrainz tagger and Media Lookup share one connection that keeps to MusicBrainz's limit of one request per second. Songs by more than one artist show "Queen & David Bowie" and no longer "QueenDavid Bowie". A lookup that failed says why, where it used to say "No match".
+- An error in a background task could crash UniFile while it was showing the error message.
+- Export Diagnostics could leave part of a folder name in when a log was long.
 - The main window fits a 1280x800 screen. Options, buttons and column titles that were cut off or on top of each other have their own room, and a short window scrolls instead of squeezing the results to a single row.
 - After a scan, a short window moves down to the results by itself. The overview above them is readable again, and every second row is no longer white in the dark themes.
 - "Scan & Categorize" and other names with "&" show it.
