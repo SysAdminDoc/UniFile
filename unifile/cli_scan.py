@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
 from datetime import datetime
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from unifile import companions as belonging
 from unifile.action_plan import action_plan_from_scan_result
 from unifile.config import is_protected
 from unifile.engine import RuleEngine, apply_rule_delta
@@ -80,24 +83,22 @@ def _destination_for_category(
     return Path(default_pc_destination(_category_folder_name(category))).expanduser()
 
 
-def _collision_safe_path(path: Path, reserved: set[str]) -> Path:
-    """Return a non-overwriting destination and reserve its normalized key."""
-    def key(candidate: Path) -> str:
-        return os.path.normcase(os.path.realpath(str(candidate)))
-
-    candidate = path
-    if not os.path.exists(candidate) and key(candidate) not in reserved:
-        reserved.add(key(candidate))
-        return candidate
-
-    stem = path.stem
-    suffix = path.suffix
-    for number in range(2, 10_001):
-        candidate = path.with_name(f"{stem} ({number}){suffix}")
-        if not os.path.exists(candidate) and key(candidate) not in reserved:
-            reserved.add(key(candidate))
-            return candidate
-    raise OSError(f"could not find a free destination for {path.name}")
+def _collision_safe_moves(
+    src: str, path: Path, companions: Sequence[str], reserved: set[str],
+) -> list[tuple[str, str]]:
+    """Return (from, to) for a file and its companions, all under names that are free, and reserve those."""
+    for number in count(1):
+        target = str(path.with_name(f"{path.stem} ({number}){path.suffix}") if number > 1 else path)
+        moves = [(src, target), *belonging.targets(src, target, companions)]
+        keys = {os.path.normcase(os.path.realpath(new)) for _old, new in moves}
+        if not keys & reserved and not any(os.path.lexists(new) for _old, new in moves):
+            reserved |= keys
+            return moves
+        if number == 1 and belonging.keeps_name(companions):
+            raise OSError("something with that name is already there, and a saved page can't be renamed")
+        if number > 10_000:
+            raise OSError(f"could not find a free destination for {path.name}")
+    raise AssertionError("unreachable")
 
 
 def _walk(source: Path, destination_roots: list[Path]) -> Walk:
@@ -105,7 +106,7 @@ def _walk(source: Path, destination_roots: list[Path]) -> Walk:
     def leave(path: str, _name: str, is_folder: bool) -> str | None:
         return "destination" if is_folder and any(_inside(path, root) for root in destination_roots) else None
 
-    return Walk(source, cloud=True, protected=is_protected, leave=leave)
+    return Walk(source, cloud=True, protected=is_protected, leave=leave, together=lambda _path, _main: True)
 
 
 def _apply_rule_classification(
@@ -149,6 +150,7 @@ def plan_file_action(
     rules: list[dict[str, Any]],
     min_confidence: int,
     reserved: set[str],
+    companions: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Classify one file and build the same safe action used by ``scan``.
 
@@ -168,6 +170,7 @@ def plan_file_action(
     status = "Pending" if eligible else "Skip"
     reason = "" if eligible else "below confidence threshold or unclassified"
     target = ""
+    along: list[tuple[str, str]] = []
     selected = False
     if eligible:
         destination_dir = _destination_for_category(
@@ -187,10 +190,10 @@ def plan_file_action(
             reason = "source is already at the planned destination"
             target = str(target_path)
         else:
-            target = str(_collision_safe_path(target_path, reserved))
+            (_src, target), *along = _collision_safe_moves(str(filepath), target_path, companions, reserved)
             selected = True
 
-    return {
+    item: dict[str, Any] = {
         "name": filepath.name,
         "src": str(filepath),
         "dst": target,
@@ -202,6 +205,19 @@ def plan_file_action(
         "status": status,
         "reason": reason,
     }
+    if companions:
+        item["companions"] = [{"src": src, "dst": dst} for src, dst in along or [(path, "") for path in companions]]
+    return item
+
+
+def move_item(journal: Journal, item: dict[str, Any]) -> None:
+    """Move a planned file with its companions, and note in *item* where they really went."""
+    along = item.get("companions", [])
+    (_src, item["dst"]), *moved = journal.move_set(
+        item["src"], item["dst"], [other["src"] for other in along],
+        category=item["category"], confidence=item["confidence"])
+    if along:
+        item["companions"] = [{"src": src, "dst": dst} for src, dst in moved]
 
 
 def scan_directory(
@@ -259,6 +275,7 @@ def scan_directory(
                 rules=rules,
                 min_confidence=confidence_floor,
                 reserved=reserved,
+                companions=found.companions,
             )
         except (OSError, TypeError, ValueError) as exc:
             errors.append({"src": str(filepath), "error": str(exc)})
@@ -305,10 +322,7 @@ def scan_directory(
                         item["reason"] = "source is protected"
                         continue
                     try:
-                        item["dst"] = journal.move(
-                            item["src"], item["dst"],
-                            category=item["category"], confidence=item["confidence"],
-                        )
+                        move_item(journal, item)
                     except StepError as exc:
                         failed += 1
                         item["status"] = "Error"

@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
-from unifile.folder_rules.facts import KINDS
+from unifile.folder_rules.facts import KINDS, split_name
 from unifile.folder_rules.tokens import Uncertain
 
 if TYPE_CHECKING:
@@ -60,6 +60,7 @@ OPERATORS: dict[str, dict[str, str]] = {
     },
 }
 NO_VALUE = {"always", "empty", "not_empty"}
+_ASKING = {"is", "contains", "starts", "ends", "one_of", "like", "regex"}  # the others only rule something out
 _TEXT_FIELDS = {"content", "doc_date", "amount"}
 _TEXT_TAG = re.compile(r"\{\s*(?:doc_date|amount|vendor)\b", re.IGNORECASE)
 _LISTS = re.compile(r"[,;\n]")
@@ -296,6 +297,23 @@ def rule_matches(rule: dict[str, Any], facts: FileFacts, now: datetime) -> bool:
     if doubts:
         raise doubts[0]
     return True
+
+
+def asks_for(rule: dict[str, Any], name: str, main: str) -> bool:
+    """Whether a rule was written for files like the companion *name* and not for its main file.
+
+    A rule for .srt files is. One for .mkv and .srt files takes both together. Only the conditions
+    about the name count, so no file has to be read.
+    """
+    rows = [row for row in rule["conditions"] if row["field"] in ("filename", "extension")
+            and not condition_problem(row)]
+
+    def fits(row: dict[str, str], filename: str) -> bool:
+        extension = row["field"] == "extension"
+        return _text_matches(split_name(filename)[1] if extension else filename, row["op"], row["value"], extension)
+
+    named = any(row["op"] in _ASKING and fits(row, name) and not fits(row, main) for row in rows)
+    return named and (rule["match"] == "any" or rule["match"] == "all" and all(fits(row, name) for row in rows))
 
 
 def explain(rule: dict[str, Any], facts: FileFacts, now: datetime) -> list[tuple[str, bool | None]]:

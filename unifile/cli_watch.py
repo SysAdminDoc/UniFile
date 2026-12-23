@@ -5,7 +5,7 @@ import os
 import signal
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,6 +18,7 @@ from unifile.cli_scan import (
     _effective_rules,
     _inside,
     _walk,
+    move_item,
     plan_file_action,
 )
 from unifile.config import is_protected
@@ -37,6 +38,16 @@ def _signature(path: Path) -> tuple[int, int]:
 
 def _by_key(files: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
     return {path_key(path): signature for path, signature in files.items()}
+
+
+def _signatures(paths: Iterable[str]) -> dict[str, tuple[int, int] | None]:
+    signatures: dict[str, tuple[int, int] | None] = {}
+    for path in paths:
+        try:
+            signatures[path] = _signature(Path(path))
+        except OSError:
+            signatures[path] = None
+    return signatures
 
 
 class _OtherDrive(OSError):
@@ -95,6 +106,7 @@ class WatchDaemon:
         # Files are told apart by path_key, since a folder can be renamed from "photos" to "Photos".
         self._paths: dict[str, str] = {}  # how each of them is really written
         self._online: set[str] = set()  # only in the cloud right now
+        self._companions: dict[str, tuple[str, ...]] = {}  # what goes where a file goes
         self._once_downloaded: set[str] = set()  # couldn't be sorted without their content, so they get another go
         self._away = ""  # why the folder can't be watched right now
         self._device = os.stat(source_path).st_dev
@@ -112,14 +124,16 @@ class WatchDaemon:
 
     def _snapshot(self) -> dict[str, tuple[int, int]]:
         walk = _walk(self.source_path, self.destination_roots)
-        files, paths, online = {}, {}, set()
+        files, paths, online, along = {}, {}, set(), {}
         for found in walk:
             key = path_key(found.path)
             files[key] = (found.info.st_size, found.info.st_mtime_ns)
             paths[key] = found.path
+            if found.companions:
+                along[key] = found.companions
             if found.cloud:
                 online.add(key)
-        self._left_alone, self._paths, self._online = walk.skipped, paths, online
+        self._left_alone, self._paths, self._online, self._companions = walk.skipped, paths, online, along
         return files
 
     def _check_drive(self) -> None:
@@ -196,6 +210,11 @@ class WatchDaemon:
                 pending["signature"] = file_signature
                 pending["stable_since"] = current_time
 
+        for path, pending in self._pending.items():
+            along = _signatures(self._companions.get(path, ()))
+            if pending.get("companions", {}) != along:  # its subtitles are still being written
+                pending.update(companions=along, stable_since=current_time)
+
         ready = [
             path for path, pending in self._pending.items()
             if current_time - float(pending["stable_since"]) >= self.settle_seconds
@@ -255,6 +274,7 @@ class WatchDaemon:
                 rules=self.rules,
                 min_confidence=self.min_confidence,
                 reserved=set(),
+                companions=self._companions.get(key, ()),
             )
             event["item"] = item
             if not item["selected"]:
@@ -279,8 +299,7 @@ class WatchDaemon:
     def _move(self, item: dict[str, Any]) -> None:
         if is_protected(item["src"]):
             raise StepError("source is protected")
-        item["dst"] = self._journal.move(
-            item["src"], item["dst"], category=item["category"], confidence=item["confidence"])
+        move_item(self._journal, item)
         item["status"] = "Done"
         item["selected"] = False
 

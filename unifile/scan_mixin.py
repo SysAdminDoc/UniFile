@@ -7,6 +7,7 @@ from collections import Counter
 
 from PyQt6.QtCore import QTimer
 
+from unifile import companions
 from unifile.bootstrap import HAS_RAPIDFUZZ
 from unifile.cache import compute_file_fingerprint
 from unifile.categories import is_generic_aep
@@ -718,6 +719,9 @@ class ScanMixin:
         it.dup_detail   = r.get('dup_detail', '')
         it.dup_is_original = r.get('dup_is_original', False)
         it.metadata    = r.get('metadata', {})
+        it.companions  = getattr(self.worker, 'companions', {}).get(it.full_src, ())
+        if it.companions:
+            it.detail += f"\nGoes along: {', '.join(map(os.path.basename, it.companions))}"
         it.vision_description = r.get('vision_description', '')
         it.vision_ocr  = r.get('vision_ocr', '')
         it.selected    = not it.is_duplicate and it.confidence_tier != SKIP
@@ -778,7 +782,7 @@ class ScanMixin:
                 raw_dst = os.path.join(self._pc_dst_for(it.category), it.display_name)
         else:
             raw_dst = os.path.join(self._pc_dst_for(it.category), it.display_name)
-        it.full_dst = self._dedup_file_dst(raw_dst)
+        it.full_dst = self._dedup_file_dst(raw_dst, it)
 
         self.file_items.append(it)
         self._add_files_row(it, len(self.file_items) - 1)
@@ -818,19 +822,26 @@ class ScanMixin:
         )
         return selected
 
-    def _dedup_file_dst(self, dst_path: str) -> str:
+    def _dedup_file_dst(self, dst_path: str, it: FileItem) -> str:
         """Avoid collisions in destination — append (2), (3) etc. as needed."""
-        key = dst_path.lower()
-        if key not in self._files_dest_paths and not os.path.exists(dst_path):
-            self._files_dest_paths[key] = 1
+        if companions.keeps_name(it.companions):
+            it.display_name, it.rename_template, it.rename_source = it.name, '', ''
+            return os.path.join(os.path.dirname(dst_path), it.name)
+
+        def take(path: str) -> bool:
+            wanted = [path, *(new for _old, new in companions.targets(it.full_src, path, it.companions))]
+            if any(new.lower() in self._files_dest_paths or os.path.exists(new) for new in wanted):
+                return False
+            self._files_dest_paths.update(dict.fromkeys((new.lower() for new in wanted), 1))
+            return True
+
+        if take(dst_path):
             return dst_path
         base, ext2 = os.path.splitext(dst_path)
         n = 2
         for _ in range(10000):
             candidate = f"{base} ({n}){ext2}"
-            ckey = candidate.lower()
-            if ckey not in self._files_dest_paths and not os.path.exists(candidate):
-                self._files_dest_paths[ckey] = 1
+            if take(candidate):
                 return candidate
             n += 1
         return f"{base} ({n}){ext2}"  # safety fallback

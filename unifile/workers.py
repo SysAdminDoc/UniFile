@@ -20,6 +20,7 @@ try:
 except ImportError:
     _cv2 = None
 
+from unifile import companions
 from unifile.bootstrap import (
     HAS_CV2,
     HAS_FACE_RECOGNITION,
@@ -1326,6 +1327,7 @@ class ScanFilesWorker(QThread):
         self.force_rescan   = force_rescan
         self.checkpoint_mode = checkpoint_mode
         self._raw_families = {}
+        self.companions     = {}   # path -> what goes where it goes
         self._cancelled     = False
         self._classification_cancel = threading.Event()
 
@@ -1732,16 +1734,21 @@ class ScanFilesWorker(QThread):
         if ignore.has_rules:
             self.log.emit(f"  Loaded .unifile_ignore ({len(ignore.patterns)} patterns)")
         walk = Walk(src, depth=self.scan_depth, cloud=True, ignore=ignore, leave=self._is_junk,
-                    protected=is_protected, cancel=lambda: self._cancelled)
+                    protected=is_protected, cancel=lambda: self._cancelled, together=lambda _path, _main: True)
         folders, cloud_only = [], 0
         try:
             for folder in walk.folders():
                 folders.append(folder)
                 if self.include_files:
-                    listed = [found for found in folder.files if not self.ext_filter
-                              or os.path.splitext(found.name)[1].lower() in self.ext_filter]
-                    result.extend((Path(found.path), False) for found in listed)
-                    cloud_only += sum(found.cloud for found in listed)
+                    for found in folder.files:
+                        if self._wanted(found.path):
+                            result.append((Path(found.path), False))
+                            cloud_only += found.cloud
+                            if found.companions:
+                                self.companions[found.path] = list(found.companions)
+                        else:  # asked for subtitles only, so that's what gets sorted
+                            result.extend((Path(path), False) for path in found.companions
+                                          if self._wanted(path) and os.path.isfile(path))
                 if self.include_folders and not self.ext_filter and folder.depth <= max(0, self.scan_depth - 1):
                     # The walk reports the projects and apps it would have gone into itself.
                     noted = walk.skipped if folder.depth == self.scan_depth else Skipped()
@@ -1759,7 +1766,16 @@ class ScanFilesWorker(QThread):
                 opened.update((Path(folder.path), *Path(folder.path).parents))
         result = [(path, is_folder) for path, is_folder in result if not is_folder or path not in opened]
         collapsed, self._raw_families = collapse_raw_photo_pairs(result)
+        for family in self._raw_families.values():
+            if along := self.companions.pop(str(family.jpeg_path), None):
+                self.companions.setdefault(str(family.raw_path), []).extend(along)
+        if along := sum(map(len, self.companions.values())):
+            self.log.emit(f"  Kept together: {along:,} subtitle{'' if along == 1 else 's'}, "
+                          "sidecars and the like go with their main file")
         return collapsed
+
+    def _wanted(self, path: str) -> bool:
+        return not self.ext_filter or os.path.splitext(path)[1].lower() in self.ext_filter
 
 
 # ── PC File Apply Worker ──────────────────────────────────────────────────────
@@ -1815,23 +1831,24 @@ class ApplyFilesWorker(QThread):
             it.full_dst = os.path.join(parent, rendered)
 
     def _planned_moves(self, it) -> list[tuple[str, str]]:
-        """Return (from, to) for a photo's RAW partner files, named after the main file."""
-        folder, stem = os.path.dirname(it.full_dst), Path(it.full_dst).stem
-        return [(related, os.path.join(folder, f"{stem}{Path(related).suffix}"))
-                for related in self._raw_family_members(it) if os.path.isfile(related)]
+        """Return (from, to) for what goes along with a file, named after it."""
+        return companions.targets(it.full_src, it.full_dst, self._along(it))
+
+    def _along(self, it) -> list[str]:
+        along = (*self._raw_family_members(it), *getattr(it, "companions", ()))
+        return [path for path in along if os.path.lexists(path)]
 
     def _move_item(self, journal, it) -> str:
-        """Move one item and its partner files. Returns where it went."""
+        """Move one item and what goes along with it. Returns where it went."""
         info = {'category': it.category, 'confidence': str(it.confidence)}
         if it.is_folder:
             merged = journal.place_folder(it.full_src, it.full_dst, log=self.log.emit, **info)
             if merged is not None:
                 self.log.emit(f"    Merged: {merged.summary()}")
             return it.full_dst
-        actual_dst = journal.move(it.full_src, it.full_dst, **info)
-        for related, _target in self._planned_moves(it):
-            journal.move(related, f"{os.path.splitext(actual_dst)[0]}{Path(related).suffix}", **info)
-            self.log.emit(f"    Paired photo moved: {Path(related).name}")
+        (_src, actual_dst), *along = journal.move_set(it.full_src, it.full_dst, self._along(it), **info)
+        for path, _target in along:
+            self.log.emit(f"    Moved along: {os.path.basename(path)}")
         return actual_dst
 
     def run(self):
@@ -2000,6 +2017,7 @@ class ScanFilesLLMWorker(QThread):
             self.include_folders, self.include_files,
             ext_filter=self.ext_filter, force_rescan=self.force_rescan,
             checkpoint_mode='rules-fallback')
+        fallback.companions = self.companions
         # Forward cancel state so the user can stop the fallback scan too
         fallback._cancelled = self._cancelled
         self._fallback_worker = fallback  # keep ref for cancel forwarding
@@ -2087,6 +2105,7 @@ class ScanFilesLLMWorker(QThread):
         items = rule_worker._collect(src)
         if not items:
             self.log.emit("No items found."); self.finished.emit(); return
+        self.companions = rule_worker.companions
         raw_families = getattr(rule_worker, "_raw_families", {})
         self._raw_families = raw_families
         paired_raw_count = sum(1 for family in raw_families.values() if family.is_paired)

@@ -318,6 +318,8 @@ class VirtualizedResultsModel(QAbstractTableModel):
         else:
             icon = ""
         name = icon + str(getattr(item, "name", ""))
+        if along := getattr(item, "companions", ()):
+            name += f"  +{len(along)}"
         group = int(getattr(item, "dup_group", 0) or 0)
         if group:
             name += " ⟨G{} {}⟩".format(group, "✓" if getattr(item, "dup_is_original", False) else "✗")

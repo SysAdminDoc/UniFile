@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from unifile.fileops import StepError, path_key
+from unifile.fileops import StepError, is_folder, path_key
 from unifile.journal import Journal
 
 ACTION_PLAN_SCHEMA_VERSION = 1
@@ -355,6 +355,17 @@ def action_plan_from_scan_result(result: dict[str, Any]) -> dict[str, Any]:
             "status": str(item.get("status", "Pending") or "Pending"),
             "metadata": {"size": item.get("size", 0)},
         })
+        for number, other in enumerate(item.get("companions", []), start=1):
+            if other.get("src") and other.get("dst"):
+                actions.append({
+                    **actions[-1],
+                    "id": f"scan-action-{index + 1:05d}-{number}",
+                    "source": other["src"],
+                    "destination": other["dst"],
+                    "reason": f"Goes with {Path(source).name}",
+                    "folder": os.path.isdir(other["src"]),
+                    "metadata": {},
+                })
     explicit_destination = str(result.get("destination", "") or "").strip()
     if explicit_destination:
         destination_roots = [explicit_destination]
@@ -439,9 +450,13 @@ def apply_action_plan(plan: dict[str, Any], *, approved: bool = False,
         source = action["source"]
         if os.path.normcase(os.path.realpath(source)) in source_keys:
             raise ActionPlanError("The approved action selection contains duplicate sources.")
-        if not os.path.isfile(source) or os.path.islink(source):
+        if not (is_folder(source) if action.get("folder") else os.path.isfile(source)) or os.path.islink(source):
             result["errors"].append({"id": action["id"], "error": "source missing or is not a regular file"})
             result["details"].append({"id": action["id"], "status": "error", "reason": "source missing"})
+            continue
+        if action.get("folder") and os.path.lexists(action["destination"]):
+            result["errors"].append({"id": action["id"], "error": "a folder with that name is already there"})
+            result["details"].append({"id": action["id"], "status": "error", "reason": "folder name taken"})
             continue
         source_keys.add(os.path.normcase(os.path.realpath(source)))
     if result["errors"]:

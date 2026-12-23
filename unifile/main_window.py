@@ -71,6 +71,7 @@ from unifile.categories import (
     load_custom_categories,
 )
 from unifile.classifier import _SCAN_FILTERS, tiered_classify
+from unifile.companions import each_file
 from unifile.confidence import ConfidenceTiers, confidence_tier_text, normalize_confidence_tiers
 from unifile.config import (
     _LAST_CONFIG_FILE,
@@ -96,11 +97,12 @@ from unifile.dialogs.common import scrolling
 from unifile.dialogs_mixin import DialogsMixin
 from unifile.duplicates import ConflictResolver
 from unifile.engine import EventGrouper, RenameTemplateEngine, RuleEngine
-from unifile.fileops import StepError
+from unifile.fileops import StepError, path_key
 from unifile.files import _load_pc_categories, _save_pc_categories, default_pc_destination
 from unifile.filter_mixin import FilterMixin
 from unifile.folder_rules_mixin import FolderRulesMixin
 from unifile.i18n import translate
+from unifile.inbox import mark_waiting
 from unifile.journal import Journal
 from unifile.learning import get_learner
 from unifile.library_context import set_active_library_root
@@ -144,6 +146,7 @@ from unifile.update_checker import (
     update_check_disabled,
 )
 from unifile.virtualized_view import VirtualizedResultsView, VirtualizedThumbnailView
+from unifile.walker import companions_in
 from unifile.watch_mixin import WatchMixin
 from unifile.widgets import (
     CategoryBarChart,
@@ -2131,7 +2134,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                 it.rename_source = ''
                 it.display_name = it.name
             raw_dst  = os.path.join(self._pc_dst_for(new_cat), it.display_name)
-            it.full_dst = self._dedup_file_dst(raw_dst)
+            it.full_dst = self._dedup_file_dst(raw_dst, it)
             # Update visual cells using the visual row (not stale tbl_row)
             cat_color = next((c.get('color', '#4ade80') for c in self._pc_categories
                               if c['name'] == new_cat), '#4ade80')
@@ -3542,7 +3545,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                 dup_badge = f" ⟨G{it.dup_group} ✓⟩"
             else:
                 dup_badge = f" ⟨G{it.dup_group} ✗⟩"
-        ni = self._it(icon + it.name + dup_badge)
+        ni = self._it(icon + it.name + (f"  +{len(it.companions)}" if it.companions else "") + dup_badge)
         _rt = get_active_theme()
         ni.setForeground(QColor(_rt['fg']))
         f = ni.font(); f.setBold(True); ni.setFont(f)
@@ -3556,6 +3559,8 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         else:
             # Build rich tooltip: path + vision + metadata
             tip_parts = [it.full_src]
+            if it.companions:
+                tip_parts.append(f"Goes along: {', '.join(map(os.path.basename, it.companions))}")
             if it.vision_description:
                 tip_parts.append("─" * 30)
                 tip_parts.append(f"👁 {it.vision_description}")
@@ -4608,9 +4613,12 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         rows = sorted({index.row() for index in self.tbl_inbox.selectedIndexes()})
         if not rows:
             return
-        inbox_tag = lib.get_tag_by_name('inbox')
         moved = 0
         failed = 0
+        folders = {os.path.dirname(self.tbl_inbox.item(row, 3).text()) for row in rows if self.tbl_inbox.item(row, 3)}
+        together = {main: group for folder in folders for main, group in companions_in(folder).items()}
+        chosen = {path_key(self.tbl_inbox.item(row, 3).text()) for row in rows if self.tbl_inbox.item(row, 3)}
+        going_along = {path_key(path) for main in chosen for path in together.get(main, ())}
         with Journal('inbox', os.path.dirname(self.tbl_inbox.item(rows[0], 3).text())) as journal:
             for row in rows:
                 item = self.tbl_inbox.item(row, 0)
@@ -4619,23 +4627,35 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                     continue
                 entry_id = item.data(Qt.ItemDataRole.UserRole)
                 source = path_item.text()
+                if path_key(source) in going_along:
+                    continue
+                along = together.get(path_key(source), ())
+                entries = {source: entry_id}
+                for path, _same in (pair for companion in along for pair in each_file(companion, companion)):
+                    entry = lib.get_entry_by_path(path)
+                    if entry:
+                        entries[path] = entry.id
                 mark = journal.mark()
                 try:
                     if not os.path.isfile(source):
                         raise StepError("The file isn't there any more.")
-                    target = journal.move(source, os.path.join(destination, os.path.basename(source)), inbox=True)
-                    if not lib.relink_entry(entry_id, target):
+                    # First, since it's written to the sidecars. Undo leaves a file alone that changed after it moved.
+                    mark_waiting(lib, entries.values(), False)
+                    moves = journal.move_set(source, os.path.join(destination, os.path.basename(source)),
+                                             along, inbox=True)
+                    places = dict(pair for move in moves for pair in each_file(*move))
+                    if not all(lib.relink_entry(moved_id, places[path]) for path, moved_id in entries.items()):
                         raise StepError("The library has no entry for it.")
                 except StepError as exc:
                     failed += 1
                     self._log(f"  {os.path.basename(source)}: {exc}")
                     for problem in journal.roll_back(mark):
                         self._log(f"  {problem}")
+                    for path, moved_id in entries.items():
+                        lib.relink_entry(moved_id, path)
+                    mark_waiting(lib, entries.values(), True)
                     continue
-                lib.set_entry_inbox(entry_id, False)
-                if inbox_tag:
-                    lib.remove_tags_from_entry(entry_id, [inbox_tag.id])
-                moved += 1
+                moved += len(entries)
         if journal.ops:
             self.btn_undo.setEnabled(True)
         self._refresh_inbox_panel()

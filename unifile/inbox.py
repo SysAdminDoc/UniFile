@@ -85,6 +85,15 @@ def iter_inbox_files(*, recursive: bool = True, skipped: Skipped | None = None) 
     return sorted(files, key=os.path.normcase)
 
 
+def mark_waiting(library, entry_ids, waiting: bool) -> None:
+    """Put library entries in the inbox or take them out: their state, and the ``inbox`` tag if there is one."""
+    tag = library.get_tag_by_name('inbox')
+    for entry_id in entry_ids:
+        library.set_entry_inbox(entry_id, waiting)
+        if tag:
+            (library.add_tags_to_entry if waiting else library.remove_tags_from_entry)(entry_id, [tag.id])
+
+
 def sync_inbox_library(library) -> int:
     """Add physical inbox files to a TagLibrary and apply ``tag:inbox``.
 

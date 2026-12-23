@@ -30,6 +30,7 @@ All notable changes to UniFile will be documented in this file.
 - Saved Scans opens your last ten duplicate scans again with their ticks. Files that haven't changed since aren't read a second time.
 - Folders that match all the way down show up as one duplicate. Compare with Library lists what a folder has that your library doesn't, what's different and what you already have.
 - With FFmpeg installed, the duplicate finder spots re-encoded and trimmed copies of a video and shows their frames side by side. It never ticks them for you.
+- Subtitles, `.nfo`, `.lrc`, `.xmp` and `.aae` files, the video half of a Live Photo and the picture folder of a saved web page move with their main file. They get its new name, and one undo brings them all back. This works in every sorting mode, Folder Rules, `unifile scan` and `unifile watch`. A subtitle on its own is still sorted by itself, and so is one that a folder rule asks for by its extension.
 - When Windows, Qt or a photo library makes UniFile crash, the crash log gets the details and the next start tells you. Export Diagnostics includes them with your folder names taken out. Nothing is sent anywhere.
 
 ### Changed
@@ -48,6 +49,8 @@ All notable changes to UniFile will be documented in this file.
 - The Nexa SDK backend. The package it needs changed and it could no longer load a model. If you had it turned on, UniFile tells you once and uses Ollama.
 
 ### Fixed
+- A folder rule that copies or zips a file and then recycles it checks that an earlier copy is still there, with the same content, before the original goes.
+- Moving files out of the inbox and undoing it no longer leaves tag files behind.
 - You can stop a duplicate scan at any point and keep what it found. Files another program has locked are listed as unreadable.
 - A video with cover art shows its own size and format, not the picture's.
 - Messages at the start and after a scan show at the bottom of the page. In a short window they used to appear below the edge, where nobody saw them.

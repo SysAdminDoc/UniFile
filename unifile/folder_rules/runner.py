@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from unifile.config import is_protected
 from unifile.folder_rules import fileops
 from unifile.folder_rules.activity import Activity, path_key
-from unifile.folder_rules.planner import MAX_PATH, FilePlan, FolderPlan, Step, scan_files
+from unifile.folder_rules.planner import MAX_PATH, FileEntry, FilePlan, FolderPlan, Step, scan_files
 
 MAX_HOPS = 6
 AUTO = "watching"
@@ -79,11 +79,53 @@ def _check_same(path: str, size: int, mtime: int, *, moved: bool = False) -> Non
             raise _Changed("The file changed in the meantime, so it was kept.")
 
 
+def _check_copies(step: Step) -> None:
+    """Refuse to recycle a file whose earlier copy, which made another one needless, isn't there any more."""
+    for path, packed in step.copies:
+        if not os.path.lexists(path):
+            raise _Changed(f"The copy {path} is gone, so the file was kept.")
+        if fileops.is_placeholder_file(path):
+            raise fileops.StepError(f"The copy {path} is only in the cloud and can't be compared, so the file was kept.")
+        if not (fileops.zip_holds(path, step.src, packed, read_again=True) if packed else _already_there(step.src, path)):
+            raise fileops.StepError(f"{path} isn't a copy of this file, so the file was kept.")
+
+
+def _move_either(src: str, dst: str) -> None:
+    (fileops.move_folder if os.path.isdir(src) else fileops.move_file)(src, dst)
+
+
+def _move(step: Step, activity: Activity, run_id: int, origin: str) -> tuple[str, list[FileEntry]]:
+    """Move a file with its companions, all of them or none. Returns a note for the log and the companions."""
+    fileops.move_file(step.src, step.dst)
+    moved: list[tuple[int, str, str, os.stat_result]] = []
+    name = os.path.basename(step.src)
+    try:
+        for src, dst, *_old in step.along:
+            if os.path.lexists(src):  # it was there for the preview
+                info = os.lstat(src)
+                step_id = activity.add_step(run_id, origin=origin, rule=step.rule, rule_key=step.rule_key, op="move",
+                                            src=src, dst=dst, size=info.st_size, mtime=info.st_mtime_ns)
+                moved.append((step_id, src, dst, info))
+                _move_either(src, dst)
+                activity.finish_step(step_id, "done", f"Moved with {name}.")
+    except fileops.StepError as exc:
+        failed_id, failed, _dst, _info = moved.pop()
+        activity.drop_step(failed_id)
+        try:
+            fileops.move_file(step.dst, step.src)
+        except fileops.StepError:  # what did move is in the log, so undo can take it back
+            return f"{os.path.basename(failed)} couldn't come along: {exc}", [(dst, info) for _id, _s, dst, info in moved]
+        for step_id, src, dst, _info in reversed(moved):
+            with suppress(fileops.StepError):
+                _move_either(dst, src)
+                activity.drop_step(step_id)
+        raise type(exc)(f"{os.path.basename(failed)}, which goes with it: {exc}") from exc
+    return "", [(dst, info) for _id, _src, dst, info in moved]
+
+
 def _perform(step: Step) -> str:
     """Do one step and return a note for the log."""
-    if step.op == "move":
-        fileops.move_file(step.src, step.dst)
-    elif step.op == "copy":
+    if step.op == "copy":
         fileops.copy_file(step.src, step.dst)
     elif step.op == "recycle":
         fileops.recycle(step.src)
@@ -209,16 +251,25 @@ def _run_file(item: FilePlan, activity: Activity, result: RunResult, trigger: st
                     activity.add_step(run_id, op="mkdir", src=folder, status="done", **names, **context)
             if step.op == "recycle":  # what was copied or packed before is only a copy of what was there then
                 _check_same(step.src, size, mtime, moved=step.src != item.path)
-            if step.replace and os.path.lexists(step.dst):
-                _check_same(step.dst, step.old_size, step.old_mtime)
-                old = os.lstat(step.dst)  # undo looks for this file in the Recycle Bin, not for the new one
-                step_id = activity.add_step(run_id, op="recycle", src=step.dst, origin=item.path, size=old.st_size,
+                _check_copies(step)
+            replaced = [(step.dst, step.old_size, step.old_mtime)] if step.replace else []
+            replaced += [(dst, *there) for src, dst, *there in step.along if there[0] >= 0 and os.path.lexists(src)]
+            replaced = [there for there in replaced if os.path.lexists(there[0])]
+            for there in replaced:
+                _check_same(*there)
+            for path, *_there in replaced:
+                old = os.lstat(path)  # undo looks for this file in the Recycle Bin, not for the new one
+                step_id = activity.add_step(run_id, op="recycle", src=path, origin=item.path, size=old.st_size,
                                             mtime=old.st_mtime_ns, **names)
-                fileops.recycle(step.dst)
+                fileops.recycle(path)
                 activity.finish_step(step_id, "done", "Replaced by a newer file with the same name.")
             # Logged before it happens, so a crash never leaves a move without a trace.
             step_id = activity.add_step(run_id, op=step.op, src=step.src, dst=step.dst, **names, **context)
-            note = _extract(step, activity, result, item.path) if step.op == "extract" else _perform(step)
+            companions: list[FileEntry] = []
+            if step.op == "move":
+                note, companions = _move(step, activity, run_id, item.path)
+            else:
+                note = _extract(step, activity, result, item.path) if step.op == "extract" else _perform(step)
         except fileops.StepError as exc:
             # A file that moved already isn't in the folder any more, so it can't wait there.
             away = fileops.missing_drive(step.dst) if step.dst and final == item.path else ""
@@ -243,6 +294,8 @@ def _run_file(item: FilePlan, activity: Activity, result: RunResult, trigger: st
         if step.op == "move":
             activity.add_hop(step.src, step.dst)
             final = step.dst
+            for path, info in companions:
+                activity.mark_handled(result.set_id, path, item.rule_keys, info.st_size, info.st_mtime_ns)
         elif step.op == "copy":
             activity.add_hop(step.src, step.dst)
             activity.mark_handled(result.set_id, step.dst, [step.rule_key], item.size, item.mtime)
@@ -336,12 +389,12 @@ def undo_run(activity: Activity, run_id: int, origins: set[str] | None = None) -
 
 
 def _undo_move(src: str, dst: str) -> None:
-    if not os.path.isfile(dst):
+    if not os.path.isfile(dst) and (fileops.is_link(dst) or not os.path.isdir(dst)):
         raise fileops.StepError("it isn't where the rule put it any more.")
     if os.path.lexists(src) and path_key(src) != path_key(dst):
         raise fileops.StepError("another file is in its old place now.")
     fileops.make_folders(os.path.dirname(src))
-    fileops.move_file(dst, src)
+    _move_either(dst, src)
 
 
 def _undo_copy(step: dict) -> None:
@@ -383,10 +436,7 @@ def restore_layout(activity: Activity, ruleset: dict, layout: dict) -> UndoResul
             continue
         current = now_at.get((device, inode))
         if current is None:  # it left the folder, so follow the log
-            current, seen = wanted, set()
-            while current in moved and current not in seen:
-                seen.add(current)
-                current = moved[current]
+            current = _follow(wanted, moved)
         try:
             _undo_move(wanted, current)
         except fileops.StepError as exc:
@@ -395,6 +445,19 @@ def restore_layout(activity: Activity, ruleset: dict, layout: dict) -> UndoResul
         activity.mark_handled(ruleset["id"], wanted, _every_key(ruleset), size, mtime)
         result.restored += 1
     return result
+
+
+def _follow(path: str, moved: dict[str, str]) -> str:
+    """Say where the log has *path* by now, also when it moved with the folder it was in."""
+    seen = set()
+    while path not in seen:
+        seen.add(path)
+        above = path
+        while above not in moved and above != os.path.dirname(above):
+            above = os.path.dirname(above)
+        if above in moved:
+            path = moved[above] + path[len(above):]
+    return path
 
 
 def _every_key(ruleset: dict) -> list[str]:

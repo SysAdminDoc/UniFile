@@ -55,6 +55,7 @@ class FileItem:
         self.selected     = True
         self.tbl_row      = -1
         self.metadata     = {}       # extracted metadata dict
+        self.companions   = ()       # subtitles, sidecars and the like that go where it goes
         self.vision_description = "" # AI vision description of image content
         self.vision_ocr   = ""       # text detected in image by vision model
         self.rename_template = ""    # template captured for move-time rendering

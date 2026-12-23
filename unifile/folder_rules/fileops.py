@@ -27,8 +27,10 @@ from unifile.fileops import (  # the runner and planner reach these through this
     _recycle_problem,
     copy_file,
     free_name,
+    is_link,
     make_folders,
     move_file,
+    move_folder,
     recycle,
     restore_recycled,
     same_content,
@@ -43,8 +45,8 @@ _MOUNTED = re.compile(r"/Volumes/[^/]+|(?:/run)?/media/[^/]+/[^/]+")
 
 __all__ = [
     "TEMP_SUFFIX", "FileBusy", "NameTaken", "StepError", "_raise_readable", "_recycle_problem", "compress",
-    "copy_file", "drive_of", "free_name", "make_folders", "missing_drive", "move_file", "open_file", "print_file",
-    "recycle", "restore_recycled", "run_program", "same_content", "shortcut", "split_arguments", "unpacked", "zip_holds",
+    "copy_file", "drive_of", "free_name", "is_link", "make_folders", "missing_drive", "move_file", "move_folder",
+    "open_file", "print_file", "recycle", "restore_recycled", "run_program", "same_content", "shortcut", "split_arguments", "unpacked", "zip_holds",
 ]
 
 
@@ -99,10 +101,14 @@ def compress(src: str, dst: str) -> None:
         move_file(made, dst)
 
 
-def zip_holds(archive: str, source: str, name: str) -> bool:
-    """Return whether a ZIP holds only the file *source*, under this name and readable to its last byte."""
+def zip_holds(archive: str, source: str, name: str, *, read_again: bool = False) -> bool:
+    """Return whether a ZIP holds only the file *source*, under this name and readable to its last byte.
+
+    An earlier answer counts while both files look the same, unless they have to be *read again*.
+    """
+    holds = _zip_holds.__wrapped__ if read_again else _zip_holds
     try:
-        return not is_placeholder_file(archive) and _zip_holds(archive, stamp(archive), source, stamp(source), name)
+        return not is_placeholder_file(archive) and holds(archive, stamp(archive), source, stamp(source), name)
     except (OSError, RuntimeError, ValueError, EOFError, zlib.error, zipfile.BadZipFile):
         return False
 

@@ -67,7 +67,13 @@ def describe_step(step: Any, root: str = "") -> str:
     inside = root and step.dst.startswith(root.rstrip("\\/") + os.sep)
     place = os.path.relpath(step.dst, root) if inside else step.dst
     if step.op in ("move", "copy"):
-        return f"{step.op} to {place}" + (" (replaces the file there)" if step.replace else "")
+        replaced = step.replace + sum(size >= 0 for _old, _new, size, _date in step.along)
+        names = [os.path.basename(entry[0]) for entry in step.along]
+        if len(names) > 3:
+            names[2:] = [f"{len(names) - 2} more"]
+        return (f"{step.op} to {place}" + (f", along with {' and '.join(filter(None, [', '.join(names[:-1]), names[-1]]))}"
+                                           if names else "")
+                + (f" (replaces the file{'s' * (replaced > 1)} there)" if replaced else ""))
     if step.op == "recycle":
         return "send to the Recycle Bin"
     if step.op == "compress":
@@ -86,7 +92,9 @@ def plan_report(plan: Any) -> dict[str, Any]:
         "name": plan.ruleset["name"], "folder": plan.ruleset["folder"],
         "problems": [problem.message for problem in plan.problems],
         "files": [{"path": item.path, "status": item.status, "message": item.message, "rules": item.rules,
-                   "steps": [{"action": step.op, "to": step.dst, "text": describe_step(step)} for step in item.steps]}
+                   "steps": [{"action": step.op, "to": step.dst, "text": describe_step(step),
+                              **({"companions": [{"from": old, "to": new} for old, new, *_there in step.along]}
+                                 if step.along else {})} for step in item.steps]}
                   for item in plan.files],
     }
 

@@ -457,6 +457,39 @@ def rename_folder(src: str, dst: str) -> None:
         _raise_readable(exc, src)
 
 
+def move_folder(src: str, dst: str) -> None:
+    """Move a folder, also to another drive. If a file in it can't go, all of them stay."""
+    try:
+        rename_folder(src, dst)
+        return
+    except OtherDrive:
+        if is_link(src) or any(is_link(os.path.join(folder, name))
+                               for folder, folders, files in os.walk(src) for name in folders + files):
+            raise StepError("A link can't be moved to another drive.") from None
+    moved: list[tuple[str, str]] = []
+    try:
+        for folder, _folders, files in os.walk(src):
+            target = os.path.normpath(os.path.join(dst, os.path.relpath(folder, src)))
+            make_folders(target)
+            for name in files:
+                move_file(os.path.join(folder, name), os.path.join(target, name))
+                moved.append((os.path.join(target, name), os.path.join(folder, name)))
+    except StepError:
+        for now, before in reversed(moved):
+            move_file(now, before)
+        _remove_empty_tree(dst)
+        raise
+    _remove_empty_tree(src)
+
+
+def _remove_empty_tree(root: str) -> None:
+    for folder, _folders, _files in os.walk(root, topdown=False):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass  # something is still in there
+
+
 def delete_file(path: str) -> None:
     """Remove a file for good. There is no way back from this one."""
     try:

@@ -7,8 +7,9 @@ import stat
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
+from unifile import companions as belonging
 from unifile.cloud_storage import is_cloud_only
 from unifile.config import (
     holds_protected,
@@ -222,6 +223,7 @@ class Found:
     path: str
     info: os.stat_result
     cloud: bool = False
+    companions: tuple[str, ...] = ()  # what goes where it goes, when the walk was asked to keep them together
 
     @property
     def name(self) -> str:
@@ -237,6 +239,15 @@ class Folder:
     left: set[str] = field(default_factory=set)  # why things right in it were left alone. Settled when the walk ends.
 
 
+@dataclass
+class _Verdict:
+    path: str
+    is_folder: bool = False
+    found: Found | None = None
+    reason: str = ""  # why it's left alone, or "gone"
+    detail: str = ""
+
+
 class Walk:
     """List the files under *root* that a scan may use, then say in ``skipped`` what it left alone.
 
@@ -247,19 +258,22 @@ class Walk:
     ``hidden`` includes hidden files. ``clutter`` includes unfinished downloads nobody touched for
     an hour. ``cloud`` includes files that are only in the cloud, marked as such.
     ``leave(path, name, is_folder)`` returns a further reason to leave something alone.
+    ``together`` lists subtitles, sidecars and the like as companions of their main file instead of on
+    their own, except where ``together(path, main)`` returns False.
     """
 
     def __init__(self, root: str | os.PathLike[str], *, depth: int | None = None, hidden: bool = False,
                  clutter: bool = False, cloud: bool = False, ignore: IgnoreFilter | None = None,
                  leave: Callable[[str, str, bool], str | None] | None = None,
                  protected: Callable[[str], bool] = is_protected, cancel: Callable[[], bool] | None = None,
-                 skipped: Skipped | None = None):
+                 skipped: Skipped | None = None, together: Callable[[str, str], bool] | None = None):
         self.root = os.path.normpath(os.fspath(root))
         self.skipped = Skipped() if skipped is None else skipped
         self._depth = depth
         self._hidden, self._clutter, self._cloud = hidden, clutter, cloud
         self._ignore = ignore if ignore is not None else IgnoreFilter.from_directory(self.root)
         self._leave = leave
+        self._together = together
         # Everything in a protected folder counts as protected. Whoever starts there wants to see what's
         # inside, so only what is protected in its own right stays out.
         inside = protected(self.root) or protected(real_path(self.root))
@@ -291,13 +305,26 @@ class Walk:
                     continue
             folder = Folder(path, depth)
             downloads = [entry.name.lower() for entry in entries if entry.name.lower().endswith(".part")]
+            verdicts = {}
             for entry in entries:
                 if self._cancel and self._cancel():
                     return
                 if entry.name == _OWN_FOLDER:
                     folder.left.add("own_library")
                     continue
-                self._sort_out(entry, folder, downloads)
+                verdicts[entry.name] = self._judge(entry, path, downloads)
+            if self._together:
+                self._join(path, verdicts)
+            for verdict in verdicts.values():
+                if verdict.reason == "gone":
+                    folder.left.add("gone")  # since the folder was listed, or so it says
+                elif verdict.reason:
+                    self._leave_alone(folder, verdict.path, verdict.reason, verdict.detail)
+                elif verdict.found:
+                    folder.files.append(verdict.found)
+                    self.skipped.cloud_only += verdict.found.cloud
+                else:
+                    folder.folders.append(verdict.path)
             yield folder
             if self._depth is None or depth < self._depth:
                 pending.extend((inside, depth + 1, folder) for inside in reversed(folder.folders))
@@ -307,11 +334,26 @@ class Walk:
         if folder is not None:
             folder.left.add(reason)
 
-    def _sort_out(self, entry: os.DirEntry, folder: Folder, downloads: list[str]) -> None:
-        path = os.path.join(folder.path, entry.name)
+    def _join(self, folder: str, verdicts: dict[str, _Verdict]) -> None:
+        """Give each main file its companions. They stay where they are when it does."""
+        files = [name for name, verdict in verdicts.items() if not verdict.is_folder]
+        folders = [name for name, verdict in verdicts.items() if verdict.is_folder]
+        for name, main in belonging.owners(folder, files, folders).items():
+            its, mains = verdicts[name], verdicts[main]
+            if its.reason not in ("", "cloud") or mains.reason in ("gone", "junk") \
+                    or not self._together(its.path, mains.path):
+                continue
+            if mains.found is None:
+                its.reason, its.detail = mains.reason, f"Stays with {main}"
+                continue
+            mains.found = replace(mains.found, companions=(*mains.found.companions, its.path))
+            del verdicts[name]
+
+    def _judge(self, entry: os.DirEntry, folder: str, downloads: list[str]) -> _Verdict:
+        path = os.path.join(folder, entry.name)
         if _misread(entry.name):
-            self._leave_alone(folder, path, "unreadable", "Windows can't open this name")
-            return
+            return _Verdict(path, reason="unreadable", detail="Windows can't open this name")
+        is_folder = False
         try:
             listed = entry.stat(follow_symlinks=False)
             is_folder = stat.S_ISDIR(listed.st_mode)
@@ -319,10 +361,7 @@ class Walk:
             reason = self._reason(path, entry.name, listed, is_folder)
             if reason is None and cloud and (is_folder or not self._cloud):
                 reason = "cloud"
-            if reason is None and is_folder:
-                folder.folders.append(path)
-                return
-            if reason is None:
+            if reason is None and not is_folder:
                 # A listing can be behind for a file with a second name or one being written. For a file
                 # that's only in the cloud it's all there is to go by.
                 info = listed if cloud else os.lstat(path)
@@ -331,19 +370,14 @@ class Walk:
                 else:
                     reason = self._leave(path, entry.name, False) if self._leave else None
                 if reason is None:
-                    folder.files.append(Found(path, info, cloud))
-                    self.skipped.cloud_only += cloud
-                    return
+                    return _Verdict(path, found=Found(path, info, cloud))
         except FileNotFoundError:
             if len(path) >= _LONGEST_PATH:
-                self._leave_alone(folder, path, "unreadable", "Windows can't open this name")
-            else:
-                folder.left.add("gone")  # since the folder was listed, or so it says
-            return
+                return _Verdict(path, is_folder, reason="unreadable", detail="Windows can't open this name")
+            return _Verdict(path, is_folder, reason="gone")
         except OSError as exc:
-            self._leave_alone(folder, path, "unreadable", exc.strerror or "")
-            return
-        self._leave_alone(folder, path, reason)
+            return _Verdict(path, is_folder, reason="unreadable", detail=exc.strerror or "")
+        return _Verdict(path, is_folder, reason=reason or "")
 
     def _reason(self, path: str, name: str, info: os.stat_result, is_folder: bool) -> str | None:
         """Why *path* is left alone whatever is in it, or None."""
@@ -367,6 +401,16 @@ class Walk:
         # Firefox holds the final name with an empty file while "name.random.ext.part" fills up.
         stem, ext = os.path.splitext(name.lower())
         return any(part.startswith(stem) and part.endswith(f"{ext}.part") for part in downloads)
+
+
+def companions_in(folder: str, together: Callable[[str, str], bool] = lambda _path, _main: True
+                  ) -> dict[str, tuple[str, ...]]:
+    """Return the companions of each file right in *folder* that has some, by the file's ``path_key``."""
+    try:
+        return {path_key(found.path): found.companions
+                for found in Walk(folder, depth=0, cloud=True, together=together) if found.companions}
+    except OSError:
+        return {}
 
 
 def is_hidden(name: str, info: os.stat_result, is_folder: bool = False) -> bool:

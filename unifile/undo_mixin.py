@@ -5,7 +5,9 @@ from datetime import datetime
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from unifile.cache import load_operation_batches
+from unifile.companions import each_file
 from unifile.dialogs import UndoTimelineDialog
+from unifile.inbox import mark_waiting
 
 
 class _Recovery(QObject):
@@ -47,15 +49,12 @@ class UndoMixin:
         returned = [operation for operation in operations if operation.get('inbox')]
         if not returned or library is None or not library.is_open:
             return
-        inbox_tag = library.get_tag_by_name('inbox')
-        for operation in returned:
-            entry = library.get_entry_by_path(operation['src'])
+        for moved, home in (pair for operation in returned for pair in each_file(operation['src'], operation['dst'])):
+            entry = library.get_entry_by_path(moved)
             if entry is None:
                 continue
-            library.relink_entry(entry.id, operation['dst'])
-            library.set_entry_inbox(entry.id, True)
-            if inbox_tag:
-                library.add_tags_to_entry(entry.id, [inbox_tag.id])
+            library.relink_entry(entry.id, home)
+            mark_waiting(library, [entry.id], True)
         self._refresh_inbox_panel()
         self._tag_panel._refresh_entries()
         self._refresh_inbox_badge()

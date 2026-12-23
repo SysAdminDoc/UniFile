@@ -182,6 +182,7 @@ class _Watched:
 
     def __init__(self) -> None:
         self.seen: dict[str, tuple[tuple[int, int], float]] = {}
+        self.along: dict[str, tuple[list[Any], float]] = {}  # the same for all companions of a file together
         self.done: dict[str, tuple[int, int]] = {}
         self.retry: dict[str, tuple[float, float]] = {}
         self.waiting: dict[str, str] = {}  # file -> the drive it needs
@@ -351,7 +352,9 @@ class FolderWatcher:
         others = [item["folder"] for item in document["sets"] if item["enabled"]]
         first = ruleset["new_only"] and not watched.baseline_known and not self.service.activity.has_baseline(ruleset)
         try:
-            files = scan_files(ruleset, other_roots=others, cancel=self._stop.is_set)
+            companions: dict[str, tuple[str, ...]] = {}
+            files = scan_files(written_out(ruleset, document), other_roots=others, cancel=self._stop.is_set,
+                               companions=companions)
             there = files_there(ruleset) if first and not self._stop.is_set() else []
         except OSError:
             self._set_status(ruleset, watched, "The folder isn't available right now.")
@@ -364,12 +367,17 @@ class FolderWatcher:
         signatures = {path: (info.st_size, info.st_mtime_ns) for path, info in files}
         watched.seen = {path: watched.seen[path] if watched.seen.get(path, ((), 0))[0] == signature else (signature, now)
                         for path, signature in signatures.items()}
+        states = {path: [(name, info.st_size, info.st_mtime_ns) for name, info in _look_up(group)]
+                  for path, _info in files if (group := companions.get(path_key(path)))}
+        watched.along = {path: watched.along[path] if watched.along.get(path, ([], 0))[0] == state else (state, now)
+                         for path, state in states.items()}
         for memory in (watched.done, watched.retry, watched.waiting):
             for path in [path for path in memory if path not in signatures]:
                 del memory[path]
 
         def settled(path: str) -> bool:
-            return now - watched.seen[path][1] >= ruleset["settle"]
+            since = max(entry[path][1] for entry in (watched.seen, watched.along) if path in entry)
+            return now - since >= ruleset["settle"]
 
         by_path = dict(files)
         self._follow_hold(ruleset, watched, document, by_path, settled)

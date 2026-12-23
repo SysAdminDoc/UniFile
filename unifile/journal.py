@@ -19,12 +19,13 @@ import re
 import shutil
 import sqlite3
 import uuid
-from collections.abc import Callable, Container
+from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import count
 from typing import Any
 
-from unifile import fileops
+from unifile import companions, fileops
 from unifile.fileops import (
     NameTaken,
     OtherDrive,
@@ -237,18 +238,54 @@ class Journal:
             return target
         raise StepError("Other files keep taking that name.")
 
+    def move_set(self, src: str, dst: str, along: Sequence[str] = (), **info: Any) -> list[tuple[str, str]]:
+        """Move a file with its companions, all of them or none. Returns (from, to) for each, the file first.
+
+        They get the same number when a name is taken. A saved page and its folder can't get one,
+        so for them that's an error.
+        """
+        along = [path for path in along if os.path.lexists(path)]
+        if not along:
+            return [(src, self.move(src, dst, **info))]
+        fixed = companions.keeps_name(along)
+        if fixed:
+            dst = os.path.join(os.path.dirname(dst), os.path.basename(src))
+        base, extension = os.path.splitext(os.path.abspath(dst))
+        mark = self.mark()
+        for number in count(1):
+            target = f"{base} ({number}){extension}" if number > 1 else base + extension
+            moves = [(src, target), *companions.targets(src, target, along)]
+            taken = next((new for old, new in moves
+                          if os.path.lexists(new) and not fileops._only_case_differs(old, new)), None)
+            if taken and fixed:
+                raise NameTaken(f"{os.path.basename(taken)} is already there, and a saved page can't get another "
+                                "name without losing its pictures.")
+            if taken:
+                continue
+            try:
+                for old, new in moves:
+                    self.move(old, new, exact=True, **info)
+            except StepError as exc:
+                problems = self.roll_back(mark)
+                if isinstance(exc, NameTaken) and not problems and not fixed and number < 100:
+                    continue
+                raise StepError(" ".join([str(exc), *problems])) from exc
+            return moves
+        raise AssertionError("unreachable")
+
     def move_again(self, current: str, dst: str) -> str:
         """Move on something this run already moved. Undo still takes it back to where it started."""
         entry = next(item for item in reversed(self._entries)
                      if path_key(item["operation"]["src"]) == path_key(current))
         before = entry["operation"]
         self.make_folders(os.path.dirname(dst))
+        whole = is_folder(before["src"])
         for _attempt in range(100):
-            target = free_name(dst)
+            target = free_name(dst, folder=whole)
             entry["operation"] = {**before, "src": target, "via": before["src"]}
             self._begin(entry["operation"], entry)
             try:
-                fileops.move_file(before["src"], target)
+                (fileops.move_folder if whole else fileops.move_file)(before["src"], target)
             except StepError as exc:
                 entry["operation"] = before
                 self._begin(before, entry)
@@ -686,10 +723,7 @@ def _undo_one(operation: dict[str, Any]) -> str:
     if not is_folder(src) and not is_link(src):
         fileops.move_file(src, dst)
         return "undone"
-    try:
-        fileops.rename_folder(src, dst)
-    except OtherDrive:
-        _carry_back(src, dst)
+    fileops.move_folder(src, dst)
     return "undone"
 
 
@@ -704,32 +738,6 @@ def _split_link(kept: str, link: str, operation: dict[str, Any]) -> None:
     except OSError as exc:
         fileops._discard(temp)
         fileops._raise_readable(exc, link)
-
-
-def _carry_back(src: str, dst: str) -> None:
-    """Move a folder back to another drive. If a file can't go, all of them stay."""
-    moved: list[tuple[str, str]] = []
-    try:
-        for folder, _folders, files in os.walk(src):
-            target = os.path.normpath(os.path.join(dst, os.path.relpath(folder, src)))
-            fileops.make_folders(target)
-            for name in files:
-                fileops.move_file(os.path.join(folder, name), os.path.join(target, name))
-                moved.append((os.path.join(target, name), os.path.join(folder, name)))
-    except StepError:
-        for now, before in reversed(moved):
-            fileops.move_file(now, before)
-        _remove_empty_tree(dst)
-        raise
-    _remove_empty_tree(src)
-
-
-def _remove_empty_tree(root: str) -> None:
-    for folder, _folders, _files in os.walk(root, topdown=False):
-        try:
-            os.rmdir(folder)
-        except OSError:
-            pass  # something is still in there
 
 
 _Places = dict[str, list[dict[str, Any]]]

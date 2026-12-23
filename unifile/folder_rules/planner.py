@@ -3,18 +3,19 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable, Iterable
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from unifile.archive_indexer import _DEFAULT_MAX_TOTAL_SIZE, _is_archive
 from unifile.cloud_storage import is_placeholder_file
+from unifile.companions import is_sidecar, keeps_name, targets
 from unifile.config import is_protected
 from unifile.folder_rules.activity import Activity, born, path_key
-from unifile.folder_rules.conditions import rule_matches
+from unifile.folder_rules.conditions import asks_for, rule_matches
 from unifile.folder_rules.facts import FileFacts
 from unifile.folder_rules.fileops import drive_of, missing_drive, split_arguments, zip_holds
 from unifile.folder_rules.model import Problem, folder_problem, rule_fingerprint, set_problems, tag_problems
@@ -22,7 +23,7 @@ from unifile.folder_rules.shared import written_out
 from unifile.folder_rules.tokens import Expander, MissingValue, Uncertain, fill_counter, has_counter
 from unifile.ignore import IgnoreFilter
 from unifile.ocr import OcrStopped
-from unifile.walker import Skipped, Walk, every_file
+from unifile.walker import Skipped, Walk, companions_in, every_file
 
 MAX_PATH = 259
 _CONTENT_FIELDS = {"content", "taken", "artist", "album", "title", "genre", "camera", "author", "width", "height",
@@ -45,6 +46,10 @@ class Step:
     replace: bool = False
     old_size: int = -1  # what the file it replaces looked like
     old_mtime: int = 0
+    # Subtitles, sidecars and the like that move too: [from, to, old size, old date], the last two as above.
+    along: list[list[Any]] = field(default_factory=list)
+    # What makes recycling the file safe: [an earlier copy or ZIP, the file's name in that ZIP].
+    copies: list[list[str]] = field(default_factory=list)
 
 
 @dataclass
@@ -84,18 +89,39 @@ class _DriveAway(_Blocked):
         self.drive = drive
 
 
-def scan_files(ruleset: dict[str, Any], *, other_roots: Iterable[str] = (),
-               cancel: Callable[[], bool] | None = None, skipped: Skipped | None = None) -> list[FileEntry]:
-    """List the files a rule set may touch. What was left alone, and why, goes into *skipped*."""
-    root = os.path.normpath(ruleset["folder"])
-    ignored = IgnoreFilter.from_directory(root)
+def _ignored(ruleset: dict[str, Any]) -> IgnoreFilter:
+    ignored = IgnoreFilter.from_directory(os.path.normpath(ruleset["folder"]))
     for pattern in ruleset["skip"]:
         ignored.add_pattern(pattern)
+    return ignored
+
+
+def _together(ruleset: dict[str, Any], path: str, main: str) -> bool:
+    """Whether a companion goes where its main file goes. It doesn't when a rule asks for files like it."""
+    name, other = os.path.basename(path), os.path.basename(main)
+    return not is_sidecar(name) or not any(rule["enabled"] and asks_for(rule, name, other)
+                                           for rule in ruleset["rules"])
+
+
+def scan_files(ruleset: dict[str, Any], *, other_roots: Iterable[str] = (),
+               cancel: Callable[[], bool] | None = None, skipped: Skipped | None = None,
+               companions: dict[str, tuple[str, ...]] | None = None) -> list[FileEntry]:
+    """List the files a rule set may touch. What was left alone, and why, goes into *skipped*.
+
+    With *companions*, subtitles, sidecars and the like go in there, by the ``path_key`` of their main
+    file, instead of in the list. For that, shared lists have to be written out in *ruleset*.
+    """
+    root = os.path.normpath(ruleset["folder"])
     own_rules = {path_key(path) for path in other_roots} - {path_key(root)}
-    walk = Walk(root, depth=None if ruleset["subfolders"] else 0, ignore=ignored, protected=is_protected,
-                cancel=cancel, skipped=skipped,
+    walk = Walk(root, depth=None if ruleset["subfolders"] else 0, ignore=_ignored(ruleset), protected=is_protected,
+                cancel=cancel, skipped=skipped, together=None if companions is None else partial(_together, ruleset),
                 leave=lambda path, _name, is_folder: "own_rules" if is_folder and path_key(path) in own_rules else None)
-    return [(found.path, found.info) for found in walk]
+    files = []
+    for found in walk:
+        files.append((found.path, found.info))
+        if found.companions:
+            companions[path_key(found.path)] = found.companions
+    return files
 
 
 def files_there(ruleset: dict[str, Any]) -> list[FileEntry]:
@@ -125,7 +151,7 @@ class Planner:
 
     def __init__(self, ruleset: dict[str, Any], tags: list[dict[str, str]], *,
                  handled: dict[str, set[tuple[str, int, int]]] | None = None, now: datetime | None = None,
-                 cancel: Callable[[], bool] | None = None):
+                 cancel: Callable[[], bool] | None = None, companions: dict[str, tuple[str, ...]] | None = None):
         from unifile.cli_scan import _effective_categories
         from unifile.files import _build_ext_map
 
@@ -145,6 +171,21 @@ class Planner:
             for rule, _key in self.rules) or any(_CONTENT_TAG.search(tag.get("source", "")) for tag in tags)
         self._reserved: set[str] = set()
         self._away: dict[str, bool] = {}
+        self._companions = {} if companions is None else companions
+        self._listed: set[str] | None = set() if companions is None else None  # None: they're all known
+        self._ignored = _ignored(ruleset)
+
+    def companions_of(self, path: str) -> tuple[str, ...]:
+        folder = os.path.dirname(path)
+        if self._listed is not None and folder not in self._listed:
+            self._listed.add(folder)
+            self._companions |= companions_in(folder, self._goes_along)
+        return self._companions.get(path_key(path), ())
+
+    def _goes_along(self, path: str, main: str) -> bool:
+        return _together(self.ruleset, path, main) and not (
+            self._ignored.has_rules
+            and self._ignored.is_ignored(os.path.relpath(path, self.root), os.path.isdir(path)))
 
     def category(self, facts: FileFacts) -> str:
         return self._ext_map.get(facts.ext, "Other")
@@ -194,28 +235,56 @@ class Planner:
         if os.name == "nt" and len(path) > MAX_PATH:
             raise _Blocked("The new path would be longer than Windows allows.")
 
-    def place(self, folder: str, name: str, clash: str, current: str) -> tuple[str, bool]:
-        """Return the destination and whether the file there gets replaced."""
+    def place(self, folder: str, name: str, clash: str, current: str, along: Sequence[str] = (), *,
+              keep_name: bool = False) -> tuple[str, bool]:
+        """Return the destination and whether the file there gets replaced.
+
+        The name has to suit the companions in *along* too. With *keep_name* no other one will do.
+        """
         self.check_drive(folder)
+
+        def in_the_way(path: str) -> list[str]:
+            return [new for old, new in [(current, path), *targets(current, path, along)]
+                    if path_key(new) != path_key(old) and not self._free(new)]
+
+        def take(path: str) -> str:
+            for new in [path, *(new for _old, new in targets(current, path, along))]:
+                self._check_destination(new)
+                self._reserved.add(path_key(new))
+            return path
+
         if has_counter(name):
             candidates = (os.path.join(folder, fill_counter(name, n)) for n in range(1, 1_000_000))
         else:
             stem, ext = os.path.splitext(name)
             wanted = os.path.join(folder, name)
-            taken = path_key(wanted) != path_key(current) and not self._free(wanted)
+            taken = in_the_way(wanted)
+            if taken and clash == "replace" and all(path_key(path) not in self._reserved and os.path.isfile(path)
+                                                    for path in taken):
+                return take(wanted), taken[0] == wanted
             if taken and clash == "skip":
-                raise _Blocked("A file with that name is already there.")
-            if taken and clash == "replace" and path_key(wanted) not in self._reserved and os.path.isfile(wanted):
-                self._check_destination(wanted)
-                self._reserved.add(path_key(wanted))
-                return wanted, True
+                raise _Blocked("A file with that name is already there." if taken[0] == wanted else
+                               f"{os.path.basename(taken[0])} is already there.")
+            if taken and keep_name:
+                raise _Blocked(f"{os.path.basename(taken[0])} is already there, and a saved page can't get another "
+                               "name without losing its pictures.")
             candidates = (os.path.join(folder, f"{stem} ({n}){ext}" if n else name) for n in range(1_000_000))
         for path in candidates:
-            if path_key(path) == path_key(current) or self._free(path):
-                self._check_destination(path)
-                self._reserved.add(path_key(path))
-                return path, False
+            if not in_the_way(path):
+                return take(path), False
         raise _Blocked("No free name was found.")
+
+
+_NOTHING = (-1, 0)
+
+
+def _stamp(path: str) -> tuple[int, int]:
+    """The size and date of what's at *path*, or a size of -1 when there's nothing."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return _NOTHING
+    return info.st_size, info.st_mtime_ns
 
 
 class _FileWalk:
@@ -231,6 +300,10 @@ class _FileWalk:
         # A move and a rename in a row become one step: (folder, name, clash).
         self.pending: tuple[str, str, str] | None = None
         self.shortcuts: list[Step] = []
+        self.along: Sequence[str] = planner.companions_of(plan.path)
+        self.keeps_name = keeps_name(self.along)
+        self.name_kept = False  # although a rule wanted another one
+        self.copies: list[list[str]] = []
 
     def walk(self) -> None:
         plan, ruleset = self.plan, self.planner.ruleset
@@ -272,6 +345,8 @@ class _FileWalk:
             plan.steps.append(step)
         if plan.steps:
             plan.status, plan.message = "ready", ""
+        elif plan.status == "nothing" and self.name_kept:
+            plan.message = "A saved page keeps its name, or it would lose the folder with its pictures."
         elif plan.status == "nothing":
             plan.message = "Already in the right place." if claimed or plan.rules else "No rule matches."
 
@@ -282,9 +357,7 @@ class _FileWalk:
 
     def _add(self, op: str, **values: Any) -> None:
         if values.get("replace"):
-            with suppress(OSError):
-                old = os.lstat(values["dst"])
-                values |= {"old_size": old.st_size, "old_mtime": old.st_mtime_ns}
+            values["old_size"], values["old_mtime"] = _stamp(values["dst"])
         self.plan.steps.append(Step(op, self.facts.path, rule=self.rule_name, rule_key=self.rule_key, **values))
 
     def _settle(self) -> None:
@@ -293,12 +366,15 @@ class _FileWalk:
             return
         folder, name, clash = self.pending
         self.pending = None
-        path, replace = self.planner.place(folder, name, clash, self.facts.path)
+        path, replace = self.planner.place(folder, name, clash, self.facts.path, self.along, keep_name=self.keeps_name)
         if path_key(path) == path_key(self.facts.path):
             # Same place. Only a change of capitals in the file name itself counts.
             path = os.path.join(self.facts.folder, os.path.basename(path))
         if path != self.facts.path:
-            self._add("move", dst=path, replace=replace)
+            along = [[old, new, *(_stamp(new) if path_key(new) != path_key(old) else _NOTHING)]
+                     for old, new in targets(self.facts.path, path, self.along)]
+            self._add("move", dst=path, replace=replace, along=along)
+            self.along = [new for _old, new, *_there in along]
             self.facts = self.facts.moved_to(path)
 
     def _relocate(self, clash: str, folder: str | None = None, name: str | None = None) -> None:
@@ -321,6 +397,9 @@ class _FileWalk:
         if kind == "category":
             self._relocate(clash, folder=self.planner.category_folder(self.facts, action.get("where", "here")))
             return
+        if kind == "rename" and self.keeps_name:
+            self.name_kept = True
+            return
         if kind == "rename":
             if self.pending and has_counter(self.pending[1]):
                 self._settle()
@@ -330,7 +409,7 @@ class _FileWalk:
         if kind == "copy":
             self._copy(expand.folder(action["folder"], self.facts), clash)
         elif kind == "recycle":
-            self._add("recycle")
+            self._add("recycle", copies=self.copies)
         elif kind in ("compress", "extract"):
             self._archive(kind, expand.folder(action["folder"], self.facts))
         elif kind == "shortcut":
@@ -368,6 +447,7 @@ class _FileWalk:
             if not os.path.lexists(path):
                 break
             if zip_holds(path, self.facts.source, self.facts.filename):
+                self.copies.append([path, self.facts.filename])
                 return
         path, _replace = self.planner.place(folder, stem + ".zip", "number", "")
         self._add("compress", dst=path)
@@ -380,7 +460,8 @@ class _FileWalk:
         try:
             info = os.stat(wanted)
             if info.st_size == self.plan.size and abs(info.st_mtime_ns - self.plan.mtime) < 2_000_000_000:
-                return  # the same copy is already there
+                self.copies.append([wanted, ""])
+                return  # the same copy is already there, it seems
         except OSError:
             pass
         path, replace = self.planner.place(folder, self.facts.filename, clash, "")
@@ -403,13 +484,15 @@ def plan_folder(ruleset: dict[str, Any], tags: list[dict[str, str]], *, activity
     result = FolderPlan(ruleset, problems=problems)
     if folder_problem(ruleset["folder"]):
         return result
+    companions: dict[str, tuple[str, ...]] | None = None
     if files is None:
-        files = scan_files(ruleset, other_roots=other_roots, cancel=cancel)
+        companions = {}
+        files = scan_files(ruleset, other_roots=other_roots, cancel=cancel, companions=companions)
     if result.problems:
         return result
     handled = activity.handled(ruleset["id"]) if activity and not redo else {}
     before = activity.baseline(ruleset["id"]) if activity and ruleset["new_only"] and not redo else {}
-    planner = Planner(ruleset, tags, handled=handled, now=now, cancel=cancel)
+    planner = Planner(ruleset, tags, handled=handled, now=now, cancel=cancel, companions=companions)
     for path, info in files:
         if cancel and cancel():
             break
