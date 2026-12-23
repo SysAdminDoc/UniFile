@@ -209,7 +209,9 @@ class ApplyMixin:
                                       else "Simulating moves (no files changed)…")
         self.pbar.setValue(0); self.prog_panel.setVisible(True)
         self.apply_worker = ApplyFilesWorker(
-            work, dry_run=dry_run, source_dir=self.txt_src.text())
+            work, dry_run=dry_run, source_dir=self.txt_src.text(),
+            sidecars=self.settings.value("auto_embed", False, type=bool),
+            people=self.settings.value("sidecar_people", False, type=bool))
         self.apply_worker.log.connect(self._log)
         self.apply_worker.progress.connect(self._update_progress)
         self.apply_worker.item_done.connect(self._on_files_item_done)

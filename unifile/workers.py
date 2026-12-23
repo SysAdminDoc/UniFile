@@ -45,7 +45,7 @@ from unifile.config import is_protected
 from unifile.csv_rules import check_csv_rules, preload_csv_rules
 from unifile.duplicates import _PHASH_IMAGE_EXTS, ProgressiveDuplicateDetector, ScanCancelled
 from unifile.engine import RenameTemplateEngine, RuleEngine, apply_rule_delta
-from unifile.fileops import StepError
+from unifile.fileops import StepError, path_key
 from unifile.files import (
     _JUNK_PATTERNS,
     _JUNK_SUFFIXES,
@@ -118,6 +118,7 @@ from unifile.raw_photos import (
 )
 from unifile.scan_throttle import ScanThrottle
 from unifile.walker import Skipped, Walk, stays_put
+from unifile.xmp_writer import UnreadableSidecar, sidecar_path, sidecar_with
 
 _OLLAMA_PULL_MODEL_COMPAT = _ollama_pull_model
 
@@ -1785,11 +1786,13 @@ class ApplyFilesWorker(QThread):
     item_done = pyqtSignal(int, str)   # (list_index, status)
     finished  = pyqtSignal(int, int, list)  # ok, err, undo_ops
 
-    def __init__(self, work_items, dry_run=False, source_dir=''):
+    def __init__(self, work_items, dry_run=False, source_dir='', *, sidecars=False, people=False):
         super().__init__()
         self.work_items  = work_items   # list of (list_idx, FileItem)
         self.dry_run     = dry_run
         self.source_dir  = source_dir
+        self.sidecars    = sidecars     # write each file's category into an XMP file next to it
+        self.people      = people       # and the names of the people in it
         self._cancelled  = False
 
     def cancel(self): self._cancelled = True
@@ -1835,24 +1838,45 @@ class ApplyFilesWorker(QThread):
         return companions.targets(it.full_src, it.full_dst, self._along(it))
 
     def _along(self, it) -> list[str]:
-        along = (*self._raw_family_members(it), *getattr(it, "companions", ()))
-        return [path for path in along if os.path.lexists(path)]
+        raw = self._raw_family_members(it)
+        # The tag library may have written a sidecar since the scan.
+        sidecars = [] if it.is_folder else map(sidecar_path, (it.full_src, *raw))
+        along = {path_key(path): path for path in (*raw, *getattr(it, "companions", ()), *sidecars)}
+        return [path for path in along.values() if os.path.lexists(path)]
 
-    def _move_item(self, journal, it) -> str:
-        """Move one item and what goes along with it. Returns where it went."""
+    def _move_item(self, journal, it) -> list[str]:
+        """Move one item and what goes along with it. Returns where it and its RAW or JPEG twins went."""
         info = {'category': it.category, 'confidence': str(it.confidence)}
         if it.is_folder:
             merged = journal.place_folder(it.full_src, it.full_dst, log=self.log.emit, **info)
             if merged is not None:
                 self.log.emit(f"    Merged: {merged.summary()}")
-            return it.full_dst
+            return [it.full_dst]
+        raw = {path_key(path) for path in self._raw_family_members(it)}
         (_src, actual_dst), *along = journal.move_set(it.full_src, it.full_dst, self._along(it), **info)
         for path, _target in along:
             self.log.emit(f"    Moved along: {os.path.basename(path)}")
-        return actual_dst
+        return [actual_dst, *(target for path, target in along if path_key(path) in raw)]
+
+    def _wants_sidecar(self, it) -> bool:
+        return self.sidecars and not it.is_folder and not companions.is_sidecar(it.full_src)
+
+    def _write_sidecars(self, journal, it, moved: list[str]) -> int:
+        """Write the category next to each moved file. The files themselves never change."""
+        people = it.metadata.get('_photo_face_persons', []) if self.people else []
+        named = [name for name in people if not re.fullmatch(r"Person_\d+", name)]
+        written = 0
+        for path in moved:
+            try:
+                journal.write(sidecar_path(path), sidecar_with(path, it.category, named))
+            except (StepError, UnreadableSidecar) as e:
+                self.log.emit(f"    ⚠ No sidecar for {os.path.basename(path)}: {e}")
+            else:
+                written += 1
+        return written
 
     def run(self):
-        ok = err = 0
+        ok = err = sidecars = 0
         total = len(self.work_items)
         planned = []
         journal = Journal('files', self.source_dir)
@@ -1871,24 +1895,29 @@ class ApplyFilesWorker(QThread):
                 if self.dry_run:
                     planned.extend(_planned('move', src, dst, it.category, str(it.confidence))
                                    for src, dst in [(it.full_src, it.full_dst), *self._planned_moves(it)])
+                    sidecars += (1 + len(self._raw_family_members(it))) if self._wants_sidecar(it) else 0
                     ok += 1; continue
                 mark = journal.mark()
                 try:
-                    actual_dst = self._move_item(journal, it)
+                    moved = self._move_item(journal, it)
                 except StepError as e:
                     err += 1
                     self.log.emit(f"    ❌ Error: {e}")
                     _undo_partly_done(journal, mark, self.log.emit)
                     self.item_done.emit(li, "Error"); continue
                 ok += 1
+                if self._wants_sidecar(it):
+                    sidecars += self._write_sidecars(journal, it, moved)
                 self.log.emit("    ✅ Done")
                 self.item_done.emit(li, "Done")
                 try:
-                    PluginManager.run_post_move(it.full_src, actual_dst, it.category)
+                    PluginManager.run_post_move(it.full_src, moved[0], it.category)
                 except Exception:
                     pass
         finally:
             journal.close()
+            if sidecars:
+                self.log.emit(f"  Sidecars {'to write' if self.dry_run else 'written'}: {sidecars}")
             self.finished.emit(ok, err, planned or journal.ops)
 
 

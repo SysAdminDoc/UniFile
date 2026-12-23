@@ -197,9 +197,9 @@ class SettingsHubDialog(QDialog):
                  "Enable face DB, EXIF-based folder structure, scene tagging, "
                  "and open the Face Manager from within this panel.",
                  self._open_photo),
-                ("Metadata Embedding…",
-                 "Write categories + tags back into files so other tools can read them.",
-                 self._open_embedding),
+                ("XMP Sidecars…",
+                 "Save categories and tags in a small file next to each one, for other apps to read.",
+                 self._open_sidecars),
             ],
             theme,
         )
@@ -359,7 +359,7 @@ class SettingsHubDialog(QDialog):
         CloudRemotesDialog(self).exec()
 
     def _open_photo(self):            self._call('_open_photo_settings')
-    def _open_embedding(self):        self._call('_open_embedding_settings')
+    def _open_sidecars(self):         self._call('_open_sidecar_settings')
 
     # Rules tab
     def _open_folder_rules(self):     self._call('_open_folder_rules')

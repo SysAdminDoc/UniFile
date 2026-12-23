@@ -1,4 +1,4 @@
-"""UniFile dialogs -- Advanced settings (AI Providers, Whisper, Semantic, Embedding, Learning)."""
+"""UniFile dialogs -- Advanced settings (AI Providers, Whisper, Semantic, Sidecars, Learning)."""
 import os
 import subprocess
 import sys
@@ -925,66 +925,60 @@ def _reveal_in_file_manager(path: str) -> None:
         pass
 
 
-class EmbeddingSettingsDialog(QDialog):
-    """Configure metadata embedding (write-back to files)."""
+class SidecarSettingsDialog(QDialog):
+    """Choose whether Organize writes an XMP sidecar next to each file."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, settings=None):
         super().__init__(parent)
-        self.setWindowTitle("Metadata Embedding Settings")
-        self.setMinimumSize(420, 320)
+        self.setWindowTitle("XMP Sidecars")
+        self.setMinimumWidth(560)
         self.setStyleSheet(get_active_stylesheet())
+        self.settings = settings or QSettings("UniFile", "UniFile")
         self._build_ui()
 
     def _build_ui(self):
-        _t = get_active_theme()
+        theme = get_active_theme()
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         layout.setContentsMargins(18, 18, 18, 18)
-
         layout.addWidget(build_dialog_header(
-            _t,
+            theme,
             "Metadata",
-            "Metadata Embedding Settings",
-            "Write categories and tags back into supported file formats so other media tools can read the same organization data."
+            "XMP Sidecars",
+            "Save each file's category and tags in a small .xmp file next to it. digiKam, darktable and other "
+            "photo apps can read it.",
         ))
 
-        from unifile.embedding import MetadataEmbedder
-        embedder = MetadataEmbedder()
-        caps = embedder.capabilities()
-        ready_count = sum(1 for avail in caps.values() if avail)
-
-        # Show capabilities
-        grp = QGroupBox("Format Support")
-        g_lay = QVBoxLayout(grp)
-        for fmt, avail in caps.items():
-            lbl_fmt = QLabel(f"{'Ready' if avail else 'Unavailable'}  -  {fmt}")
-            lbl_fmt.setStyleSheet(f"color: {_t['green'] if avail else _t['muted']}; font-size: 11px;")
-            g_lay.addWidget(lbl_fmt)
-        layout.addWidget(grp)
-
-        summary = QLabel(
-            f"{ready_count} format{'s' if ready_count != 1 else ''} can accept embedded metadata right now."
-        )
-        summary.setWordWrap(True)
-        summary.setStyleSheet(f"color: {_t['muted']}; font-size: 11px; padding: 0 2px;")
-        layout.addWidget(summary)
-
-        # Options
-        self.chk_auto = QCheckBox("Automatically embed categories after Apply")
-        self.chk_auto.setToolTip("When enabled, classification results are written into files after organizing")
+        self.chk_auto = QCheckBox("Write a sidecar for every file I organize")
+        self.chk_auto.setAccessibleDescription("photo.jpg gets a file named photo.jpg.xmp with its category and tags")
+        self.chk_auto.setChecked(self.settings.value("auto_embed", False, type=bool))
         layout.addWidget(self.chk_auto)
 
-        self.chk_tags = QCheckBox("Include tags in metadata")
-        self.chk_tags.setChecked(True)
-        layout.addWidget(self.chk_tags)
+        self.chk_people = QCheckBox("Add the names of people in photos as tags")
+        self.chk_people.setAccessibleDescription(
+            "Names come from the Face Library. People you haven't named yet are left out")
+        self.chk_people.setToolTip("Names come from the Face Library. People you haven't named yet are left out.")
+        self.chk_people.setChecked(self.settings.value("sidecar_people", False, type=bool))
+        self.chk_people.setEnabled(self.chk_auto.isChecked())
+        self.chk_auto.toggled.connect(self.chk_people.setEnabled)
+        layout.addWidget(self.chk_people)
 
+        hint = QLabel("Your files never change. Keywords, ratings and labels from other apps stay in a sidecar "
+                      "that's already there, and Undo puts everything back.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {theme['muted']}; font-size: 11px;")
+        layout.addWidget(hint)
         layout.addStretch()
 
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        btns.button(QDialogButtonBox.StandardButton.Ok).setText("Save Embedding Settings")
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        layout.addWidget(btns)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._save_settings)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _save_settings(self):
+        self.settings.setValue("auto_embed", self.chk_auto.isChecked())
+        self.settings.setValue("sidecar_people", self.chk_people.isChecked())
+        self.accept()
 
 
 class LearningStatsDialog(QDialog):

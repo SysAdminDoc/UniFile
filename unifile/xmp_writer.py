@@ -14,7 +14,10 @@ import os
 import re
 import tempfile
 import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
+from functools import wraps
+from typing import ParamSpec
 
 from unifile.cloud_storage import is_placeholder_file
 
@@ -37,6 +40,21 @@ _X       = f'{{{_NS["x"]}}}'
 
 _XPACKET_START_RE = re.compile(rb'<\?xpacket\s+begin[^?]*\?>', re.DOTALL)
 _XPACKET_END_RE   = re.compile(rb'<\?xpacket\s+end[^?]*\?>', re.DOTALL)
+_Args = ParamSpec('_Args')
+
+
+class UnreadableSidecar(ValueError):
+    """There's a sidecar, but it can't be read. Writing a new one would lose what another app put in it."""
+
+
+def _false_if_unreadable(write: Callable[_Args, bool]) -> Callable[_Args, bool]:
+    @wraps(write)
+    def wrapper(*args: _Args.args, **kwargs: _Args.kwargs) -> bool:
+        try:
+            return write(*args, **kwargs)
+        except UnreadableSidecar:
+            return False
+    return wrapper
 
 
 def _sidecar_path(file_path: str) -> str:
@@ -49,7 +67,7 @@ def sidecar_path(file_path: str) -> str:
 
 
 def _iso_now() -> str:
-    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def _strip_xpacket(raw: bytes) -> bytes:
@@ -94,8 +112,31 @@ def _find_desc(root: ET.Element) -> ET.Element | None:
     return None
 
 
+def _gather(root: ET.Element, desc: ET.Element) -> None:
+    """Move what's in the other descriptions of the file to *desc*.
+
+    exiftool writes one for each kind of field. Adobe's programs refuse a file with the same field in two of them.
+    """
+    about = f'{_RDF}about'
+    for rdf in root.iter(f'{_RDF}RDF'):
+        for other in rdf.findall(f'{_RDF}Description'):
+            if other is not desc and other.get(about, '') == desc.get(about, ''):
+                desc.attrib.update({key: value for key, value in other.attrib.items() if key not in desc.attrib})
+                desc.extend(other)
+                rdf.remove(other)
+
+
+def _value(desc: ET.Element, ns_prefix: str, local: str) -> str:
+    """Return a plain field. Lightroom writes those as attributes."""
+    el = desc.find(f'{ns_prefix}{local}')
+    return ((el.text or '') if el is not None else desc.get(f'{ns_prefix}{local}', '')).strip()
+
+
 def _set_text(desc: ET.Element, ns_prefix: str, local: str, value: str) -> None:
     key = f'{ns_prefix}{local}'
+    if key in desc.attrib:
+        desc.set(key, value)
+        return
     el = desc.find(key)
     if el is None:
         el = ET.SubElement(desc, key)
@@ -144,40 +185,57 @@ def _dedupe_text(values) -> list[str]:
 
 
 def _remove_value(desc: ET.Element, ns_prefix: str, local: str) -> None:
+    desc.attrib.pop(f'{ns_prefix}{local}', None)
     element = desc.find(f'{ns_prefix}{local}')
     if element is not None:
         desc.remove(element)
 
 
 def _load_sidecar_root(sidecar: str) -> tuple[ET.Element, ET.Element]:
-    """Load an XMP root and description, falling back to a fresh document."""
-    if os.path.isfile(sidecar):
+    """Load an XMP root and description, or start a new document when there's none.
+
+    Raises UnreadableSidecar for one that's damaged, or that isn't XMP.
+    """
+    name = os.path.basename(sidecar)
+    raw = b''
+    if os.path.lexists(sidecar):
         try:
-            raw = _strip_xpacket(open(sidecar, 'rb').read())
-            root = ET.fromstring(raw)
-            desc = _find_desc(root)
-            if desc is not None:
-                return root, desc
-        except Exception:
-            pass
-    root = _build_fresh_root()
-    return root, _find_desc(root)
+            with open(sidecar, 'rb') as handle:
+                raw = _strip_xpacket(handle.read())
+        except OSError as exc:
+            raise UnreadableSidecar(f"{name} can't be opened") from exc
+    if not raw:
+        root = _build_fresh_root()
+        return root, _find_desc(root)
+    try:
+        root = ET.fromstring(raw)
+    except (ET.ParseError, ValueError, LookupError) as exc:
+        raise UnreadableSidecar(f"{name} is damaged") from exc
+    desc = _find_desc(root)
+    if desc is None:
+        raise UnreadableSidecar(f"{name} isn't an XMP file")
+    _gather(root, desc)
+    return root, desc
+
+
+def _packet(root: ET.Element) -> bytes:
+    """Return an XMP root as the contents of a sidecar."""
+    _indent(root)
+    return ("<?xpacket begin='\ufeff' id='W5M0MpCehiHzreSzNTczkc9d'?>\n"
+            f"{ET.tostring(root, encoding='unicode')}\n<?xpacket end='w'?>").encode()
 
 
 def _write_sidecar_root(sidecar: str, root: ET.Element) -> bool:
     """Atomically write an XMP root, retaining the original on failure."""
     try:
-        _indent(root)
-        payload = ET.tostring(root, encoding='unicode', xml_declaration=False)
+        payload = _packet(root)
         directory = os.path.dirname(sidecar) or '.'
         os.makedirs(directory, exist_ok=True)
         fd, temp_path = tempfile.mkstemp(
             prefix='.unifile-', suffix='.xmp.tmp', dir=directory)
         try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                f.write("<?xpacket begin='\xef\xbb\xbf' id='W5M0MpCehiHzreSzNTczkc9d'?>\n")
+            with os.fdopen(fd, 'wb') as f:
                 f.write(payload)
-                f.write("\n<?xpacket end='w'?>")
             os.replace(temp_path, sidecar)
         finally:
             try:
@@ -189,6 +247,42 @@ def _write_sidecar_root(sidecar: str, root: ET.Element) -> bool:
         return False
 
 
+def _describe(desc: ET.Element, category: str, tags: Iterable[str]) -> None:
+    """Set the category and UniFile's tags. Keywords and a label from another app stay."""
+    before = _value(desc, _UF, 'Category')
+    tags = _dedupe_text(tags)
+    ours = {before.casefold()}
+    if tags:
+        ours.update(value.casefold() for value in _bag_values(desc, _UF, 'Tags'))
+        # Keep a UniFile-owned copy so later writes can replace only UniFile's
+        # tags while preserving keywords authored by other applications.
+        _set_bag(desc, _UF, 'Tags', tags)
+    subjects = _dedupe_text([category, *tags, *(value for value in _bag_values(desc, _DC, 'subject')
+                                                if value.casefold() not in ours)])
+    if subjects:
+        _set_bag(desc, _DC, 'subject', subjects)
+    # Lightroom keeps its color labels here.
+    if category and _value(desc, _XMP, 'Label') in ('', before):
+        _set_text(desc, _XMP, 'Label', category)
+    _set_text(desc, _UF, 'Category', category or '')
+    # When the sidecar changed. CreateDate and ModifyDate are about the photo itself.
+    _set_text(desc, _XMP, 'MetadataDate', _iso_now())
+
+
+def sidecar_with(file_path: str, category: str, tags: Iterable[str] = ()) -> bytes:
+    """Return what the sidecar of *file_path* holds once it has this category and these tags too.
+
+    Nothing is written. Raises UnreadableSidecar when there's one that can't be read.
+    """
+    sidecar = _sidecar_path(file_path)
+    if is_placeholder_file(sidecar):
+        raise UnreadableSidecar(f"{os.path.basename(sidecar)} is only in the cloud")
+    root, desc = _load_sidecar_root(sidecar)
+    _describe(desc, category, [*_bag_values(desc, _UF, 'Tags'), *tags])
+    return _packet(root)
+
+
+@_false_if_unreadable
 def write_sidecar(file_path: str,
                   category: str,
                   tags: list | None = None,
@@ -205,36 +299,10 @@ def write_sidecar(file_path: str,
 
     root, desc = _load_sidecar_root(sidecar)
 
-    now = _iso_now()
-
-    # dc:subject — Bag
-    subjects = [category] if category else []
-    if tags:
-        subjects.extend(t for t in tags if t and t not in subjects)
-    if subjects:
-        _set_bag(desc, _DC, 'subject', subjects)
-    if tags:
-        # Keep a UniFile-owned copy so later writes can replace only UniFile's
-        # tags while preserving keywords authored by other applications.
-        _set_bag(desc, _UF, 'Tags', _dedupe_text(tags))
-
-    # xmp:Label
-    if category:
-        _set_text(desc, _XMP, 'Label', category)
-
+    _describe(desc, category, tags or [])
     # xmp:Rating (skip 0 — "no rating" in XMP standard)
     if 0 < rating <= 5:
         _set_text(desc, _XMP, 'Rating', str(rating))
-
-    # xmp:CreateDate — only if not already present
-    if desc.find(f'{_XMP}CreateDate') is None:
-        _set_text(desc, _XMP, 'CreateDate', now)
-
-    # xmp:ModifyDate — always update
-    _set_text(desc, _XMP, 'ModifyDate', now)
-
-    # uf:Category / uf:Flag (UniFile proprietary)
-    _set_text(desc, _UF, 'Category', category or '')
     if flag:
         _set_text(desc, _UF, 'Flag', flag)
 
@@ -251,12 +319,8 @@ def read_sidecar(file_path: str) -> dict:
     if not os.path.isfile(sidecar):
         return {}
     try:
-        raw  = _strip_xpacket(open(sidecar, 'rb').read())
-        root = ET.fromstring(raw)
-        desc = _find_desc(root)
-        if desc is None:
-            return {}
-    except Exception:
+        _root, desc = _load_sidecar_root(sidecar)
+    except UnreadableSidecar:
         return {}
 
     result: dict = {}
@@ -271,9 +335,8 @@ def read_sidecar(file_path: str) -> dict:
     # xmp fields
     for local, key in [('Label', 'category'), ('Rating', 'rating'),
                        ('CreateDate', 'create_date'), ('ModifyDate', 'modify_date')]:
-        el = desc.find(f'{_XMP}{local}')
-        if el is not None and el.text:
-            result[key] = el.text
+        if value := _value(desc, _XMP, local):
+            result[key] = value
 
     # UniFile proprietary fields
     for local, key in [('Category', 'category'), ('Flag', 'flag')]:
@@ -310,28 +373,18 @@ def read_sidecar_tags(file_path: str) -> list[str]:
     if not os.path.isfile(sidecar) or is_placeholder_file(sidecar):
         return []
     try:
-        raw = _strip_xpacket(open(sidecar, 'rb').read())
-        root = ET.fromstring(raw)
-        desc = _find_desc(root)
-        if desc is None:
-            return []
-    except Exception:
+        _root, desc = _load_sidecar_root(sidecar)
+    except UnreadableSidecar:
         return []
     subjects = _bag_values(desc, _DC, 'subject')
-    category = next(
-        (desc.find(f'{namespace}{local}').text.strip()
-         for namespace, local in ((_UF, 'Category'), (_XMP, 'Label'))
-         if desc.find(f'{namespace}{local}') is not None
-         and desc.find(f'{namespace}{local}').text
-         and desc.find(f'{namespace}{local}').text.strip()),
-        '',
-    )
+    category = _value(desc, _UF, 'Category') or _value(desc, _XMP, 'Label')
     if category:
         subjects = [value for value in subjects
                     if value.casefold() != category.casefold()]
     return _dedupe_text([*subjects, *_bag_values(desc, _UF, 'Tags')])
 
 
+@_false_if_unreadable
 def write_sidecar_tags(file_path: str, tags: list[str] | None = None) -> bool:
     """Merge UniFile tags into the adjacent XMP sidecar without data loss.
 
@@ -359,7 +412,7 @@ def write_sidecar_tags(file_path: str, tags: list[str] | None = None) -> bool:
         _set_bag(desc, _UF, 'Tags', current_tags)
     else:
         _remove_value(desc, _UF, 'Tags')
-    _set_text(desc, _XMP, 'ModifyDate', _iso_now())
+    _set_text(desc, _XMP, 'MetadataDate', _iso_now())
     return _write_sidecar_root(sidecar, root)
 
 
@@ -388,12 +441,8 @@ def read_sidecar_fields(file_path: str) -> dict[str, str]:
     if not os.path.isfile(sidecar):
         return {}
     try:
-        raw = _strip_xpacket(open(sidecar, 'rb').read())
-        root = ET.fromstring(raw)
-        desc = _find_desc(root)
-        if desc is None:
-            return {}
-    except Exception:
+        _root, desc = _load_sidecar_root(sidecar)
+    except UnreadableSidecar:
         return {}
 
     prefix_by_uri = {uri: prefix for prefix, uri in _NS.items()}
@@ -416,6 +465,7 @@ def read_sidecar_fields(file_path: str) -> dict[str, str]:
     return result
 
 
+@_false_if_unreadable
 def write_sidecar_fields(file_path: str, fields: dict[str, object]) -> bool:
     """Update arbitrary existing XMP fields while preserving other metadata.
 
@@ -467,12 +517,13 @@ def write_sidecar_fields(file_path: str, fields: dict[str, object]) -> bool:
             else:
                 namespace = f'{{{uri_by_prefix[prefix]}}}'
                 _set_text(desc, namespace, local, value)
-        _set_text(desc, _XMP, 'ModifyDate', _iso_now())
+        _set_text(desc, _XMP, 'MetadataDate', _iso_now())
         return _write_sidecar_root(sidecar, root)
     except Exception:
         return False
 
 
+@_false_if_unreadable
 def write_editable_fields(file_path: str, fields: dict[str, object]) -> bool:
     """Update UniFile-managed batch-editor fields in the XMP sidecar.
 
@@ -523,5 +574,5 @@ def write_editable_fields(file_path: str, fields: dict[str, object]) -> bool:
                 _remove_value(desc, _UF, 'Flag')
             continue
 
-    _set_text(desc, _XMP, 'ModifyDate', _iso_now())
+    _set_text(desc, _XMP, 'MetadataDate', _iso_now())
     return _write_sidecar_root(sidecar, root)

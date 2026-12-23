@@ -31,9 +31,11 @@ All notable changes to UniFile will be documented in this file.
 - Folders that match all the way down show up as one duplicate. Compare with Library lists what a folder has that your library doesn't, what's different and what you already have.
 - With FFmpeg installed, the duplicate finder spots re-encoded and trimmed copies of a video and shows their frames side by side. It never ticks them for you.
 - Subtitles, `.nfo`, `.lrc`, `.xmp` and `.aae` files, the video half of a Live Photo and the picture folder of a saved web page move with their main file. They get its new name, and one undo brings them all back. This works in every sorting mode, Folder Rules, `unifile scan` and `unifile watch`. A subtitle on its own is still sorted by itself, and so is one that a folder rule asks for by its extension.
+- Tools > AI & Intelligence > XMP Sidecars saves the category and tags of every file you organize in a small `.xmp` file next to it, and the names of people in a photo if you want. The files themselves never change, and one undo takes the sidecars back.
 - When Windows, Qt or a photo library makes UniFile crash, the crash log gets the details and the next start tells you. Export Diagnostics includes them with your folder names taken out. Nothing is sent anywhere.
 
 ### Changed
+- XMP Sidecars takes the place of the old Metadata Embedding window, whose switch did nothing.
 - UniFile needs Python 3.11 or newer when you run it from source. The Windows app brings its own.
 - The libraries that open photos, PDFs, archives and Photoshop files start at newer, fixed versions.
 - The portable ZIP is about half the size, 325 MB instead of 627 MB.
@@ -49,6 +51,9 @@ All notable changes to UniFile will be documented in this file.
 - The Nexa SDK backend. The package it needs changed and it could no longer load a model. If you had it turned on, UniFile tells you once and uses Ollama.
 
 ### Fixed
+- Saving tags or a rating to an `.xmp` file keeps the color label and capture date that Lightroom wrote there. The old category goes away when you pick another one.
+- An `.xmp` file that's damaged is left as it is. Saving tags used to replace it, along with everything another app had put in it.
+- Tags saved after a scan go along when the file is moved. They used to stay behind in the old folder.
 - The photo map works again, and it works offline. Scan a folder with geotagged photos and click Map to see where they were taken. Nearby photos share a marker, and clicking a photo opens it. The map comes with the app, the ZIP included, and it doesn't connect to anything.
 - A folder rule that copies or zips a file and then recycles it checks that an earlier copy is still there, with the same content, before the original goes.
 - Moving files out of the inbox and undoing it no longer leaves tag files behind.

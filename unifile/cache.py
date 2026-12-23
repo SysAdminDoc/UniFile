@@ -322,8 +322,9 @@ def import_rules_bundle(filepath):
 # ── Undo / operation log ──────────────────────────────────────────────────────
 _UNDO_MAX_BATCHES = 50
 _UNDO_STACK_LOCK = threading.RLock()  # apply workers write the history from their own threads
-# Folders made and removed along the way belong to a batch, but nobody counts them as operations.
-_IS_OPERATION = "e.operation_json NOT LIKE '{\"type\":\"mkdir\"%' AND e.operation_json NOT LIKE '{\"type\":\"rmdir\"%'"
+# Folders made and removed along the way and sidecars written belong to a batch, but nobody counts them.
+_UNCOUNTED = ('mkdir', 'rmdir', 'write')
+_IS_OPERATION = ' AND '.join(f"e.operation_json NOT LIKE '{{\"type\":\"{kind}\"%'" for kind in _UNCOUNTED)
 
 
 def _operation_log_path(db_path=None) -> str:
@@ -548,7 +549,7 @@ def operation_log_count(db_path=None) -> int:
 def iter_operation_log_reverse(limit=None, batch_ids=None, db_path=None):
     """Yield applied operations newest-first without materializing the journal.
 
-    ``limit`` counts files. The folders made or removed for them come along on top.
+    ``limit`` counts files. The folders made or removed for them and their sidecars come along on top.
     Naming the batches also brings back files an earlier undo couldn't find.
     """
     if limit is not None and int(limit) <= 0:
@@ -585,7 +586,7 @@ def iter_operation_log_reverse(limit=None, batch_ids=None, db_path=None):
                 if left is not None:
                     if left == 0 and kind != 'mkdir':
                         return
-                    if kind not in {'mkdir', 'rmdir'}:
+                    if kind not in _UNCOUNTED:
                         left -= 1
                 yield {
                     'entry_id': row[0], 'batch_id': row[1],

@@ -749,7 +749,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         menu_ai.addAction("Whisper Audio...", self._open_whisper_settings)
         menu_ai.addAction("Semantic Search...", self._open_semantic_search)
         menu_ai.addAction("Semantic Search Settings...", self._open_semantic_settings)
-        menu_ai.addAction("Metadata Embedding...", self._open_embedding_settings)
+        menu_ai.addAction("XMP Sidecars...", self._open_sidecar_settings)
         menu_ai.addAction("Adaptive Learning...", self._open_learning_stats)
         self.menu_presets = menu_tools.addMenu("Category Presets")
         self._refresh_presets_menu()

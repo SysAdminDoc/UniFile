@@ -3,11 +3,11 @@
 from unifile.dialogs.advanced_settings import (
     AIProviderSettingsDialog,
     DiskSpaceSettingsDialog,
-    EmbeddingSettingsDialog,
     LearningStatsDialog,
     ScanThrottleSettingsDialog,
     SemanticSearchDialog,
     SemanticSearchSettingsDialog,
+    SidecarSettingsDialog,
     ThumbnailCacheSettingsDialog,
     WhisperSettingsDialog,
 )
@@ -70,7 +70,7 @@ __all__ = [
     'ScanThrottleSettingsDialog',
     'ThumbnailCacheSettingsDialog',
     'SemanticSearchSettingsDialog', 'SemanticSearchDialog',
-    'EmbeddingSettingsDialog', 'LearningStatsDialog',
+    'SidecarSettingsDialog', 'LearningStatsDialog',
     'SettingsHubDialog',
     'KeyboardShortcutsDialog',
     'CloudRemotesDialog',

@@ -256,13 +256,11 @@ class DialogsMixin:
                 f"Thumbnail cache cap saved: {dlg.spn_max_mb.value():,} MB"
             )
 
-    def _open_embedding_settings(self):
-        from unifile.dialogs.advanced_settings import EmbeddingSettingsDialog
-        dlg = EmbeddingSettingsDialog(self)
+    def _open_sidecar_settings(self):
+        from unifile.dialogs.advanced_settings import SidecarSettingsDialog
+        dlg = SidecarSettingsDialog(self, settings=self.settings)
         if dlg.exec():
-            self.settings.setValue("auto_embed", dlg.chk_auto.isChecked())
-            self.settings.setValue("embed_tags", dlg.chk_tags.isChecked())
-            self._log(f"Metadata embedding: auto={dlg.chk_auto.isChecked()}")
+            self._log(f"Sidecars after Organize: {'on' if dlg.chk_auto.isChecked() else 'off'}")
 
     def _open_convert_photos(self):
         from unifile.dialogs.convert_photos import ConvertPhotosDialog

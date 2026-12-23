@@ -8,17 +8,21 @@ Kinds of entries: ``move`` and ``rename`` (``src`` is where the item is now, ``d
 where it was), ``duplicate`` (``dst`` was removed because ``src`` holds the same
 bytes), ``hardlink`` (``dst`` became another name for ``src``), ``recycle`` (``dst`` is
 in the Recycle Bin), ``convert`` (``src`` was made from ``dst``, which is in the Recycle
-Bin), and ``mkdir`` and ``rmdir`` for folders made and removed along the way.
+Bin), ``write`` (``src`` is a small file UniFile wrote next to a file it moved, with what
+it held before), and ``mkdir`` and ``rmdir`` for folders made and removed along the way.
 """
 from __future__ import annotations
 
+import base64
 import errno
 import json
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import uuid
+import zlib
 from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -40,6 +44,8 @@ from unifile.fileops import (
 RUNNING = "running"
 _Seen = tuple[tuple[int, int], tuple[int, int]]  # the stamps of two files
 _HOUSEKEEPING = {"mkdir", "rmdir"}
+_UNCOUNTED = {*_HOUSEKEEPING, "write"}  # what comes along with the files someone moved
+_LARGEST_KEPT = 4 * 1024 * 1024  # bytes of a replaced file that go into the history
 _TEMP_COPY = re.compile(r"~[0-9a-f]{12}" + re.escape(fileops.TEMP_SUFFIX))
 _NOT_WRITTEN = "The undo history couldn't be written, so nothing was changed."
 
@@ -90,9 +96,9 @@ class Journal:
 
     @property
     def ops(self) -> list[dict[str, Any]]:
-        """The changes made so far, without the folders made and removed along the way."""
+        """The changes made so far, without the folders and small files that came along."""
         return [entry["operation"] for entry in self._entries
-                if entry["operation"]["type"] not in _HOUSEKEEPING]
+                if entry["operation"]["type"] not in _UNCOUNTED]
 
     # Writing the history ---------------------------------------------------
 
@@ -498,6 +504,58 @@ class Journal:
             return target
         raise StepError("Other files keep taking that name.")
 
+    def write(self, path: str, content: bytes) -> None:
+        """Create or replace a small file that UniFile makes itself, such as a sidecar.
+
+        The history keeps what it held before, so undo can bring that back.
+        """
+        path = os.path.abspath(path)
+        old: dict[str, Any] = {}
+        temp = fileops.temp_name(os.path.dirname(path))
+        try:
+            if os.path.lexists(path):
+                info = os.lstat(path)
+                if not stat.S_ISREG(info.st_mode) or fileops.leads_elsewhere(info):
+                    raise StepError(f"{os.path.basename(path)} is a folder or a link, so it was left alone.")
+                if fileops._in_cloud(info):
+                    raise StepError(f"{os.path.basename(path)} is only in the cloud, so it was left alone.")
+                if info.st_size > _LARGEST_KEPT:
+                    raise StepError(f"{os.path.basename(path)} is too big to be kept in the undo history.")
+                with open(path, "rb") as file:
+                    before = file.read()
+                if before == content:
+                    return
+                old = {"original_size": len(before), "original_mtime_ns": info.st_mtime_ns,
+                       "before": base64.b64encode(zlib.compress(before)).decode("ascii")}
+            with open(temp, "xb") as file:
+                file.write(content)
+            fileops._flush(temp)
+            size, mtime_ns = fileops.stamp(temp)
+        except OSError as exc:
+            fileops._discard(temp)
+            fileops._raise_readable(exc, path)
+        try:
+            entry = self._begin({"type": "write", "src": path, "dst": "", "timestamp": datetime.now().isoformat(),
+                                 "size": size, "mtime_ns": mtime_ns, "temp": temp, **old})
+        except BaseException:
+            fileops._discard(temp)
+            raise
+        try:
+            if not old:
+                fileops._rename_new(temp, path)
+            elif not _is_back(path, old["original_size"], old["original_mtime_ns"]):
+                raise StepError(f"{os.path.basename(path)} was changed by another program, so it was left alone.")
+            else:
+                with fileops.unlocked(path):
+                    os.replace(temp, path)
+        except (StepError, OSError) as exc:
+            fileops._discard(temp)
+            self._drop(entry)
+            if isinstance(exc, StepError):
+                raise
+            fileops._raise_readable(exc, path)
+        self._done(entry)
+
     def _remove_empty(self, folder: str) -> None:
         try:
             if os.listdir(folder):
@@ -580,7 +638,7 @@ def _finish_batch(conn: sqlite3.Connection, batch_id: int | None, **meta: Any) -
     if not kinds:
         conn.execute("DELETE FROM operation_batches WHERE batch_id=?", (batch_id,))
         return 0
-    count = sum(1 for kind in kinds if kind not in _HOUSEKEEPING) or len(kinds)
+    count = sum(1 for kind in kinds if kind not in _UNCOUNTED) or len(kinds)
     row = conn.execute("SELECT metadata_json FROM operation_batches WHERE batch_id=?", (batch_id,)).fetchone()
     metadata = {**json.loads(row[0] or "{}"), **meta}
     metadata.pop("lock", None)
@@ -639,6 +697,16 @@ def _standing(operation: dict[str, Any]) -> str:
     size, mtime_ns = operation.get("size"), operation.get("mtime_ns")
     old = (operation.get("original_size"), operation.get("original_mtime_ns")) if kind == "convert" else (size, mtime_ns)
     taken = NameTaken("another file is in its old place now.")
+    if kind == "write":
+        if away := _drive_away(src):
+            raise StepError(f"{away} isn't connected. Try again when it is.")
+        if not os.path.lexists(src):
+            return "gone"
+        if not _changed(src, size, mtime_ns):
+            return "ready"
+        if _is_back(src, operation.get("original_size"), operation.get("original_mtime_ns")):
+            return "back"
+        raise StepError("it was changed after UniFile wrote it, so it was left as it is.")
     if kind == "recycle":
         if _is_back(dst, *old):
             return "back"
@@ -707,6 +775,9 @@ def _undo_one(operation: dict[str, Any]) -> str:
         if standing == "twice":
             _remove_made(src)
         return "skipped" if standing == "gone" else "undone"
+    if kind == "write":
+        _unwrite(src, operation)
+        return "undone"
     if kind == "recycle":
         fileops.restore_recycled(dst, operation.get("size"), operation.get("mtime_ns"))
         return "undone"
@@ -728,6 +799,23 @@ def _undo_one(operation: dict[str, Any]) -> str:
         return "undone"
     fileops.move_folder(src, dst)
     return "undone"
+
+
+def _unwrite(path: str, operation: dict[str, Any]) -> None:
+    """Give a file UniFile wrote its old contents and date back, or remove it when it was new."""
+    if operation.get("before") is None:
+        _remove_made(path)
+        return
+    temp = fileops.temp_name(os.path.dirname(path))
+    try:
+        with open(temp, "xb") as file:
+            file.write(zlib.decompress(base64.b64decode(operation["before"])))
+        os.utime(temp, ns=(operation["original_mtime_ns"], operation["original_mtime_ns"]))
+        with fileops.unlocked(path):
+            os.replace(temp, path)
+    except OSError as exc:
+        fileops._discard(temp)
+        fileops._raise_readable(exc, path)
 
 
 def _split_link(kept: str, link: str, operation: dict[str, Any]) -> None:
@@ -770,7 +858,7 @@ def can_undo(entries: list[dict[str, Any]]) -> bool:
     """Return whether undoing *entries* would put anything back right now."""
     places = _places(entries)
     for entry in entries:
-        if entry["operation"].get("type") in _HOUSEKEEPING:
+        if entry["operation"].get("type") in _UNCOUNTED:
             continue
         try:
             if _standing(entry["operation"]) != "gone":
@@ -799,7 +887,7 @@ def undo_entries(conn: sqlite3.Connection, entries: list[dict[str, Any]]) -> dic
     made: list[dict[str, Any]] = []  # folders the run made, which can't go until every file has left them
     for entry in entries:
         operation = entry["operation"]
-        housekeeping = operation.get("type") in _HOUSEKEEPING
+        kind = operation.get("type")
         tried.add(entry["entry_id"])
         try:
             if (blocker := _in_the_way(places, entry, tried)) is not None:
@@ -814,13 +902,13 @@ def undo_entries(conn: sqlite3.Connection, entries: list[dict[str, Any]]) -> dic
             result["problems"].append(f"{os.path.basename(str(operation.get('dst') or operation.get('src') or '?'))}: "
                                       f"{exc}")
             continue
-        if housekeeping and status == "skipped":
+        if kind in _HOUSEKEEPING and status == "skipped":
             made.append(entry)
             continue
         _set_status(conn, entry, status)
         if status == "undone":
             result["undone"].append(entry["entry_id"])
-        if housekeeping:
+        if kind in _UNCOUNTED:
             continue
         if status == "undone":
             result["restored"] += 1
@@ -866,6 +954,11 @@ def _happened(operation: dict[str, Any]) -> bool:
     src, dst = str(operation.get("src") or ""), str(operation.get("dst") or "")
     if kind == "mkdir":
         return os.path.isdir(src)
+    if kind == "write":
+        if _drive_away(src) or os.path.lexists(src) and not _changed(src, operation["size"], operation["mtime_ns"]):
+            return True
+        fileops._discard(str(operation.get("temp") or ""))
+        return False
     if not os.path.lexists(dst):  # it left. Where it went may be a drive that's unplugged right now
         return True
     if kind == "rmdir":
