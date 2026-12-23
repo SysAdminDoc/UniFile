@@ -15,8 +15,9 @@ from typing import Any
 
 from unifile import keep_rules
 from unifile.config import _APP_DATA_DIR
-from unifile.duplicates import DupInfo
+from unifile.duplicates import DupInfo, ScanCancelled, mark_folders
 from unifile.fileops import path_key
+from unifile.folder_compare import contents
 from unifile.sqlite_policy import connect_sqlite
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ CREATE TABLE facts (path TEXT, kind TEXT, size INTEGER, mtime_ns INTEGER, number
                     PRIMARY KEY (path, kind)) WITHOUT ROWID;
 CREATE TABLE scans (id INTEGER PRIMARY KEY, root TEXT, taken REAL, finished INTEGER, groups INTEGER, files INTEGER);
 CREATE TABLE members (scan INTEGER REFERENCES scans ON DELETE CASCADE, path TEXT, place INTEGER, grp INTEGER,
-                      kind TEXT, size INTEGER, mtime_ns INTEGER, pixels INTEGER, bitrate INTEGER,
+                      kind TEXT, files INTEGER, size INTEGER, mtime_ns INTEGER, pixels INTEGER, bitrate INTEGER,
                       kept INTEGER, ticked INTEGER DEFAULT 0, PRIMARY KEY (scan, path)) WITHOUT ROWID;
 """
 
@@ -173,9 +174,9 @@ class DuplicateStore:
             number = db.execute(
                 "INSERT INTO scans (root, taken, finished, groups, files) VALUES (?,?,?,?,?)",
                 (root, time.time(), finished, len({info.group_id for info in found.values()}), len(found))).lastrowid
-            db.executemany("INSERT INTO members VALUES (?,?,?,?,?,?,?,?,?,?,0)", (
-                (number, path, place, info.group_id, info.kind, *(info.stamp or (-1, -1)), info.pixels, info.bitrate,
-                 info.is_original)
+            db.executemany("INSERT INTO members VALUES (?,?,?,?,?,?,?,?,?,?,?,0)", (
+                (number, path, place, info.group_id, info.kind, info.files, *(info.stamp or (-1, -1)), info.pixels,
+                 info.bitrate, info.is_original)
                 for place, (path, info) in enumerate(found.items())))
             db.execute("DELETE FROM scans WHERE id NOT IN (SELECT id FROM scans ORDER BY id DESC LIMIT ?)",
                        (_KEEP_SCANS,))
@@ -201,9 +202,17 @@ class DuplicateStore:
             return None
         saved = SavedScan(scan, row[0], row[1], bool(row[2]), os.path.isdir(row[0]))
         members = self._run(lambda db: db.execute(
-            "SELECT path, grp, kind, size, mtime_ns, pixels, bitrate, kept, ticked FROM members WHERE scan=? "
+            "SELECT path, grp, kind, files, size, mtime_ns, pixels, bitrate, kept, ticked FROM members WHERE scan=? "
             "ORDER BY place", (scan,)).fetchall(), [])
-        if saved.reachable and not saved.add(members, rules, cancel):
+
+        def keep_going():
+            if cancel():
+                raise ScanCancelled
+
+        try:
+            if saved.reachable:
+                saved.add(members, rules, keep_going)
+        except ScanCancelled:
             return None
         self.save_marks(scan, saved.dropped)
         return saved
@@ -233,18 +242,21 @@ class SavedScan:
     changed: int = 0
     dropped: dict[str, tuple[bool, bool]] = field(default_factory=dict)  # new marks where another copy stays now
 
-    def add(self, rows: list[tuple], rules: list[dict[str, Any]], cancel) -> bool:
+    def add(self, rows: list[tuple], rules: list[dict[str, Any]], keep_going) -> None:
         now = {}
-        for path, *_rest in rows:
-            if cancel():
-                return False
-            now[path] = identity(path)
-        as_scanned = {here[2] or path for path, _group, _kind, size, mtime_ns, *_rest in rows
+        for path, _group, kind, *_rest in rows:
+            keep_going()
+            if kind == "Folder":
+                inside = contents(path, keep_going)
+                now[path] = inside.identity() if inside.files else None
+            else:
+                now[path] = identity(path)
+        as_scanned = {here[2] or path for path, _group, _kind, _files, size, mtime_ns, *_rest in rows
                       if (here := now[path]) and here[:2] == (size, mtime_ns)}
         names: dict[str, str] = {}  # each file by its number, and the first name it has here
         groups: dict[int, dict[str, DupInfo]] = {}
         kept_then, ticked_then = set(), set()
-        for path, group, kind, size, mtime_ns, pixels, bitrate, kept, ticked in rows:
+        for path, group, kind, files, size, mtime_ns, pixels, bitrate, kept, ticked in rows:
             here = now[path]
             if here is None:
                 self.gone += 1
@@ -254,20 +266,20 @@ class SavedScan:
             changed = number not in as_scanned  # a copy that was linked since is another name for a scanned file
             self.changed += changed
             groups.setdefault(group, {})[path] = DupInfo(
-                group_id=group, kind=kind, stamp=(size, mtime_ns) if changed else here[:2], pixels=pixels,
-                bitrate=bitrate, is_perceptual=kind != "Exact", is_semantic=kind == "Semantic", changed=changed,
-                linked_to="" if first == path else first)
+                group_id=group, kind=kind, files=files, stamp=(size, mtime_ns) if changed else here[:2],
+                pixels=pixels, bitrate=bitrate, is_perceptual=kind not in ("Exact", "Folder"),
+                is_semantic=kind == "Semantic", changed=changed, linked_to="" if first == path else first)
             if kept:
                 kept_then.add(path)
             if ticked and not changed:
                 ticked_then.add(path)
-        for members in groups.values():
-            if len(members) < 2:
-                continue
-            keep_rules.settle(list(members.items()), rules)
+        listed = [members for members in groups.values() if len(members) > 1]
+        for members in listed:
             self.found.update(members)
+        mark_folders(self.found)
+        for members in listed:
+            keep_rules.settle(list(members.items()), rules)
             if any(info.is_original and path in kept_then for path, info in members.items()):
                 self.ticked |= ticked_then & members.keys()
             else:
                 self.dropped.update((path, (False, info.is_original)) for path, info in members.items())
-        return True

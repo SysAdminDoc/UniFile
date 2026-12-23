@@ -311,6 +311,15 @@ def physical_files(file_entries: list, keep_going=lambda: None) -> tuple[list, d
     return entries, links, stamps
 
 
+def outer_folder(path: str, folders) -> str:
+    """Return the nearest of *folders* that *path* is in, or an empty text."""
+    while (parent := os.path.dirname(path)) != path:
+        if parent in folders:
+            return parent
+        path = parent
+    return ''
+
+
 class ScanCancelled(Exception):
     """The scan was told to stop."""
 
@@ -331,6 +340,20 @@ class DupInfo:
     pixels: int = 0            # only look-alikes differ in these two, 0 is unknown
     bitrate: int = 0
     changed: bool = False      # it isn't what it was when the scan was saved
+    files: int = 0             # how many are in it, for a folder
+    with_folder: str = ''      # the folder it's in, when that one is listed as a whole and decided there
+
+    @property
+    def stays(self) -> bool:
+        """Whether it can't be ticked by itself."""
+        return self.protected or bool(self.with_folder)
+
+
+def mark_folders(found: dict[str, DupInfo]) -> None:
+    """Note for everything in *found* whether a folder it's in is listed as a whole."""
+    folders = {path for path, info in found.items() if info.kind == 'Folder'}
+    for path, info in found.items():
+        info.with_folder = outer_folder(path, folders) if folders else ''
 
 
 class ProgressiveDuplicateDetector:
@@ -376,6 +399,8 @@ class ProgressiveDuplicateDetector:
         self._group_counter = 0
         self._cancel = None
         self._stamps = {}
+        self._links = {}
+        self._root, self._small = '', {}
 
     def _keep_going(self) -> None:
         if self._cancel is not None and self._cancel():
@@ -393,19 +418,53 @@ class ProgressiveDuplicateDetector:
         """List *paths* as copies of each other. Which one stays is settled at the end."""
         found = {}
         for path in paths:
-            pixels = bitrate = 0
-            if kind != 'Exact':  # exact copies are the same in both
+            found[path] = info = self.DupInfo(kind=kind, stamp=self._stamps.get(path), is_semantic=kind == 'Semantic')
+            if kind not in ('Exact', 'Folder'):  # exact copies are the same in both
                 self._keep_going()
-                pixels, bitrate = quality(path)
-            found[path] = self.DupInfo(kind=kind, stamp=self._stamps.get(path), is_perceptual=kind != 'Exact',
-                                       is_semantic=kind == 'Semantic', pixels=pixels, bitrate=bitrate)
+                info.is_perceptual = True
+                info.pixels, info.bitrate = quality(path)
         gid = self._next_group()
         for info in found.values():
             info.group_id = gid
             info.detail = f"Group {gid}" + (f" ({kind.lower()}{match})" if kind != 'Exact' else "")
         self.dup_map.update(found)
 
-    def detect(self, file_entries: list, log_cb=None, progress_cb=None, cancel=None) -> dict:
+    def _find_folders(self, log_cb=None) -> None:
+        """List folders that are the same through every level as one group each."""
+        if not self._root or not (self.dup_map or self._links):
+            return
+        from unifile.folder_compare import contents, identical_folders
+        names = {name: first for first, others in self._links.items() for name in (first, *others)}
+        sizes = {**self._small, **{path: stamp[0] for path, stamp in self._stamps.items()}}
+
+        def content(path):
+            first = names.get(path, path)
+            if first in self.dup_map:
+                return self.dup_map[first].group_id
+            if path in names:
+                return first
+            if not sizes[path]:
+                return 0  # the groups start at 1
+            if path not in self._small:
+                return None  # it was compared, and there's no copy of it
+            if sizes[path] > self.PARTIAL_SIZE:
+                return self._fact(path, 'all', self._hash_full)
+            return self._fact(path, 'start', lambda path: self._hash_partial(path, offset=0, size=self.PARTIAL_SIZE))
+
+        groups = identical_folders(self._root, sizes, {*self.dup_map, *names}, content, self._keep_going)
+        for folders in groups:
+            first_with = {}
+            self._add_group(folders, 'Folder')
+            for folder in folders:
+                now, info = contents(folder, self._keep_going), self.dup_map[folder]
+                *info.stamp, number = now.identity()
+                info.stamp, info.files = tuple(info.stamp), len(now.files)
+                if (other := first_with.setdefault(number, folder)) != folder:
+                    info.linked_to = other
+        if log_cb and groups:
+            log_cb(f"  [DEDUP] {len(groups)} group(s) of identical folders")
+
+    def detect(self, file_entries: list, log_cb=None, progress_cb=None, cancel=None, root='', small=None) -> dict:
         """Run the full progressive pipeline on a list of (Path, size) tuples.
 
         Args:
@@ -414,6 +473,9 @@ class ProgressiveDuplicateDetector:
             progress_cb:  optional (current, total) progress callback
             cancel:       optional check. ScanCancelled is raised soon after it returns True,
                           and ``dup_map`` holds what was found until then
+            root:         optional folder. The ones below it that are identical through every level
+                          are listed as one group, instead of all the files in them
+            small:        {filepath: size} of the files in *root* that aren't compared by themselves
 
         Returns:
             dict mapping filepath → DupInfo for ALL duplicates found.
@@ -423,6 +485,7 @@ class ProgressiveDuplicateDetector:
         self.unreadable.clear()
         self._group_counter = 0
         self._cancel = cancel
+        self._root, self._small = root, small or {}
         in_cloud = set()
         for path, _size in file_entries:
             self._keep_going()
@@ -432,14 +495,14 @@ class ProgressiveDuplicateDetector:
             file_entries = [entry for entry in file_entries if entry[0] not in in_cloud]
             if log_cb:
                 log_cb(f"  [DEDUP] {len(in_cloud)} cloud only, not compared")
-        entries, links, self._stamps = physical_files(file_entries, self._keep_going)
-        hidden = len(file_entries) - len(entries) - sum(len(names) for names in links.values())
+        entries, self._links, self._stamps = physical_files(file_entries, self._keep_going)
+        hidden = len(file_entries) - len(entries) - sum(len(names) for names in self._links.values())
         if log_cb and hidden:
             log_cb(f"  [DEDUP] {hidden} path(s) lead to a file that's already in the list")
         try:
             self._find_duplicates(entries, log_cb, progress_cb)
         finally:  # a stopped scan keeps what it found
-            self._add_links(links)
+            self._add_links()
             self._settle_groups()
         if log_cb and self.unreadable:
             log_cb(f"  [DEDUP] {len(self.unreadable)} couldn't be read, not compared")
@@ -447,10 +510,15 @@ class ProgressiveDuplicateDetector:
 
     def _settle_groups(self) -> None:
         """Pick the copy to keep in every group."""
+        mark_folders(self.dup_map)
         groups = defaultdict(list)
         for path, info in self.dup_map.items():
             groups[info.group_id].append((path, info))
         for members in groups.values():
+            if all(info.with_folder for _path, info in members):  # nothing is left to decide about these
+                for path, _info in members:
+                    del self.dup_map[path]
+                continue
             keep_rules.settle(members, self.rules)
             kept = next(os.path.basename(path) for path, info in members if info.is_original)
             for _path, info in members:
@@ -459,9 +527,9 @@ class ProgressiveDuplicateDetector:
                         else f"{'near-' if info.is_perceptual else ''}duplicate of {kept}")
                 info.detail = f"{info.detail}: {role}"
 
-    def _add_links(self, links: dict) -> None:
+    def _add_links(self) -> None:
         """List hard links next to the file they already share their space with."""
-        for first, names in links.items():
+        for first, names in self._links.items():
             if first not in self.dup_map:
                 self._add_group([first])
             for name in names:
@@ -572,7 +640,8 @@ class ProgressiveDuplicateDetector:
             yield from (group for group in bucket.values() if len(group) > 1)
 
     def _run_optional_stages(self, file_entries: list, log_cb=None):
-        """Run optional visual/audio stages in a stable, non-overwriting order."""
+        """Run what comes after the exact copies in a stable, non-overwriting order."""
+        self._find_folders(log_cb)
         self._run_perceptual(file_entries, log_cb)
         self._run_semantic(file_entries, log_cb)
         self._run_audio_fingerprint(file_entries, log_cb)

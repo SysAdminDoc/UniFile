@@ -1,6 +1,8 @@
 """The duplicate finder: what counts as a copy, and what happens to the ticked ones."""
+import ctypes
 import os
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -43,9 +45,10 @@ def junction(link, target):
         link.symlink_to(target, target_is_directory=True)
 
 
-def scan(panel, qtbot, home):
+def scan(panel, qtbot, home, everything=True):
     panel.txt_path.setText(str(home))
-    panel.spn_min.setCurrentIndex(0)
+    if everything:
+        panel.spn_min.setCurrentIndex(0)
     panel._start_scan()
     qtbot.waitUntil(panel.btn_scan.isEnabled, timeout=20_000)
 
@@ -56,7 +59,8 @@ def rows(panel):
 
 def tick(panel, *names):
     for name, row in rows(panel).items():
-        row.setCheckState(0, module.Qt.CheckState.Checked if name in names else module.Qt.CheckState.Unchecked)
+        if name in names or row.data(0, module.Qt.ItemDataRole.CheckStateRole) is not None:
+            row.setCheckState(0, module.Qt.CheckState.Checked if name in names else module.Qt.CheckState.Unchecked)
 
 
 def ticked(panel):
@@ -621,3 +625,180 @@ def test_stop_ends_an_action_between_two_files_and_in_the_middle_of_a_big_one(ho
     assert len(list(home.rglob("*.txt"))) == 3
     assert panel.lbl_status.text() == (
         "0 deleted, 1 left alone (the reasons are in the list), 1 not reached before you stopped it.")
+
+
+def fill(folder, files):
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+        os.utime(folder / name, (1_000_000, 1_000_000))
+    return folder
+
+
+TRIP = {"a.jpg": "one" * 900, "b.txt": "two" * 900, "deep/er/c.txt": "three" * 900}
+
+
+def folder_groups(panel):
+    return [[os.path.basename(path) for _row, path, _info in panel._rows(group)]
+            for group in panel._all_groups() if group.text(4) == "Folder"]
+
+
+def test_folders_that_are_the_same_through_every_level_are_one_group(home, panel, qtbot):
+    for name in ("Old", "New"):
+        fill(home / name / "Trip", TRIP)
+        (home / name / "Trip" / "empty").mkdir()
+    fill(home, {"loose.txt": TRIP["b.txt"]})
+    fill(home / "Other", {**TRIP, "a.jpg": "ONE" * 900})
+    scan(panel, qtbot, home)
+    # Old and New are the outermost ones, and deep in Other is another copy of their deep folder.
+    assert sorted(folder_groups(panel)) == [["New", "Old"], ["deep", "deep", "deep"]]
+    assert "2 folders with the same 3 files, decided by: first in the list" in panel._all_groups()[0].text(1)
+    text = next(group for group in panel._all_groups() if group.text(4) == "Exact")
+    assert text.text(1).endswith("4 files, decided by: whole folder, then first in the list")
+    marks = {path: (row.text(4), row.data(0, module.Qt.ItemDataRole.CheckStateRole) is not None)
+             for row, path, _info in panel._rows(text)}
+    assert marks == {str(home / "New" / "Trip" / "b.txt"): ("KEEP", False),
+                     str(home / "Old" / "Trip" / "b.txt"): ("WITH ITS FOLDER", False),
+                     str(home / "Other" / "b.txt"): ("DUPLICATE", True), str(home / "loose.txt"): ("DUPLICATE", True)}
+    panel._auto_select()
+    sizes = {name: len(text) for name, text in TRIP.items()}
+    assert panel.lbl_summary.text().startswith("3 duplicate groups  •  6 duplicate files  •  " + module.format_size(
+        sum(sizes.values()) + sizes["deep/er/c.txt"] + 2 * sizes["b.txt"]))
+
+
+@pytest.mark.parametrize("change", ["content", "small content", "name", "extra file", "empty folder", "link", "project",
+                                    "ignored", "cloud"])
+def test_folders_that_differ_anywhere_are_not_one_group(home, panel, qtbot, change):
+    fill(home / "Old", {**TRIP, "deep/tiny.txt": "tiny"})
+    new = fill(home / "New", {**TRIP, "deep/tiny.txt": "tiny"})
+    if change == "content":
+        fill(new, {"deep/er/c.txt": "THREE" * 900})
+    elif change == "small content":
+        fill(new, {"deep/tiny.txt": "TINY"})
+    elif change == "name":
+        (new / "deep" / "er" / "c.txt").rename(new / "deep" / "er" / "d.txt")
+    elif change == "extra file":
+        fill(new, {"deep/er/d.txt": ""})
+    elif change == "empty folder":
+        (new / "deep" / "more").mkdir()
+    elif change == "link":
+        junction(new / "deep" / "elsewhere", home / "Old" / "deep")
+    elif change == "project":
+        fill(new, {"deep/code/.git/config": "x" * 2000})
+    elif change == "ignored":
+        fill(home, {".unifile_ignore": "secret.txt\n"})
+        fill(new, {"deep/secret.txt": "x" * 2000})
+    elif os.name == "nt":
+        ctypes.windll.kernel32.SetFileAttributesW(str(fill(new, {"deep/far.txt": "far"}) / "deep" / "far.txt"), 0x1000)
+    else:
+        pytest.skip("only Windows marks files as online only")
+    panel.spn_min.setCurrentIndex(1)  # 1 KB, so the tiny files aren't compared by themselves
+    scan(panel, qtbot, home, everything=False)
+    assert folder_groups(panel) == ([["er", "er"]] if change not in ("content", "name", "extra file") else [])
+
+
+def test_small_files_count_in_a_folder_but_never_make_a_group(home, panel, qtbot):
+    for name in ("Old", "New"):
+        fill(home / name, {"big.txt": "big" * 900, "tiny.txt": "tiny"})
+        fill(home / f"{name} notes", {"tiny.txt": "tiny"})
+    panel.spn_min.setCurrentIndex(1)
+    scan(panel, qtbot, home, everything=False)
+    assert folder_groups(panel) == [["New", "Old"]] and len(panel._groups) == 1
+
+
+@pytest.mark.parametrize("action", [pytest.param(RECYCLE, marks=pytest.mark.skipif(os.name != "nt", reason="Windows")),
+                                    DELETE])
+def test_removing_a_folder_takes_only_what_the_other_one_has(home, panel, qtbot, action):
+    for name in ("Keep", "Spare"):
+        fill(home / name, TRIP)
+        (home / name / "empty").mkdir()
+    fill(home, {"loose.txt": TRIP["b.txt"]})
+    scan(panel, qtbot, home)
+    fill(home / "Spare", {"deep/new.txt": "made after the scan", "a.jpg": "changed after it"})
+    tick(panel, "Spare", "loose.txt")
+    apply(panel, qtbot, action)
+    left = sorted(path.relative_to(home).as_posix() for path in home.rglob("*") if path.is_file())
+    assert left == ["Keep/a.jpg", "Keep/b.txt", "Keep/deep/er/c.txt", "Spare/a.jpg", "Spare/deep/new.txt"]
+    assert "Left alone: 2 of its 4 files stayed." in rows(panel)["Spare"].text(4)
+    assert not (home / "Spare" / "deep" / "er").exists()
+
+    (home / "Spare" / "deep" / "new.txt").unlink()
+    fill(home / "Spare", TRIP)
+    tick(panel, "Spare")
+    with qtbot.waitSignal(panel.undo_available, raising=action == RECYCLE, timeout=3_000):
+        apply(panel, qtbot, action)
+    assert not (home / "Spare").exists() and panel._groups == {}
+    if action == RECYCLE:
+        done = cache.replay_operation_log(batch_ids=[max(batch["operation_batch_id"] for batch in cache.load_operation_batches())])
+        assert (done["restored"], done["problems"]) == (3, [])
+        assert (home / "Spare" / "deep" / "er" / "c.txt").read_text() == TRIP["deep/er/c.txt"]
+
+
+def test_a_copy_outside_can_go_once_the_folders_are_settled(home, panel, qtbot):
+    for name in ("Keep", "Spare"):
+        fill(home / name, TRIP)
+    fill(home, {"loose.txt": TRIP["b.txt"]})
+    scan(panel, qtbot, home)
+    tick(panel, "Spare")
+    apply(panel, qtbot, DELETE)
+    assert {path: row.text(4) for path, row in rows(panel).items()} == {"b.txt": "KEEP", "loose.txt": "DUPLICATE"}
+    assert rows(panel)["b.txt"].data(0, module.Qt.ItemDataRole.CheckStateRole) is not None
+    assert panel._all_groups()[0].text(1).endswith("2 files, decided by: first in the list")
+
+
+def test_linking_and_moving_a_folder(home, panel, qtbot, tmp_path, monkeypatch):
+    for name in ("Keep", "Spare"):
+        fill(home / name, TRIP)
+    scan(panel, qtbot, home)
+    os.remove(home / "Spare" / "a.jpg")
+    os.link(home / "Keep" / "a.jpg", home / "Spare" / "a.jpg")  # part of it is linked already
+    tick(panel, "Spare")
+    apply(panel, qtbot, LINK)
+    assert all(os.path.samefile(home / "Keep" / name, home / "Spare" / name) for name in TRIP)
+    assert rows(panel)["Spare"].text(4) == "ALREADY LINKED"
+    for again in (panel, reopened(panel, qtbot)):
+        assert rows(again)["Spare"].text(4) == "ALREADY LINKED"
+    scan(panel, qtbot, home)
+    assert folder_groups(panel) == [["Keep", "Spare"]] and rows(panel)["Spare"].text(4) == "ALREADY LINKED"
+
+    monkeypatch.setattr(module.QFileDialog, "getExistingDirectory", lambda *_args: str(tmp_path / "Moved"))
+    fill(home / "Spare", {"new.txt": "made after the scan"})
+    tick(panel, "Spare")
+    apply(panel, qtbot, MOVE)
+    assert "It has changed since the scan" in rows(panel)["Spare"].text(4) and not (tmp_path / "Moved").exists()
+    (home / "Spare" / "new.txt").unlink()
+    tick(panel, "Spare")
+    apply(panel, qtbot, MOVE)
+    assert not (home / "Spare").exists()
+    assert sorted(path.name for path in (tmp_path / "Moved" / "Spare").rglob("*.*")) == ["a.jpg", "b.txt", "c.txt"]
+
+
+def test_keep_rules_know_folders(home, panel, qtbot):
+    for name in ("Old", "New"):
+        fill(home / name, TRIP)
+    prefer = {"kind": "folder", "on": True, "value": [str(home / "Old")]}
+    panel._use_rules(keep_rules.normalize([prefer]))
+    scan(panel, qtbot, home)
+    assert rows(panel)["Old"].text(4) == "KEEP" and "decided by: Old folder" in panel._all_groups()[0].text(1)
+    panel._use_rules(keep_rules.normalize([
+        prefer, {"kind": "protected", "on": True, "value": [str(home / "New" / "deep")]}]))
+    assert rows(panel)["New"].text(4) == "PROTECTED"
+
+
+def test_a_saved_scan_opens_with_its_folders(home, panel, qtbot):
+    for name in ("Keep", "Spare", "Third"):
+        fill(home / name, TRIP)
+    fill(home, {"loose.txt": TRIP["b.txt"]})
+    scan(panel, qtbot, home)
+    panel._auto_select()
+    before = {name: row.text(4) for name, row in rows(panel).items()}
+    again = reopened(panel, qtbot)
+    assert {name: row.text(4) for name, row in rows(again).items()} == before
+    assert ticked(again) == ["Spare", "Third", "loose.txt"]
+    again.stop()
+    fill(home / "Spare", {"deep/er/c.txt": "changed since"})
+    shutil.rmtree(home / "Third")
+    again = reopened(panel, qtbot)
+    assert folder_groups(again) == [["Keep", "Spare"]]
+    assert rows(again)["Spare"].text(4) == "CHANGED" and ticked(again) == ["loose.txt"]
+    assert "2 files are gone. 1 was changed" in again.lbl_status.text()

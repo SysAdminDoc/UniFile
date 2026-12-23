@@ -62,7 +62,13 @@ def save_rules(rules: list[dict[str, Any]], path: str | None = None) -> bool:
 
 
 def _inside(path: str, folder: str) -> bool:
-    return path_key(path).startswith(path_key(folder).rstrip(os.sep) + os.sep)
+    """Return whether *path* is *folder* or something in it."""
+    return f"{path_key(path).rstrip(os.sep)}{os.sep}".startswith(path_key(folder).rstrip(os.sep) + os.sep)
+
+
+def _is_protected(path: str, folders: list[str]) -> bool:
+    """Return whether *path* is in one of *folders*, or is a folder with one of them in it."""
+    return any(_inside(path, folder) or _inside(folder, path) for folder in folders)
 
 
 def _place(path: str, folders: list[str]) -> int:
@@ -78,7 +84,7 @@ def _rank(rule: dict[str, Any], path: str, info: Any) -> int:
     """Return how well a copy does by one rule. More is better, and what isn't known counts as least."""
     kind, value = rule["kind"], rule["value"]
     if kind == "protected":
-        return int(_place(path, value) < len(value))
+        return int(_is_protected(path, value))
     if kind == "folder":
         return -_place(path, value)
     if kind == "resolution":
@@ -112,9 +118,14 @@ def describe(rules: list[dict[str, Any]]) -> str:
 def settle(members: list[tuple[str, Any]], rules: list[dict[str, Any]]) -> None:
     """Mark which one of *members* stays and why. Each is a path with what the scan found out about it.
 
-    There's always exactly one. Copies in a protected folder stay as well, whichever rule decides.
+    There's always exactly one. Copies in a protected folder stay as well, whichever rule decides. A file in a folder
+    that's listed as a whole goes or stays with that one, so what's outside of such a folder is what can go.
     """
-    left, reasons = members, []
+    left, reasons = [member for member in members if member[1].with_folder], []
+    if left:
+        reasons.append("whole folder")
+    else:
+        left = members
     for rule in rules:
         if not rule["on"] or len(left) < 2:
             continue
@@ -131,7 +142,7 @@ def settle(members: list[tuple[str, Any]], rules: list[dict[str, Any]]) -> None:
     for path, info in members:
         info.is_original = path == kept
         info.reason = ", then ".join(reasons)
-        info.protected = _place(path, protected) < len(protected)
+        info.protected = _is_protected(path, protected)
         if kept_info.linked_to and shared in (path, info.linked_to):
             info.linked_to = kept
     if kept_info.linked_to:

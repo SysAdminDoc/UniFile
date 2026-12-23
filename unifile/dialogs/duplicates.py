@@ -32,8 +32,11 @@ from PyQt6.QtWidgets import (
 
 from unifile import fileops, keep_rules
 from unifile.accessibility import ensure_accessible_metadata
+from unifile.cloud_storage import is_placeholder_file
 from unifile.config import get_active_stylesheet, get_active_theme, is_protected
+from unifile.duplicates import DupInfo, mark_folders, outer_folder
 from unifile.fileops import StepError
+from unifile.folder_compare import contents
 from unifile.journal import Journal
 from unifile.thumbnail_cache import load_thumbnail_pixmap
 from unifile.walker import Skipped, Walk
@@ -52,7 +55,7 @@ def _file_size(info) -> int:
 
 def _is_spare(info) -> bool:
     """Return whether this copy can go and that frees space. Hard links already share theirs."""
-    return not (info.is_original or info.linked_to or info.protected or info.changed)
+    return not (info.is_original or info.linked_to or info.stays or info.changed)
 
 
 def _new_duplicate_tree() -> QTreeWidget:
@@ -71,24 +74,29 @@ def _new_duplicate_tree() -> QTreeWidget:
 
 
 def _title_group(header: QTreeWidgetItem, members: list) -> None:
-    header.setText(1, f"Group {header.data(0, Qt.ItemDataRole.UserRole)}: {len(members)} files, "
-                      f"decided by: {members[0][1].reason}")
+    first = members[0][1]
+    what = f"{len(members)} files" if first.kind != "Folder" else (
+        f"{len(members)} folders with the same {first.files:,} files" if first.files > 1
+        else f"{len(members)} folders with the same file")
+    header.setText(1, f"Group {header.data(0, Qt.ItemDataRole.UserRole)}: {what}, decided by: {first.reason}")
     header.setToolTip(1, "Keep Rules picked the one to keep.")
 
 
 def _show_role(row: QTreeWidgetItem, info) -> None:
     """Say what becomes of a file, and take the tick box away from one that always stays."""
     role, color = (("KEEP", "#4ade80") if info.is_original else ("PROTECTED", "#4ade80") if info.protected
+                   else ("WITH ITS FOLDER", "#94a3b8") if info.with_folder
                    else ("ALREADY LINKED", "#94a3b8") if info.linked_to
                    else ("CHANGED", "#fbbf24") if info.changed else ("DUPLICATE", "#f87171"))
     row.setText(4, role)
     row.setForeground(4, QColor(color))
     row.setToolTip(4, info.reason if info.is_original
                    else "It's in one of the protected folders under Keep Rules." if info.protected
+                   else f"{info.with_folder} is in the list as a whole, so it's decided there." if info.with_folder
                    else f"Shares its space with {info.linked_to}. Deleting it frees nothing." if info.linked_to
                    else "It was changed after the scan, so it's compared again before anything happens to it."
                    if info.changed else "")
-    if info.protected:
+    if info.stays:
         row.setData(0, Qt.ItemDataRole.CheckStateRole, None)
     elif row.data(0, Qt.ItemDataRole.CheckStateRole) is None:
         row.setCheckState(0, Qt.CheckState.Unchecked)
@@ -96,18 +104,18 @@ def _show_role(row: QTreeWidgetItem, info) -> None:
 
 def _populate_duplicate_tree(tree: QTreeWidget, groups: dict, ticked=()) -> None:
     tree.clear()
-    for gid, members in sorted(
-        groups.items(),
-        key=lambda group: sum(_file_size(info) for _path, info in group[1]
+    for number, members in enumerate(sorted(
+        groups.values(),
+        key=lambda group: sum(_file_size(info) for _path, info in group
                               if _is_spare(info)),
         reverse=True,
-    ):
+    ), start=1):
         members.sort(key=lambda item: (not item[1].is_original, item[0]))
         match_type = members[0][1].kind
         header = QTreeWidgetItem([
             "", "", format_size(sum(_file_size(info) for _path, info in members)), "", match_type,
         ])
-        header.setData(0, Qt.ItemDataRole.UserRole, gid)
+        header.setData(0, Qt.ItemDataRole.UserRole, number)
         header.setForeground(1, QColor("#4fc3f7"))
         header.setForeground(4, QColor("#a78bfa") if match_type != "Exact"
                              else QColor("#4ade80"))
@@ -317,12 +325,13 @@ class _DupScanWorker(QThread):
             min_size = self.opts.get('min_size', 1)
             walk = Walk(self.root, depth=self.opts.get('depth', 99), hidden=True, protected=is_protected,
                         cancel=lambda: self._cancelled, skipped=self.skipped)
-            entries = []
+            entries, small = [], {}
             for found in walk:
                 if found.info.st_size >= min_size:
                     entries.append((found.path, found.info.st_size))
                 else:
-                    self.too_small += 1
+                    small[found.path] = found.info.st_size
+            self.too_small = len(small)
             if self._cancelled:
                 raise ScanCancelled
 
@@ -347,7 +356,7 @@ class _DupScanWorker(QThread):
                 result = det.dup_map  # still there when the scan is stopped
                 try:
                     det.detect(entries, log_cb=self.progress.emit,
-                               progress_cb=_prog, cancel=lambda: self._cancelled)
+                               progress_cb=_prog, cancel=lambda: self._cancelled, root=walk.root, small=small)
                 except ScanCancelled:
                     self.stopped = "The scan was stopped."
                 self.unreadable = len(det.unreadable)
@@ -362,7 +371,7 @@ class _DupScanWorker(QThread):
 
 @dataclass
 class _Job:
-    """One ticked file, and the copies of it that stay."""
+    """One ticked file or folder, and the copies of it that stay."""
     path: str
     info: object
     kept: list
@@ -400,6 +409,43 @@ class _DupActionWorker(QThread):
             raise StepError("It's in a protected folder.")
         if job.info.protected:
             raise StepError("It's in one of the protected folders under Keep Rules.")
+        if job.info.kind == "Folder":
+            self._carry_out_folder(journal, job)
+        else:
+            self._carry_out_file(journal, job)
+
+    def _carry_out_folder(self, journal, job):
+        """Go through a folder file by file. One without the same file in a folder that stays is left alone."""
+        now = contents(job.path, self._keep_going)
+        if self.action == _MOVE:
+            if now.identity()[:2] != job.info.stamp:
+                raise StepError("It has changed since the scan.")
+            journal.move(job.path, os.path.join(self.destination, os.path.basename(job.path)))
+            return
+        left = []
+        for name in now.files:
+            copies = [(os.path.join(folder, name), DupInfo()) for folder, _info in job.kept]
+            path = os.path.join(job.path, name)
+            try:
+                if is_protected(path):
+                    raise StepError("It's in a protected folder.")
+                self._carry_out_file(journal, _Job(path, DupInfo(), copies))
+            except (StepError, OSError) as exc:
+                if self.isInterruptionRequested():
+                    raise StepError("It was stopped partway, so some of it is still there.") from exc
+                left.append(f"{name}: {exc}")
+        if self.action != _LINK:
+            for folder in reversed([job.path, *(os.path.join(job.path, name) for name in now.folders)]):
+                if self.action == _RECYCLE:
+                    journal._remove_empty(folder)
+                elif not os.listdir(folder):
+                    os.rmdir(folder)
+        if left:
+            raise StepError(f"{len(left)} of its {len(now.files)} files stayed. {left[0]}")
+        if not now.whole:
+            raise StepError("There's a link in it, so the folder itself stayed.")
+
+    def _carry_out_file(self, journal, job):
         moving = self.action == _MOVE
         kept = "" if moving and self._unchanged(job.path, job.info) else self._copy_that_stays(job)
         if moving:
@@ -407,7 +453,8 @@ class _DupActionWorker(QThread):
         elif self.action == _LINK:
             if job.info.is_perceptual:
                 raise StepError("It's only similar, and a link would replace it with the other file.")
-            journal.hard_link(kept, job.path)
+            if job.info.stamp or not os.path.samefile(kept, job.path):  # part of a folder can be linked already
+                journal.hard_link(kept, job.path)
         elif self.action == _RECYCLE:
             journal.recycle(job.path)
         else:
@@ -420,16 +467,18 @@ class _DupActionWorker(QThread):
     @staticmethod
     def _unchanged(path, info):
         now = os.stat(path)
-        return info.stamp == (now.st_size, now.st_mtime_ns)
+        return info.stamp in (None, (now.st_size, now.st_mtime_ns))  # files in a folder have no stamp of their own
 
     def _copy_that_stays(self, job):
         """Return a copy that will still be there afterwards, checked against the disk.
 
         Identical files are compared again now, however long ago the scan was. A link compares them itself.
         """
+        if is_placeholder_file(job.path):
+            raise StepError("It's only in the cloud, so it can't be compared.")
         own_name = os.path.normcase(os.path.realpath(job.path))
         for path, info in job.kept:
-            if fileops.is_link(path) or not os.path.isfile(path):
+            if fileops.is_link(path) or not os.path.isfile(path) or is_placeholder_file(path):
                 continue
             if os.path.normcase(os.path.realpath(path)) == own_name:
                 continue  # another way to reach the same file
@@ -458,6 +507,7 @@ class DuplicatePanel(QWidget):
         self._new_marks = {}
         self._opening = False
         self._store_thread = None
+        self._comparing = None
         self._marks_timer = QTimer(self, singleShot=True, interval=1_000)
         self._marks_timer.timeout.connect(self._save_marks)
         self._build_ui()
@@ -494,6 +544,10 @@ class DuplicatePanel(QWidget):
         btn_browse.setFixedWidth(75)
         btn_browse.clicked.connect(self._browse)
         row1.addWidget(btn_browse)
+        self.btn_compare = QPushButton("Compare with Library...")
+        self.btn_compare.setToolTip("See which files in this folder are missing from your library")
+        self.btn_compare.clicked.connect(self._compare_with_library)
+        row1.addWidget(self.btn_compare)
         lay.addLayout(row1)
 
         # ── What to look for ──────────────────────────────────────────────
@@ -644,12 +698,10 @@ class DuplicatePanel(QWidget):
         summary_row.addWidget(self.lbl_summary, 1)
         summary_row.addWidget(QLabel("Show:"))
         self.cmb_type_filter = QComboBox()
-        self.cmb_type_filter.addItems([
-            "All match types",
-            "Exact matches only",
-            "Visual (image) matches only",
-            "Audio matches only",
-        ])
+        for text, kind in (("All match types", ""), ("Exact matches only", "Exact"),
+                           ("Visual (image) matches only", "Visual"), ("Audio matches only", "Audio"),
+                           ("Whole folders only", "Folder")):
+            self.cmb_type_filter.addItem(text, kind)
         self.cmb_type_filter.setFixedWidth(200)
         self.cmb_type_filter.setAccessibleName("Match types to show")
         self.cmb_type_filter.currentIndexChanged.connect(self._apply_type_filter)
@@ -706,6 +758,15 @@ class DuplicatePanel(QWidget):
         if folder:
             self.txt_path.setText(folder)
 
+    def _compare_with_library(self):
+        from unifile.dialogs.folder_compare import FolderCompareDialog
+        if self._comparing is None:
+            self._comparing = FolderCompareDialog(self.txt_path.text().strip(), self)
+        elif self.txt_path.text().strip() and not self._comparing.isVisible():
+            self._comparing.txt_folder.setText(self.txt_path.text().strip())
+        self._comparing.show()
+        self._comparing.raise_()
+
     def _browse_semantic_model(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Local CLIP/SigLIP Model Folder")
         if folder:
@@ -737,7 +798,7 @@ class DuplicatePanel(QWidget):
                 _show_role(row, info)
                 if other:
                     self._note_mark(row, 0)
-                    if not info.protected:
+                    if not info.stays:
                         row.setCheckState(0, Qt.CheckState.Unchecked)  # it was ticked to keep another copy
         self._update_summary()
         text = "" if saved else "The rules couldn't be saved, so they only count until you close UniFile. "
@@ -931,10 +992,11 @@ class DuplicatePanel(QWidget):
     def _update_summary(self):
         members = [member for group in self._groups.values() for member in group]
         spare = [info for _path, info in members if _is_spare(info)]
+        copies = sum(info.files or 1 for info in spare)
         linked = sum(1 for _, info in members if info.linked_to)
         self.lbl_summary.setText("" if not members else
             f"{len(self._groups)} duplicate group{'' if len(self._groups) == 1 else 's'}  •  "
-            f"{len(spare)} duplicate file{'' if len(spare) == 1 else 's'}  •  "
+            f"{copies:,} duplicate file{'' if copies == 1 else 's'}  •  "
             f"{format_size(sum(_file_size(info) for info in spare))} recoverable space"
             + (f"  •  {linked} already linked" if linked else ""))
 
@@ -955,18 +1017,15 @@ class DuplicatePanel(QWidget):
         """Hide top-level groups whose match type doesn't match the selection."""
         if self.tree.topLevelItemCount() == 0:
             return
-        idx = self.cmb_type_filter.currentIndex() if hasattr(self, 'cmb_type_filter') else 0
-        allowed = {
-            0: None, 1: {'Exact'}, 2: {'Visual'}, 3: {'Audio'},
-        }.get(idx)
+        wanted = self.cmb_type_filter.currentData()
         shown = 0
         for i in range(self.tree.topLevelItemCount()):
             group = self.tree.topLevelItem(i)
-            visible = allowed is None or group.text(4) in allowed
+            visible = not wanted or group.text(4) == wanted
             group.setHidden(not visible)
             if visible:
                 shown += 1
-        if allowed is not None:
+        if wanted:
             total = self.tree.topLevelItemCount()
             self.lbl_status.setText(
                 f"Showing {shown} of {total} group{'s' if total != 1 else ''} "
@@ -990,16 +1049,16 @@ class DuplicatePanel(QWidget):
     def _auto_select(self):
         for group in self._visible_groups():
             rows = self._rows(group)
-            stays = {path for _, path, info in rows if info.is_original or info.protected}
+            stays = {path for _, path, info in rows if info.is_original or info.stays}
             for row, path, info in rows:
-                if not info.protected:
+                if not info.stays:
                     spare = path not in stays and info.linked_to not in stays and not info.changed
                     row.setCheckState(0, Qt.CheckState.Checked if spare else Qt.CheckState.Unchecked)
 
     def _deselect_all(self):
         for group in self._all_groups():
             for row, _path, info in self._rows(group):
-                if not info.protected:
+                if not info.stays:
                     row.setCheckState(0, Qt.CheckState.Unchecked)
 
     def _result_trees(self):
@@ -1042,7 +1101,7 @@ class DuplicatePanel(QWidget):
         action = self.cmb_action.currentIndex()
         confirm = QMessageBox.question(
             self, "Confirm Action",
-            f"Apply action to {len(jobs)} files ({format_size(sum(_file_size(job.info) for job in jobs))})?\n\n"
+            f"Apply action to {sum(job.info.files or 1 for job in jobs):,} files ({format_size(sum(_file_size(job.info) for job in jobs))})?\n\n"
             f"Action: {self.cmb_action.currentText()}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if confirm != QMessageBox.StandardButton.Yes:
@@ -1073,14 +1132,18 @@ class DuplicatePanel(QWidget):
                 if path in handled and linked:
                     info.linked_to = keepers[path]
                     row.setCheckState(0, Qt.CheckState.Unchecked)
-                elif path in handled:
+                elif path in handled or not linked and outer_folder(path, handled):
                     group.removeChild(row)
             if group.childCount() < 2:
                 tree = group.treeWidget()
                 tree.takeTopLevelItem(tree.indexOfTopLevelItem(group))
-                continue
+        found = {path: info for group in self._all_groups() for _row, path, info in self._rows(group)}
+        with_folder = {path: info.with_folder for path, info in found.items()}
+        mark_folders(found)
+        for group in self._all_groups():
             rows = self._rows(group)
-            if not any(info.is_original for _row, _path, info in rows):  # the one to keep was ticked by hand
+            if not any(info.is_original for _row, _path, info in rows) or any(  # the one to keep was ticked by hand
+                    info.with_folder != with_folder[path] for _row, path, info in rows):
                 keep_rules.settle([(path, info) for _row, path, info in rows], self._rules)
                 for row, _path, _info in rows:
                     self._note_mark(row, 0)
@@ -1094,7 +1157,7 @@ class DuplicatePanel(QWidget):
         if not linked:
             self._groups = {
                 gid: left for gid, members in self._groups.items()
-                if len(left := [member for member in members if member[0] not in handled]) > 1}
+                if len(left := [member for member in members if member[0] in found]) > 1}
         self._update_summary()
         self._set_busy(False)
         self._set_actions_enabled(bool(self._groups))
@@ -1117,6 +1180,8 @@ class DuplicatePanel(QWidget):
         if self._action_worker is not None and self._action_worker.isRunning():
             self._action_worker.requestInterruption()
             self._action_worker.wait(30_000)
+        if self._comparing is not None:
+            self._comparing.stop()
         self._opening = False
         self._save_marks()
         if self._store_thread is not None:
