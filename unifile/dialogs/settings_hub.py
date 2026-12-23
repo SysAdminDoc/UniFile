@@ -19,9 +19,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
-    QLabel,
-    QMessageBox,
     QPushButton,
     QTabWidget,
     QVBoxLayout,
@@ -31,6 +28,7 @@ from PyQt6.QtWidgets import (
 from unifile.config import _PC_SCAN_CACHE_DB, get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
 from unifile.i18n import switch_language, translate
+from unifile.plain_text import QInputDialog, QLabel, QMessageBox
 from unifile.sqlite_policy import connect_sqlite
 
 

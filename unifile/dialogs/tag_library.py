@@ -13,8 +13,6 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
-    QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
@@ -32,6 +30,7 @@ from unifile.cloud_storage import is_placeholder_file
 from unifile.color_extraction import COLOR_SWATCHES, parse_color_query
 from unifile.config import get_active_theme
 from unifile.dialogs.common import scrolling
+from unifile.plain_text import QInputDialog, QLabel, plain
 from unifile.tagging.library import SearchCancelled, TagLibrary
 from unifile.tagging.models import TAG_COLORS
 from unifile.thumbnail_cache import load_thumbnail_pixmap
@@ -824,7 +823,7 @@ class TagLibraryPanel(QWidget):
             for key, value in fields.items():
                 if value:
                     text = html.escape(str(value)).replace("\n", "<br>")
-                    lines.append(f"<b>{key.replace('_', ' ').title()}:</b> {text}")
+                    lines.append(f"<b>{html.escape(key.replace('_', ' ').title())}:</b> {text}")
             self._preview_fields.setHtml("<br>".join(lines) if lines else
                                           "<i style='color: gray;'>No fields set</i>")
         else:
@@ -1288,7 +1287,7 @@ class TagLibraryPanel(QWidget):
         result = self._lib.import_tag_pack(filepath)
         self._refresh_tags()
         self._update_stats()
-        from PyQt6.QtWidgets import QMessageBox
+        from unifile.plain_text import QMessageBox
         QMessageBox.information(
             self, "Tag Pack Imported",
             f"Imported: {result['imported']}\n"
@@ -1315,7 +1314,7 @@ class TagLibraryPanel(QWidget):
     def _import_tagspaces(self):
         if not self._lib.is_open:
             return
-        from PyQt6.QtWidgets import QMessageBox
+        from unifile.plain_text import QMessageBox
         directory = QFileDialog.getExistingDirectory(
             self, "Select folder containing TagSpaces .ts sidecars")
         if not directory:
@@ -1359,7 +1358,7 @@ class TagLibraryPanel(QWidget):
     def _export_tagspaces(self):
         if not self._lib.is_open:
             return
-        from PyQt6.QtWidgets import QMessageBox
+        from unifile.plain_text import QMessageBox
         directory = QFileDialog.getExistingDirectory(
             self, "Select folder to write TagSpaces .ts sidecars")
         if not directory:
@@ -1374,7 +1373,7 @@ class TagLibraryPanel(QWidget):
     def _import_tagstudio(self):
         if not self._lib.is_open:
             return
-        from PyQt6.QtWidgets import QMessageBox
+        from unifile.plain_text import QMessageBox
         filepath, _ = QFileDialog.getOpenFileName(
             self,
             "Select TagStudio SQLite library",
@@ -1421,7 +1420,7 @@ class TagLibraryPanel(QWidget):
     def _export_tagstudio(self):
         if not self._lib.is_open:
             return
-        from PyQt6.QtWidgets import QMessageBox
+        from unifile.plain_text import QMessageBox
         filepath, _ = QFileDialog.getSaveFileName(
             self,
             "Export TagStudio SQLite library",
@@ -1608,8 +1607,8 @@ class TagLibraryPanel(QWidget):
                 "inner_path": archive_entry.inner_path,
             })
             item_name.setForeground(QColor("#38bdf8"))
-            item_name.setToolTip(
-                f"{archive_entry.archive_path}  ›  {archive_entry.inner_path}")
+            item_name.setToolTip(plain(
+                f"{archive_entry.archive_path}  ›  {archive_entry.inner_path}"))
             self.tbl_entries.setItem(offset, 0, item_name)
             self.tbl_entries.setItem(offset, 1, QTableWidgetItem("Archive content"))
             suffix = archive_entry.name.rsplit(".", 1)[-1].upper() \
@@ -1868,7 +1867,7 @@ class TagLibraryPanel(QWidget):
         if ok and name:
             target = next((t for t in candidates if t.name == name), None)
             if target:
-                from PyQt6.QtWidgets import QMessageBox
+                from unifile.plain_text import QMessageBox
                 ok2 = QMessageBox.question(
                     self, "Confirm Merge",
                     f"Merge all entries from source tag into '{target.name}' and delete source tag?",

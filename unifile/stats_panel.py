@@ -8,7 +8,6 @@ from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -20,6 +19,7 @@ from PyQt6.QtWidgets import (
 
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.config import DARK_STYLE, get_active_stylesheet, get_active_theme  # noqa: F401
+from unifile.plain_text import QLabel
 
 # ── Stats worker ───────────────────────────────────────────────────────────────
 

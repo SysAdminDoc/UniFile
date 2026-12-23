@@ -10,7 +10,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QGridLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -22,6 +21,7 @@ from unifile.cloud_storage import is_placeholder_file
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.duplicate_store import DuplicateStore
 from unifile.duplicates import ScanCancelled
+from unifile.plain_text import QLabel, plain
 from unifile.similar_videos import RATE, Finder, grab, video_of
 from unifile.workers import format_size
 
@@ -188,7 +188,7 @@ class VideoFramesDialog(QDialog):
         role = "" if not info.is_original else "   (Keep Rules picked this one to keep)"
         name = QLabel(f"{os.path.basename(path)}{role}") if info.stays else QCheckBox(
             f"{os.path.basename(path)}{role}".replace("&", "&&"))
-        name.setToolTip(path)
+        name.setToolTip(plain(path))
         name.setStyleSheet(f"color: {self._theme['fg_bright']}; font-weight: 600;")
         if not info.stays:
             name.setChecked(row.checkState(0) == Qt.CheckState.Checked)

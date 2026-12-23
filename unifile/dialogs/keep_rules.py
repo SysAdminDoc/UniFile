@@ -9,7 +9,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -21,6 +20,7 @@ from unifile.accessibility import ensure_accessible_metadata
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.folder_rule_editor import small_button
 from unifile.keep_rules import CHOICES, FOLDER_KINDS, normalize
+from unifile.plain_text import QLabel, plain
 
 _NAMES = {"protected": "Protected folders", "folder": "Preferred folders", "resolution": "Highest resolution",
           "bitrate": "Highest bitrate", "format": "Preferred format", "size": "File size", "date": "Date",
@@ -171,7 +171,7 @@ class KeepRulesDialog(QDialog):
             self.lst_folders.clear()
             for folder in value:
                 item = QListWidgetItem(folder)
-                item.setToolTip(folder)
+                item.setToolTip(plain(folder))
                 item.setSizeHint(QSize(0, 28))  # no wider than the list, so a long path loses its middle
                 self.lst_folders.addItem(item)
 

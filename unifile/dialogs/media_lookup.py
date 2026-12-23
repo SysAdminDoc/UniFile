@@ -19,7 +19,6 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QPushButton,
     QScrollArea,
@@ -72,6 +71,7 @@ from unifile.media.subtitles import (
     write_chapter_sidecar,
 )
 from unifile.network import request_bytes
+from unifile.plain_text import QLabel, plain
 
 logger = logging.getLogger(__name__)
 
@@ -507,7 +507,7 @@ class MediaLookupPanel(QWidget):
         self.txt_synopsis = QTextEdit()
         self.txt_synopsis.setReadOnly(True)
         self.txt_synopsis.setMaximumHeight(160)
-        self.txt_synopsis.setText("Pick a result to load synopsis, genres, artwork, and external IDs.")
+        self.txt_synopsis.setPlainText("Pick a result to load synopsis, genres, artwork, and external IDs.")
         dp_lay.addWidget(self.txt_synopsis)
 
         # IDs
@@ -999,7 +999,7 @@ class MediaLookupPanel(QWidget):
                 "Embedded artwork is already present; use Raw Metadata or choose another file."
             )
         elif status and not status.supported:
-            self.btn_embed_cover.setToolTip(status.message)
+            self.btn_embed_cover.setToolTip(plain(status.message))
         else:
             self.btn_embed_cover.setToolTip(
                 "Download the selected provider artwork and embed it safely."
@@ -1171,7 +1171,7 @@ class MediaLookupPanel(QWidget):
             self.lbl_detail_title.setText(detail.title)
             self.lbl_detail_meta.setText(f"Movie  |  {detail.year}" if detail.year else "Movie")
             self.lbl_genres.setText(", ".join(detail.genres) if detail.genres else "")
-            self.txt_synopsis.setText(detail.synopsis or "No synopsis available.")
+            self.txt_synopsis.setPlainText(detail.synopsis or "No synopsis available.")
             ids = []
             if detail.id_tmdb:
                 ids.append(f"TMDb: {detail.id_tmdb}")
@@ -1188,7 +1188,7 @@ class MediaLookupPanel(QWidget):
                 ep_info += f"  {detail.title}" if ep_info else detail.title
             self.lbl_detail_meta.setText(f"TV Show  |  {ep_info}" if ep_info else "TV Show")
             self.lbl_genres.setText(", ".join(detail.genres) if detail.genres else "")
-            self.txt_synopsis.setText(detail.synopsis or "No synopsis available.")
+            self.txt_synopsis.setPlainText(detail.synopsis or "No synopsis available.")
             ids = []
             if detail.id_tvdb:
                 ids.append(f"TVDB: {detail.id_tvdb}")
@@ -1209,7 +1209,7 @@ class MediaLookupPanel(QWidget):
                 meta += f"  |  {author_text}"
             self.lbl_detail_meta.setText(meta)
             self.lbl_genres.setText(", ".join(detail.genres) if detail.genres else "")
-            self.txt_synopsis.setText(detail.synopsis or "No synopsis available.")
+            self.txt_synopsis.setPlainText(detail.synopsis or "No synopsis available.")
             ids = []
             if detail.id_openlibrary:
                 ids.append(f"OpenLibrary: {detail.id_openlibrary}")
@@ -1230,7 +1230,7 @@ class MediaLookupPanel(QWidget):
                 meta += f"  |  {detail.album}"
             self.lbl_detail_meta.setText(meta)
             self.lbl_genres.setText(detail.genre)
-            self.txt_synopsis.setText(detail.synopsis or "No synopsis available.")
+            self.txt_synopsis.setPlainText(detail.synopsis or "No synopsis available.")
             ids = []
             if detail.id_musicbrainz:
                 ids.append(f"MusicBrainz: {detail.id_musicbrainz}")
@@ -1285,7 +1285,7 @@ class MediaLookupPanel(QWidget):
         self.lbl_detail_title.setText(f"{ep.series}")
         ep_str = f"S{ep.season:02d}E{ep.episode:02d}" if ep.season and ep.episode else ""
         self.lbl_detail_meta.setText(f"TV Show  |  {ep_str}  {ep.title}")
-        self.txt_synopsis.setText(ep.synopsis or "No synopsis available.")
+        self.txt_synopsis.setPlainText(ep.synopsis or "No synopsis available.")
         ids = []
         if ep.id_tvdb:
             ids.append(f"TVDB: {ep.id_tvdb}")
@@ -1307,7 +1307,7 @@ class MediaLookupPanel(QWidget):
         self.lbl_detail_title.setText("No title selected")
         self.lbl_detail_meta.setText("")
         self.lbl_genres.setText("")
-        self.txt_synopsis.setText("Pick a result to load synopsis, genres, artwork, and external IDs.")
+        self.txt_synopsis.setPlainText("Pick a result to load synopsis, genres, artwork, and external IDs.")
         self.lbl_ids.setText("")
         self.lbl_poster.clear()
         self.lbl_poster.setText("Select a result")

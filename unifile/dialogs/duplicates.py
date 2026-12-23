@@ -16,10 +16,8 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
-    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -38,6 +36,7 @@ from unifile.duplicates import DupInfo, mark_folders, outer_folder
 from unifile.fileops import StepError
 from unifile.folder_compare import contents
 from unifile.journal import Journal
+from unifile.plain_text import QLabel, QMessageBox, plain
 from unifile.thumbnail_cache import load_thumbnail_pixmap
 from unifile.walker import Skipped, Walk
 from unifile.workers import format_size
@@ -1226,7 +1225,7 @@ class DuplicatePanel(QWidget):
                 _show_role(row, info)
                 if path in self._refused:
                     row.setText(4, f"Left alone: {self._refused[path]}")
-                    row.setToolTip(4, self._refused[path])
+                    row.setToolTip(4, plain(self._refused[path]))
                     row.setForeground(4, QColor("#fbbf24"))
         if not linked:
             self._groups = {

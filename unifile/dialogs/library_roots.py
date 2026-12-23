@@ -9,8 +9,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
-    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -19,6 +17,7 @@ from PyQt6.QtWidgets import (
 
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
+from unifile.plain_text import QLabel, QMessageBox, plain
 from unifile.tagging.library import TagLibrary
 
 
@@ -127,7 +126,7 @@ class LibraryRootsDialog(QDialog):
                 state_item.setToolTip("Active database root; it cannot be relinked while open")
             self.tbl_roots.setItem(row, 0, state_item)
             path_item = QTableWidgetItem(status['path'])
-            path_item.setToolTip(status['path'])
+            path_item.setToolTip(plain(status['path']))
             self.tbl_roots.setItem(row, 1, path_item)
             count_item = QTableWidgetItem(str(status['entry_count']))
             count_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)

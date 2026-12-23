@@ -6,7 +6,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QPushButton,
     QVBoxLayout,
@@ -19,6 +18,7 @@ from unifile.inbox import (
     iter_inbox_files,
     save_inbox_config,
 )
+from unifile.plain_text import QLabel
 from unifile.walker import Skipped
 
 

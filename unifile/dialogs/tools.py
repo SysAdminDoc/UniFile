@@ -18,10 +18,8 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QListWidget,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
@@ -43,6 +41,7 @@ from unifile.cache import (
 from unifile.config import clear_watch_history, get_active_stylesheet, get_active_theme, load_watch_history
 from unifile.dialogs.common import build_dialog_header
 from unifile.engine import EventGrouper, ScheduleManager
+from unifile.plain_text import QLabel, QMessageBox
 from unifile.plugin_manifest import ManifestError, fetch_community_index
 from unifile.plugins import _PLUGINS_DIR, PluginManager, ProfileManager, _safe_name
 from unifile.script import (

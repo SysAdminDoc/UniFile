@@ -9,7 +9,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QPushButton,
     QTableWidget,
@@ -19,6 +18,7 @@ from PyQt6.QtWidgets import (
 )
 
 from unifile.config import get_active_stylesheet
+from unifile.plain_text import QLabel
 from unifile.project_awareness import ProjectAudit, apply_project_tags, build_project_audit
 
 

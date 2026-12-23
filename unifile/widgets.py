@@ -24,7 +24,6 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QHBoxLayout,
-    QLabel,
     QLayout,
     QLineEdit,
     QListWidget,
@@ -46,6 +45,7 @@ from unifile.config import (
     get_active_theme,
 )
 from unifile.metadata import ArchivePeeker
+from unifile.plain_text import QLabel, plain
 from unifile.relationships import ManualLinkStore, find_related
 from unifile.thumbnail_cache import load_thumbnail_pixmap
 
@@ -946,7 +946,7 @@ class FilePreviewPanel(QWidget):
                 item = QListWidgetItem(
                     f"{result['name']}  ·  {'; '.join(result['reasons'])}"
                 )
-                item.setToolTip(result["path"])
+                item.setToolTip(plain(result["path"]))
                 item.setData(Qt.ItemDataRole.UserRole, result["path"])
                 self.lst_related.addItem(item)
         self.btn_link.setEnabled(True)

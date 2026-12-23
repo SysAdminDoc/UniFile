@@ -11,7 +11,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -31,6 +30,7 @@ from unifile.metadata_editor import (
     undo_metadata_batch,
     undo_metadata_field_batch,
 )
+from unifile.plain_text import QLabel, plain
 
 
 class BatchMetadataEditorDialog(QDialog):
@@ -174,13 +174,13 @@ class BatchMetadataEditorDialog(QDialog):
             for row, path in enumerate(self._paths):
                 self.tbl.insertRow(row)
                 filename = QTableWidgetItem(os.path.basename(path))
-                filename.setToolTip(path)
+                filename.setToolTip(plain(path))
                 filename.setFlags(filename.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.tbl.setItem(row, 0, filename)
 
                 current = current_values[row]
                 current_item = QTableWidgetItem(conflict_text or current)
-                current_item.setToolTip(f"{path}\nCurrent value: {current or '(empty)'}")
+                current_item.setToolTip(plain(f"{path}\nCurrent value: {current or '(empty)'}"))
                 current_item.setFlags(current_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 if conflict_text:
                     current_item.setBackground(QColor('#6b4f1d'))

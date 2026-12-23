@@ -10,7 +10,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QProgressBar,
     QPushButton,
@@ -25,6 +24,7 @@ from unifile.convert_photos import convert_photo, find_photos
 from unifile.dialogs.common import build_dialog_header
 from unifile.fileops import StepError
 from unifile.journal import Journal
+from unifile.plain_text import QLabel, plain
 from unifile.walker import Skipped
 from unifile.workers import format_size
 
@@ -178,7 +178,7 @@ class ConvertPhotosDialog(QDialog):
         for path, size in photos:
             row = QTreeWidgetItem([os.path.relpath(path, folder), format_size(size), ""])
             row.setData(0, _PATH, path)
-            row.setToolTip(0, path)
+            row.setToolTip(0, plain(path))
             row.setCheckState(0, Qt.CheckState.Checked)
             self.tree.addTopLevelItem(row)
             self._rows[path] = row
@@ -211,7 +211,7 @@ class ConvertPhotosDialog(QDialog):
     def _finish_row(self, path, text):
         row = self._rows.pop(path)
         row.setText(2, text)
-        row.setToolTip(2, text)
+        row.setToolTip(2, plain(text))
         row.setData(0, Qt.ItemDataRole.CheckStateRole, None)  # it's done, so there's nothing to tick
         self.progress.setValue(self._converted + self._refused)
 

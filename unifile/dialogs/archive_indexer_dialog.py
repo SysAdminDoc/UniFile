@@ -12,7 +12,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -24,6 +23,7 @@ from PyQt6.QtWidgets import (
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
+from unifile.plain_text import QLabel, plain
 from unifile.profiles import ARCHIVE_MODE_EXTRACT, ARCHIVE_MODE_LABELS
 
 
@@ -228,7 +228,7 @@ class ArchiveIndexerDialog(QDialog):
         for entry in results:
             archive_name = entry.archive_path.split("\\")[-1].split("/")[-1]
             item = QListWidgetItem(f"{entry.name}  ({archive_name}:{entry.inner_path})")
-            item.setToolTip(entry.archive_path)
+            item.setToolTip(plain(entry.archive_path))
             self.lst_results.addItem(item)
         self.lbl_results.setText(f"{len(results)} result(s)")
 

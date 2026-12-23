@@ -18,7 +18,6 @@ from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -29,6 +28,7 @@ from PyQt6.QtWidgets import (
 
 from unifile.config import get_active_theme
 from unifile.folder_rules.fileops import StepError, open_file
+from unifile.plain_text import QLabel, plain
 
 MAP_FILE = os.path.join(os.path.dirname(__file__), 'world_map.json.gz')
 MAX_LAT = math.degrees(math.atan(math.sinh(math.pi)))  # where the square world map ends, about 85 degrees
@@ -465,7 +465,7 @@ class PhotoMapWidget(QWidget):
             elif len(group.photos) == 1:
                 QToolTip.showText(event.globalPos(), self._tip(self._path(group.photos[0])), self)
             else:
-                QToolTip.showText(event.globalPos(), f"{self._label(group)}\n{self._hint(group)}", self)
+                QToolTip.showText(event.globalPos(), plain(f"{self._label(group)}\n{self._hint(group)}"), self)
             return True
         return super().event(event)
 

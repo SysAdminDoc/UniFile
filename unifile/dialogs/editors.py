@@ -13,12 +13,9 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPushButton,
     QTextEdit,
     QTreeWidget,
@@ -39,6 +36,7 @@ from unifile.files import (
     import_classifier_config,
     merge_categories,
 )
+from unifile.plain_text import QInputDialog, QLabel, QMessageBox
 
 _PC_CATEGORIES_DB = os.path.join(_APP_DATA_DIR, 'pc_categories.json')
 

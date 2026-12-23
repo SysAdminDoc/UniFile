@@ -174,6 +174,7 @@ select = [
     "I",   # isort
     "B",   # flake8-bugbear
     "UP",  # pyupgrade
+    "TID251",  # classes that would read text from files as HTML, listed below
     "PLW1514",  # a text file opened without its encoding reads differently on every PC
 ]
 ignore = [
@@ -187,8 +188,14 @@ ignore = [
     "UP017",  # datetime.UTC alias — timezone.utc is used throughout
 ]
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"PyQt6.QtWidgets.QInputDialog".msg = "Take it from unifile.plain_text, which never reads text as HTML."
+"PyQt6.QtWidgets.QLabel".msg = "Take it from unifile.plain_text, which never reads text as HTML."
+"PyQt6.QtWidgets.QMessageBox".msg = "Take it from unifile.plain_text, which never reads text as HTML."
+
 [tool.ruff.lint.per-file-ignores]
+"unifile/plain_text.py" = ["TID251"]
 "unifile/__init__.py" = ["F401"]
 "unifile/bootstrap.py" = ["F401", "E402"]  # conditional imports after _bootstrap()
 "unifile/dialogs/__init__.py" = ["F401"]
-"tests/*.py" = ["F401", "PLW1514"]
+"tests/*.py" = ["F401", "PLW1514", "TID251"]

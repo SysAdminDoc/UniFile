@@ -11,6 +11,7 @@ from PyQt6.QtCore import QTimer
 
 from unifile import config
 from unifile.ollama import load_ollama_settings
+from unifile.plain_text import plain
 from unifile.workers import OllamaCheckWorker
 
 _WAITING = '#f59e0b'
@@ -79,7 +80,7 @@ class AIStatusMixin:
         self.lbl_ollama.setText(f"● {self._ai_badge}")
         self.lbl_ollama.setStyleSheet(small + " font-family: monospace;")
         for label in (self.lbl_workspace_ai, self.lbl_llm_status, self.lbl_ollama):
-            label.setToolTip(self._ai_tip)
+            label.setToolTip(plain(self._ai_tip))
         self._refresh_workspace_copy()
 
     def _leave_nexa(self):

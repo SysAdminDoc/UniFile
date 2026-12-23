@@ -12,9 +12,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -33,6 +31,7 @@ from unifile.cloud_storage import (
 )
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
+from unifile.plain_text import QLabel, QMessageBox
 from unifile.plugins import CloudPathResolver
 
 

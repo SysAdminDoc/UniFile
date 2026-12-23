@@ -11,8 +11,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QHBoxLayout,
-    QLabel,
-    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -22,6 +20,7 @@ from PyQt6.QtWidgets import (
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
 from unifile.file_health import FileHealthError, FileHealthMonitor, export_health_log
+from unifile.plain_text import QLabel, QMessageBox
 from unifile.walker import describe
 
 

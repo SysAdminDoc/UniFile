@@ -6,13 +6,14 @@ from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
     QFrame,
-    QLabel,
     QLayout,
     QScrollArea,
     QSlider,
     QVBoxLayout,
     QWidget,
 )
+
+from unifile.plain_text import QLabel
 
 _jobs: list[QThread] = []
 

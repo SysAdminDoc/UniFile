@@ -13,9 +13,7 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QGridLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -28,6 +26,7 @@ from PyQt6.QtWidgets import (
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
 from unifile.field_schemas import FieldTypeEnum, schema_summary
+from unifile.plain_text import QLabel, QMessageBox, plain
 from unifile.tagging.library import TagLibrary
 
 _FIELD_TYPE_CHOICES = (
@@ -270,7 +269,7 @@ class EntryFieldsDialog(QDialog):
         schemas = self._library.get_field_schemas() if self._library.is_open else []
         for schema in schemas:
             label = QLabel(schema["name"])
-            label.setToolTip(f"{schema['type']} · {schema['key']}")
+            label.setToolTip(plain(f"{schema['type']} · {schema['key']}"))
             widget = self._build_field_widget(schema, fields.get(schema["key"], ""))
             self._widgets.append((schema, widget))
             self.form.addRow(label, widget)

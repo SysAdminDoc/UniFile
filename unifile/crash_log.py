@@ -67,7 +67,8 @@ def watch_qt() -> None:
     """Log the reason when Qt itself gives up, and show Python errors in a message box."""
     global _error_box
     from PyQt6.QtCore import QObject, QtMsgType, pyqtSignal, qFormatLogMessage, qInstallMessageHandler
-    from PyQt6.QtWidgets import QMessageBox
+
+    from unifile.plain_text import QMessageBox
 
     class ErrorBox(QObject):
         """Lives in the window's thread, so a worker's error is shown there too."""

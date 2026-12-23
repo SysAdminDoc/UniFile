@@ -9,9 +9,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
-    QLabel,
-    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -22,6 +19,7 @@ from unifile.config import _APP_DATA_DIR, get_active_stylesheet, get_active_them
 from unifile.credentials import get_credential, set_credential
 from unifile.media.providers import musicbrainz_recording_details
 from unifile.network import redact_text
+from unifile.plain_text import QInputDialog, QLabel, QMessageBox, plain
 
 logger = logging.getLogger(__name__)
 
@@ -301,7 +299,7 @@ class MusicBrainzTaggerDialog(QDialog):
 
     def _init_row(self, row: int, path: str):
         name_item = QTableWidgetItem(Path(path).name)
-        name_item.setToolTip(path)
+        name_item.setToolTip(plain(path))
         name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         self._table.setItem(row, _COL_FILE, name_item)
         for col in range(1, len(_HEADERS)):

@@ -47,6 +47,7 @@ from PyQt6.QtWidgets import (
 
 from unifile.cloud_storage import is_placeholder_file
 from unifile.confidence import ConfidenceTiers, confidence_tier_text
+from unifile.plain_text import plain
 from unifile.thumbnail_cache import get_thumbnail_cache, thumbnail_key
 
 
@@ -383,7 +384,7 @@ class VirtualizedResultsModel(QAbstractTableModel):
                 details.append(str(item.detail))
             if getattr(item, "dup_detail", ""):
                 details.append(str(item.dup_detail))
-            return "\n".join(value for value in details if value)
+            return plain("\n".join(value for value in details if value))
         if role == Qt.ItemDataRole.ForegroundRole:
             if column == 2:
                 if getattr(item, "is_duplicate", False):
@@ -700,7 +701,7 @@ class VirtualizedThumbnailModel(QAbstractListModel):
         if role == Qt.ItemDataRole.UserRole:
             return index.row()
         if role == Qt.ItemDataRole.ToolTipRole:
-            return str(getattr(item, "full_src", "") or "")
+            return plain(str(getattr(item, "full_src", "") or ""))
         if role == Qt.ItemDataRole.CheckStateRole:
             return Qt.CheckState.Checked if getattr(item, "selected", False) else Qt.CheckState.Unchecked
         return None

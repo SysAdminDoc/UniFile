@@ -9,8 +9,6 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
-    QLabel,
     QLineEdit,
     QMenu,
     QProgressBar,
@@ -23,6 +21,7 @@ from PyQt6.QtWidgets import (
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.config import get_active_theme
 from unifile.dialogs.common import scrolling
+from unifile.plain_text import QInputDialog, QLabel, plain
 from unifile.virtual_library import VirtualLibrary
 from unifile.walker import Skipped
 from unifile.widgets import KeyboardTreeWidget
@@ -349,7 +348,7 @@ class VirtualLibraryPanel(QWidget):
                 r.get('method', '') or r.get('category', '')
             ])
             item.setData(0, Qt.ItemDataRole.UserRole, r['rel_path'])
-            item.setToolTip(0, r.get('full_path', r['rel_path']))
+            item.setToolTip(0, plain(r.get('full_path', r['rel_path'])))
             self.tree.addTopLevelItem(item)
         self.lbl_status.setText(
             f"Showing {len(results)} search result{'s' if len(results) != 1 else ''} in the virtual library"
@@ -376,7 +375,7 @@ class VirtualLibraryPanel(QWidget):
                     f.get('method', ''),
                 ])
                 child.setData(0, Qt.ItemDataRole.UserRole, f['rel_path'])
-                child.setToolTip(0, f['full_path'])
+                child.setToolTip(0, plain(f['full_path']))
                 cat_item.addChild(child)
                 total_items += 1
             self.tree.addTopLevelItem(cat_item)

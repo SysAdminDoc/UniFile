@@ -16,9 +16,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -28,6 +26,7 @@ from PyQt6.QtWidgets import (
 
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
+from unifile.plain_text import QLabel, QMessageBox, plain
 
 
 class DiskSpaceSettingsDialog(QDialog):
@@ -885,12 +884,12 @@ class SemanticSearchDialog(QDialog):
             score_item = QTableWidgetItem(f"{r['score']*100:.1f}%")
             score_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             file_item = QTableWidgetItem(os.path.basename(r.get('filepath', '')))
-            file_item.setToolTip(r.get('filepath', ''))
+            file_item.setToolTip(plain(r.get('filepath', '')))
             # Store absolute path on the file-cell for the double-click handler
             file_item.setData(Qt.ItemDataRole.UserRole, r.get('filepath', ''))
             desc = r.get('description', '') or ''
             desc_item = QTableWidgetItem(desc[:200] + ('…' if len(desc) > 200 else ''))
-            desc_item.setToolTip(desc)
+            desc_item.setToolTip(plain(desc))
             self.tbl.setItem(row, 0, score_item)
             self.tbl.setItem(row, 1, file_item)
             self.tbl.setItem(row, 2, desc_item)

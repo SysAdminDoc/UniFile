@@ -14,9 +14,7 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QTableWidget,
@@ -34,6 +32,7 @@ from unifile.dialogs.common import build_dialog_header
 from unifile.natural_rules import (
     build_natural_rule_plan,
 )
+from unifile.plain_text import QLabel, QMessageBox
 
 
 class _NaturalRulePlanWorker(QThread):

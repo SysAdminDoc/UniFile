@@ -11,7 +11,6 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QProgressBar,
     QPushButton,
@@ -27,6 +26,7 @@ from unifile.duplicate_store import DuplicateStore
 from unifile.duplicates import ScanCancelled
 from unifile.folder_compare import DIFFERENT, IDENTICAL, MISSING, UNCHECKED, compare
 from unifile.library_context import get_active_library_root
+from unifile.plain_text import QLabel, plain
 from unifile.workers import format_size
 
 # How each part of the list is called, what its last column says before the library's file, and its color.
@@ -189,8 +189,8 @@ class FolderCompareDialog(QDialog):
                 other = os.path.relpath(entry.other, result.library) if entry.other else ""
                 text = f"{entry.why} {other}".strip() if entry.why else f"{before}{other}" if other else ""
                 row = QTreeWidgetItem([os.path.relpath(entry.path, result.folder), format_size(entry.size), text])
-                row.setToolTip(0, entry.path)
-                row.setToolTip(2, " ".join(filter(None, (entry.why, entry.other))))
+                row.setToolTip(0, plain(entry.path))
+                row.setToolTip(2, plain(" ".join(filter(None, (entry.why, entry.other)))))
                 part.addChild(row)
             self.tree.addTopLevelItem(part)
             part.setExpanded(status != IDENTICAL)

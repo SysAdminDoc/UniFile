@@ -24,7 +24,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -33,6 +32,7 @@ from PyQt6.QtWidgets import (
 )
 
 from unifile.config import get_active_theme
+from unifile.plain_text import QLabel
 from unifile.thumbnail_cache import load_thumbnail_pixmap
 
 

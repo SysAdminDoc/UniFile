@@ -13,8 +13,6 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -45,6 +43,7 @@ from unifile.ollama import (
     save_ollama_settings,
 )
 from unifile.photos import _PHOTO_FOLDER_PRESETS, FaceDB, load_photo_settings, save_photo_settings, sface_file
+from unifile.plain_text import QInputDialog, QLabel, plain
 from unifile.profiles import get_active_profile_name, get_confidence_tiers, get_profile_names
 from unifile.workers import (
     ModelDeleteWorker,
@@ -296,7 +295,7 @@ class OllamaSettingsDialog(QDialog):
                 self.lst_models.addItem(heading)
             item = QListWidgetItem(entry['label'])
             item.setData(Qt.ItemDataRole.UserRole, entry['name'])
-            item.setToolTip(entry['description'])
+            item.setToolTip(plain(entry['description']))
             item.setForeground(QColor(t['accent'] if entry.get('vision') else t['fg']))
             self.lst_models.addItem(item)
         self.lst_models.currentItemChanged.connect(self._on_preset_picked)
@@ -1124,7 +1123,7 @@ class ModelManagerDialog(QDialog):
                 child = QTreeWidgetItem(group_item)
                 child.setText(0, name)
                 child.setData(0, Qt.ItemDataRole.UserRole, name)
-                child.setToolTip(0, entry['description'])
+                child.setToolTip(0, plain(entry['description']))
 
                 if installed:
                     m = self._installed[name]

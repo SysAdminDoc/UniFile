@@ -19,7 +19,6 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -70,6 +69,7 @@ from unifile.folder_rules.shared import (
 )
 from unifile.folder_rules.tokens import Expander, Uncertain
 from unifile.ocr import FileText
+from unifile.plain_text import QLabel, plain
 
 TEST_LIMIT = 300
 TEXT_SHOWN = 5000
@@ -650,7 +650,7 @@ class FolderRulesDialog(QDialog):
             elif ruleset["watch"] and self.draft["paused"]:
                 state = "Paused"
             item.setText(f"{ruleset['name']}\n{state}")
-            item.setToolTip(ruleset["folder"] + ("\n" + problems[0].message if problems else ""))
+            item.setToolTip(plain(ruleset["folder"] + ("\n" + problems[0].message if problems else "")))
             item.setCheckState(Qt.CheckState.Checked if ruleset["enabled"] else Qt.CheckState.Unchecked)
         self._loading = False
 
@@ -775,7 +775,7 @@ class FolderRulesDialog(QDialog):
             item = self.lst_rules.item(row)
             bad = rule["enabled"] and rule_problems(rule, self.draft["tags"], self.draft)
             item.setText(f"{row + 1}. {rule['name'] or 'Unnamed rule'}" + ("  (needs a look)" if bad else ""))
-            item.setToolTip("\n".join(problem.message for problem in bad) if bad else "")
+            item.setToolTip(plain("\n".join(problem.message for problem in bad) if bad else ""))
             item.setCheckState(Qt.CheckState.Checked if rule["enabled"] else Qt.CheckState.Unchecked)
         self._loading = False
 
@@ -904,7 +904,7 @@ class FolderRulesDialog(QDialog):
         self.lst_test.clear()
         for row in rows:
             item = QListWidgetItem((f"{row.mark} " if row.mark else "    ") + row.text)
-            item.setToolTip(row.tip)
+            item.setToolTip(plain(row.tip))
             item.setData(_PATH, row.path)
             item.setData(_READ, row.read)
             if not row.mark:
@@ -971,7 +971,7 @@ class FolderRulesDialog(QDialog):
                     (os.path.relpath(item.path, root), item.path), (text, full), (", ".join(item.rules),) * 2,
                     (_STATUS[item.status],) * 2), 1):
                 cell = QTableWidgetItem(value)
-                cell.setToolTip(tip)
+                cell.setToolTip(plain(tip))
                 self.tbl_preview.setItem(row, column, cell)
         self.tbl_preview.resizeRowsToContents()
         ready = len(plan.ready)
@@ -1065,7 +1065,7 @@ class FolderRulesDialog(QDialog):
                     ("\n".join(describe_step(step, root) for step in item.steps),
                      "\n".join(describe_step(step) for step in item.steps)), (", ".join(item.rules),) * 2)):
                 cell = QTableWidgetItem(value)
-                cell.setToolTip(tip)
+                cell.setToolTip(plain(tip))
                 self.tbl_held.setItem(row, column, cell)
         self.tbl_held.resizeRowsToContents()
 
@@ -1098,7 +1098,7 @@ class FolderRulesDialog(QDialog):
                       f"{result}. {row['message']}" if row["message"] else result)
             for column, value in enumerate(values):
                 cell = QTableWidgetItem(value)
-                cell.setToolTip(value)
+                cell.setToolTip(plain(value))
                 self.tbl_activity.setItem(index, column, cell)
             self.tbl_activity.item(index, 0).setData(_PATH, (row["run_id"], row["origin"]))
 

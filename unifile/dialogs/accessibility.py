@@ -6,7 +6,6 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QSlider,
     QVBoxLayout,
@@ -19,6 +18,7 @@ from unifile.config import (
     save_font_size,
 )
 from unifile.dialogs.common import build_dialog_header
+from unifile.plain_text import QLabel
 
 
 class AccessibilityDialog(QDialog):

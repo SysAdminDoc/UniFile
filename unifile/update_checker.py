@@ -10,9 +10,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from PyQt6.QtCore import QThread, pyqtSignal
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QPushButton
 
 from unifile.network import request_bytes
+from unifile.plain_text import QLabel, plain
 
 GITHUB_RELEASES_URL = "https://api.github.com/repos/SysAdminDoc/UniFile/releases/latest"
 DISABLE_UPDATE_CHECK_KEY = "disable_update_check"
@@ -143,7 +144,7 @@ class UpdateBanner(QFrame):
         message.setObjectName("update_banner_message")
         message.setAccessibleName("Update available message")
         if info.name:
-            message.setToolTip(info.name)
+            message.setToolTip(plain(info.name))
         layout.addWidget(message, 1)
 
         self.download_button = QPushButton("Download")

@@ -12,7 +12,6 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
@@ -30,6 +29,7 @@ from unifile.folder_rules.model import ACTIONS, CLASH_ACTIONS, CLASH_MODES, MATC
 from unifile.folder_rules.shared import LIST_OPS
 from unifile.folder_rules.tokens import TOKENS
 from unifile.ocr import MAX_PAGES
+from unifile.plain_text import QLabel
 
 _HINTS = {"size": "10 MB", "number": "1920", "date": "2026-12-31"}
 

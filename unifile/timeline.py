@@ -14,7 +14,6 @@ from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -23,6 +22,7 @@ from PyQt6.QtWidgets import (
 )
 
 from unifile.config import get_active_theme
+from unifile.plain_text import QLabel
 
 DATE_MODES = ("created", "modified")
 _CREATED_KEYS = ("creation_date", "created", "date_created", "date_taken", "date_added")

@@ -9,8 +9,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -32,6 +30,7 @@ from unifile.config import (
     save_theme_name,
 )
 from unifile.dialogs.common import build_dialog_header
+from unifile.plain_text import QInputDialog, QLabel, plain
 
 
 class ProtectedPathsDialog(QDialog):
@@ -186,7 +185,7 @@ class ProtectedPathsDialog(QDialog):
         for path in [*allowed, *found]:
             why = kept_whole.get(path)
             item = QListWidgetItem(f"{path}  ({why})" if why else path)
-            item.setToolTip(path)
+            item.setToolTip(plain(path))
             item.setData(Qt.ItemDataRole.UserRole, path)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked if path in found else Qt.CheckState.Checked)

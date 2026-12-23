@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from html import escape
 
 from PyQt6.QtCore import QEvent, QPoint, QSettings, QStringListModel, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
@@ -30,12 +31,9 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
-    QLabel,
     QLineEdit,
     QMainWindow,
     QMenu,
-    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -111,6 +109,7 @@ from unifile.metadata import MetadataExtractor, _load_envato_api_key, _save_enva
 from unifile.models import FileItem
 from unifile.ollama import load_ollama_settings
 from unifile.photo_map import PhotoMapWidget
+from unifile.plain_text import QInputDialog, QLabel, QMessageBox, plain
 from unifile.plugins import CategoryPresetManager, CloudPathResolver, ProfileManager
 from unifile.profiles import (
     ARCHIVE_MODE_INDEX,
@@ -2279,7 +2278,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             if di:
                 di.setText(it.full_dest_path)
                 di.setForeground(QColor(get_active_theme()['accent_hover']))
-                di.setToolTip(f"Manually renamed → \"{new_name}\"")
+                di.setToolTip(plain(f"Manually renamed → \"{new_name}\""))
             it.method = 'Manual'; it.detail = f'Renamed from file: {dlg.chosen_file}'
 
     def _reassign_category(self, row):
@@ -2299,7 +2298,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             # Update dest path column (use visual row)
             di = self.tbl.item(row, 3)
             _rt = get_active_theme()
-            if di: di.setText(it.full_dest_path); di.setForeground(QColor(_rt['accent_hover'])); di.setToolTip(it.full_dest_path)
+            if di: di.setText(it.full_dest_path); di.setForeground(QColor(_rt['accent_hover'])); di.setToolTip(plain(it.full_dest_path))
             cfi = self.tbl.item(row, 4)
             if cfi: cfi.setText("--"); cfi.setForeground(QColor(_rt['accent_hover']))
             mi = self.tbl.item(row, 5)
@@ -2329,7 +2328,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             # Update table cells (use visual row)
             _rt = get_active_theme()
             di = self.tbl.item(visual_row, 3)
-            if di: di.setText(it.full_dest_path); di.setForeground(QColor(_rt['accent_hover'])); di.setToolTip(it.full_dest_path)
+            if di: di.setText(it.full_dest_path); di.setForeground(QColor(_rt['accent_hover'])); di.setToolTip(plain(it.full_dest_path))
             cfi = self.tbl.item(visual_row, 4)
             if cfi: cfi.setText("--"); cfi.setForeground(QColor(_rt['accent_hover']))
             mi = self.tbl.item(visual_row, 5)
@@ -2886,7 +2885,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                                 QTextCursor.MoveMode.KeepAnchor, trim_count)
             cursor.removeSelectedText()
             cursor.deleteChar()  # remove leftover newline
-        self.txt_log.append(m)
+        self.txt_log.append(plain(m))
         self.txt_log.verticalScrollBar().setValue(self.txt_log.verticalScrollBar().maximum())
         # Mirror key messages to status bar (first non-indented line)
         if m and not m.startswith("  ") and not m.startswith("["):
@@ -3096,12 +3095,12 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         # Col 1: Full source path
         _rt = get_active_theme()
         src_item = self._it(it.full_current_path)
-        src_item.setForeground(QColor(_rt['muted'])); src_item.setToolTip(it.full_current_path)
+        src_item.setForeground(QColor(_rt['muted'])); src_item.setToolTip(plain(it.full_current_path))
         src_item.setData(Qt.ItemDataRole.UserRole, idx)  # store item list index (sort-safe)
         self.tbl.setItem(r, 1, src_item)
         self.tbl.setItem(r, 2, self._make_arrow())
         # Col 3: Full new path
-        ni = self._it(it.full_new_path); ni.setForeground(QColor("#4ade80")); ni.setToolTip(it.full_new_path)
+        ni = self._it(it.full_new_path); ni.setForeground(QColor("#4ade80")); ni.setToolTip(plain(it.full_new_path))
         f=ni.font(); f.setBold(True); ni.setFont(f); self.tbl.setItem(r, 3, ni)
         self.tbl.setItem(r, 4, self._it(it.aep_file))
         si = self._nit(it.file_size, getattr(it, 'file_size_bytes', 0)); si.setTextAlignment(Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter); self.tbl.setItem(r, 5, si)
@@ -3133,7 +3132,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         # Col 1: Source Path (full path, dimmed)
         src_item = self._it(it.full_source_path)
         src_item.setForeground(QColor(get_active_theme()['muted']))
-        src_item.setToolTip(it.full_source_path)
+        src_item.setToolTip(plain(it.full_source_path))
         src_item.setData(Qt.ItemDataRole.UserRole, idx)  # store item list index (sort-safe)
         self.tbl.setItem(r, 1, src_item)
 
@@ -3146,13 +3145,13 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         is_llm_renamed = dest_basename != it.folder_name and it.method == 'llm'
         if is_llm_renamed:
             dest_item.setForeground(QColor("#f472b6"))  # pink = LLM renamed
-            dest_item.setToolTip(f"LLM renamed \"{it.folder_name}\" \u2192 \"{dest_basename}\"")
+            dest_item.setToolTip(plain(f"LLM renamed \"{it.folder_name}\" \u2192 \"{dest_basename}\""))
         elif it.topic:
             dest_item.setForeground(QColor("#e879f9"))  # purple = context override
-            dest_item.setToolTip(f"Topic \"{it.topic}\" overridden to \"{it.category}\"")
+            dest_item.setToolTip(plain(f"Topic \"{it.topic}\" overridden to \"{it.category}\""))
         else:
             dest_item.setForeground(QColor("#4ade80"))
-            dest_item.setToolTip(it.full_dest_path)
+            dest_item.setToolTip(plain(it.full_dest_path))
         f = dest_item.font(); f.setBold(True); dest_item.setFont(f)
         self.tbl.setItem(r, 3, dest_item)
 
@@ -3168,7 +3167,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         method_label = it.method.replace('_', ' ').replace('+', '+') if it.method else ''
         mi = self._it(method_label); mi.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         mi.setForeground(QColor(self._METHOD_COLORS_CAT.get(it.method, '#888')))
-        if it.detail: mi.setToolTip(it.detail)
+        if it.detail: mi.setToolTip(plain(it.detail))
         self.tbl.setItem(r, 5, mi)
 
         # Col 6: Status
@@ -3370,7 +3369,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             # Browse button
             btn = QPushButton("…")
             btn.setFixedSize(28, 28)
-            btn.setToolTip(f"Browse destination for {cat['name']}")
+            btn.setToolTip(plain(f"Browse destination for {cat['name']}"))
             btn.setStyleSheet(f"QPushButton{{background:{_t['selection']};color:{_t['sidebar_btn_active_fg']};border:none;"
                               "border-radius:3px;font-size:12px;padding:0}"
                               f"QPushButton:hover{{background:{_t['sidebar_btn_hover_border']}}}")
@@ -3481,7 +3480,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             pix = load_thumbnail_pixmap(path, size)
             if pix is not None and not pix.isNull():
                 lbl.setPixmap(pix)
-                lbl.setToolTip(path)
+                lbl.setToolTip(plain(path))
             else:
                 lbl.setText("--")
                 lbl.setStyleSheet(f"background:transparent;border:none;color:{get_active_theme()['muted']};font-size:11px;")
@@ -3555,10 +3554,10 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         if it.is_duplicate:
             ni.setForeground(QColor("#f59e0b"))
             tip = it.dup_detail or "Possible duplicate — auto-deselected"
-            ni.setToolTip(f"{it.full_src}\n{'─' * 30}\n{tip}")
+            ni.setToolTip(plain(f"{it.full_src}\n{'─' * 30}\n{tip}"))
         elif it.dup_group > 0 and it.dup_is_original:
             ni.setForeground(QColor("#4ade80"))
-            ni.setToolTip(f"{it.full_src}\n{'─' * 30}\n{it.dup_detail}")
+            ni.setToolTip(plain(f"{it.full_src}\n{'─' * 30}\n{it.dup_detail}"))
         else:
             # Build rich tooltip: path + vision + metadata
             tip_parts = [it.full_src]
@@ -3574,7 +3573,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                 if meta_tip:
                     tip_parts.append("─" * 30)
                     tip_parts.append(meta_tip)
-            ni.setToolTip('\n'.join(tip_parts))
+            ni.setToolTip(plain('\n'.join(tip_parts)))
         ni.setData(Qt.ItemDataRole.UserRole, idx)  # store item list index (sort-safe)
         self.tbl.setItem(r, 2, ni)
 
@@ -3591,7 +3590,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
             dir_display = abs_dir
         di = self._it(dir_display)
         di.setForeground(QColor(_rt['muted']))
-        di.setToolTip(abs_dir)
+        di.setToolTip(plain(abs_dir))
         self.tbl.setItem(r, 3, di)
 
         self.tbl.setItem(r, 4, self._make_arrow())
@@ -3610,7 +3609,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         ri = self._it(rn_text)
         ri.setForeground(QColor(_rt['sidebar_btn_active_fg']) if renamed else QColor(_rt['muted']))
         if renamed:
-            ri.setToolTip(f"Renamed: {it.name} → {it.display_name}")
+            ri.setToolTip(plain(f"Renamed: {it.name} → {it.display_name}"))
         else:
             ri.setToolTip("No rename template for this category")
         self.tbl.setItem(r, 6, ri)
@@ -3651,7 +3650,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                     tip_lines.append("─" * 25)
                 tip_lines.append(f"📋 {meta_summary}")
         if tip_lines:
-            mi.setToolTip('\n'.join(tip_lines))
+            mi.setToolTip(plain('\n'.join(tip_lines)))
         self.tbl.setItem(r, 9, mi)
 
         # Col 10: status
@@ -3794,7 +3793,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                     '.method{font-weight:bold;} .cat{font-weight:bold;}',
                     '</style></head><body>',
                     '<h1>UniFile Report</h1>',
-                    f'<div class="stats">{self.lbl_stats.text()}</div>',
+                    f'<div class="stats">{escape(str(self.lbl_stats.text()))}</div>',
                     '<table><thead><tr>']
             if op == self.OP_FILES:
                 for h in ['Name', 'Category', 'Rename To', 'Size', 'Confidence', 'Tier', 'Method', 'Status']:
@@ -3804,27 +3803,27 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
                     cc = 'hi' if it.confidence >= CONF_HIGH else 'med' if it.confidence >= CONF_MEDIUM else 'lo'
                     rename = it.display_name if it.display_name != it.name else '—'
                     sz = format_size(it.size) if it.size else '—'
-                    html.append(f'<tr><td>{it.name}</td><td class="cat">{it.category}</td>'
-                                f'<td>{rename}</td><td>{sz}</td>'
-                                f'<td class="{cc}">{it.confidence}%</td><td>{it.confidence_tier}</td>'
-                                f'<td class="method">{it.method}</td><td>{it.status}</td></tr>')
+                    html.append(f'<tr><td>{escape(str(it.name))}</td><td class="cat">{escape(str(it.category))}</td>'
+                                f'<td>{escape(str(rename))}</td><td>{sz}</td>'
+                                f'<td class="{cc}">{it.confidence}%</td><td>{escape(str(it.confidence_tier))}</td>'
+                                f'<td class="method">{escape(str(it.method))}</td><td>{escape(str(it.status))}</td></tr>')
             elif op in (self.OP_CAT, self.OP_SMART):
                 for h in ['Source', 'Destination', 'Category', 'Confidence', 'Tier', 'Method', 'Status']:
                     html.append(f'<th>{h}</th>')
                 html.append('</tr></thead><tbody>')
                 for it in items:
                     cc = 'hi' if it.confidence >= CONF_HIGH else 'med' if it.confidence >= CONF_MEDIUM else 'lo'
-                    html.append(f'<tr><td>{it.full_source_path}</td><td>{it.full_dest_path}</td>'
-                                f'<td class="cat">{it.category}</td>'
-                                f'<td class="{cc}">{it.confidence:.0f}%</td><td>{it.confidence_tier}</td>'
-                                f'<td class="method">{it.method}</td><td>{it.status}</td></tr>')
+                    html.append(f'<tr><td>{escape(str(it.full_source_path))}</td><td>{escape(str(it.full_dest_path))}</td>'
+                                f'<td class="cat">{escape(str(it.category))}</td>'
+                                f'<td class="{cc}">{it.confidence:.0f}%</td><td>{escape(str(it.confidence_tier))}</td>'
+                                f'<td class="method">{escape(str(it.method))}</td><td>{escape(str(it.status))}</td></tr>')
             else:
                 for h in ['Source', 'New Path', 'AEP File', 'Size', 'Status']:
                     html.append(f'<th>{h}</th>')
                 html.append('</tr></thead><tbody>')
                 for it in items:
-                    html.append(f'<tr><td>{it.full_current_path}</td><td>{it.full_new_path}</td>'
-                                f'<td>{it.aep_file}</td><td>{it.file_size}</td><td>{it.status}</td></tr>')
+                    html.append(f'<tr><td>{escape(str(it.full_current_path))}</td><td>{escape(str(it.full_new_path))}</td>'
+                                f'<td>{escape(str(it.aep_file))}</td><td>{it.file_size}</td><td>{escape(str(it.status))}</td></tr>')
             html.append('</tbody></table></body></html>')
             with open(path, 'w', encoding='utf-8') as f:
                 f.write('\n'.join(html))

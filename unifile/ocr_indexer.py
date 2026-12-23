@@ -9,7 +9,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -24,6 +23,7 @@ from unifile.accessibility import ensure_accessible_metadata
 from unifile.cloud_storage import is_placeholder_file
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header, start_job
+from unifile.plain_text import QLabel
 from unifile.tagging.library import TagLibrary
 from unifile.tagging.models import Entry, TextField
 

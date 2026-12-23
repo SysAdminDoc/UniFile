@@ -10,9 +10,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
-    QLabel,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -22,6 +19,7 @@ from PyQt6.QtWidgets import (
 
 from unifile.config import get_active_stylesheet, get_active_theme
 from unifile.dialogs.common import build_dialog_header
+from unifile.plain_text import QInputDialog, QLabel, QMessageBox, plain
 from unifile.tagging.library import TagLibrary
 from unifile.thumbnail_cache import load_thumbnail_pixmap
 
@@ -185,9 +183,9 @@ class CollectionBoardDialog(QDialog):
         modified = entry.date_modified.isoformat(timespec='seconds') if entry.date_modified else 'unknown'
         details = QLabel(f"{entry.suffix.upper() or 'FILE'}  ·  {modified}")
         details.setWordWrap(True)
-        details.setToolTip(str(source))
+        details.setToolTip(plain(str(source)))
         card_layout.addWidget(details)
-        card.setToolTip(f"{entry.filename}\n{source}\nModified: {modified}")
+        card.setToolTip(plain(f"{entry.filename}\n{source}\nModified: {modified}"))
         return card
 
     def _select_group(self, group_id: int):

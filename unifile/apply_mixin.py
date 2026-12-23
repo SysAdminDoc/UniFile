@@ -4,10 +4,10 @@ import time
 
 from PyQt6.QtCore import QTimer
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QMessageBox
 
 from unifile.cache import append_csv_log, create_backup_snapshot
 from unifile.disk_space import check_work_messages, min_free_mb_from_settings
+from unifile.plain_text import QMessageBox
 from unifile.workers import ApplyAepWorker, ApplyCatWorker, ApplyFilesWorker
 
 
