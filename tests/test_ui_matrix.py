@@ -328,6 +328,10 @@ def main_window(qapp, qtbot, monkeypatch):
     from unifile.main_window import UniFile
 
     monkeypatch.setattr("unifile.config._cached_font_size", 13)
+    # The real check answers from its own thread, now and then between a change and the layout that follows it.
+    monkeypatch.setattr(UniFile, "_check_ai", lambda self: self._on_ai_checked(
+        "off", "AI off", "Ollama isn't installed. Get it from ollama.com and start it. Until then, UniFile sorts "
+        "by its rules."))
     window = UniFile()
     qtbot.addWidget(window)
     window.resize(1280, 800)
