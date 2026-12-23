@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.config import get_active_theme
+from unifile.dialogs.common import scrolling
 from unifile.virtual_library import VirtualLibrary
 from unifile.walker import Skipped
 from unifile.widgets import KeyboardTreeWidget
@@ -200,9 +201,10 @@ class VirtualLibraryPanel(QWidget):
         h.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for i in range(1, 4):
             h.setSectionResizeMode(i, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.setMinimumHeight(180)
         search_card_lay.addWidget(self.tree, 1)
         content_lay.addWidget(self.search_card, 1)
-        layout.addWidget(content, 1)
+        layout.addWidget(scrolling(content), 1)
         tab_widgets = [
             self.txt_dir,
             self.btn_browse,

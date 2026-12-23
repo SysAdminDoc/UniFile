@@ -329,6 +329,31 @@ def test_a_held_run_that_changed_is_shown_again_instead_of_run(window, qtbot, bo
     assert box.tree() == ["a.pdf", "b.pdf"]
 
 
+def test_a_closed_window_reads_nothing_until_it_opens_again(window, qtbot, box, monkeypatch):
+    box.file("bill.pdf")
+    box.rules(rule(PDF, move("Bills")))
+    looks = []
+    preview = box.service.preview
+    monkeypatch.setattr(box.service, "preview", lambda *args, **options: looks.append(1) or preview(*args, **options))
+    dialog = window()
+    dialog.show()
+    dialog.tabs.setCurrentIndex(1)
+    qtbot.waitUntil(dialog.btn_apply.isEnabled, timeout=5000)
+    dialog.apply_preview()
+    dialog.close()
+    looks.clear()
+    qtbot.waitUntil(lambda: box.tree() == ["Bills/bill.pdf"], timeout=5000)
+    dialog.on_watch_event("run", None)
+    dialog.set_paused(True)
+    qtbot.wait(800)
+    assert not looks
+
+    box.file("bill 2.pdf")
+    dialog.show()
+    qtbot.waitUntil(dialog.btn_apply.isEnabled, timeout=5000)
+    qtbot.waitUntil(lambda: len(looks) == 2, timeout=5000)  # the preview and the list of matches
+
+
 def test_unsaved_edits_survive_closing_and_can_be_discarded(window, box):
     box.rules(rule(PDF, move("Out")))
     dialog = window()

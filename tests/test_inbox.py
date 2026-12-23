@@ -54,3 +54,18 @@ def test_an_inbox_on_a_drive_that_is_away_is_not_called_empty(tmp_path, monkeypa
     folder.mkdir()
     dialog._refresh_count()
     assert dialog.lbl_count.text() == "Inbox is empty."
+
+
+def test_the_main_window_does_not_call_an_inbox_it_cannot_read_empty(tmp_path, monkeypatch, qtbot):
+    from unifile.main_window import UniFile
+
+    monkeypatch.setattr(inbox, "_INBOX_FILE", str(tmp_path / "inbox.json"))
+    folder = tmp_path / "capture"
+    inbox.save_inbox_config(str(folder))
+    window = UniFile()
+    qtbot.addWidget(window)
+    assert window._inbox_nav_button.text().strip() == "Inbox / Archive (?)"
+    assert window.btn_dash_inbox.text() == "Inbox: ?" and window.btn_inbox_count.text() == "Inbox can't be read"
+    folder.mkdir()
+    window._refresh_inbox_badge()
+    assert window._inbox_nav_button.text().strip() == "Inbox / Archive (0)"

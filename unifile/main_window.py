@@ -7,7 +7,7 @@ import sys
 import time
 from collections import Counter
 
-from PyQt6.QtCore import QEvent, QSettings, QStringListModel, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QSettings, QStringListModel, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QDesktopServices,
@@ -203,7 +203,7 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"UniFile v{__version__}")
-        self.setMinimumSize(1120, 740)
+        self.setMinimumSize(1120, 680)
         self.aep_items  = []
         self.cat_items  = []
         self.file_items = []           # PC File Organizer items
@@ -2824,7 +2824,11 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
 
     def _show_results(self):
         """In a short window, bring the results up from below the setup."""
-        self._organizer_scroll.verticalScrollBar().setValue(self._themed_dir_panel.height())
+        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)  # what the scan just added takes its room
+        area = self._organizer_scroll
+        top = self._content_splitter.mapTo(area.widget(), QPoint(0, 0)).y()
+        # The list is the last thing on the page, so the end of the page shows it with as much above it as fits.
+        area.verticalScrollBar().setValue(min(top, area.verticalScrollBar().maximum()))
 
     def _update_phase(self, phase_label: str, method_label: str):
         """Called when a worker transitions to a new processing phase."""
@@ -2837,7 +2841,11 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         self._scan_start_time = time.time()   # reset timer for this phase
 
     def _toggle_log(self, checked):
+        bar = self._organizer_scroll.verticalScrollBar()
+        at_results = 0 < bar.maximum() == bar.value()
         self.txt_log.setVisible(checked)
+        if at_results:
+            QTimer.singleShot(0, self._show_results)  # the log takes its room from the list
         self.btn_toggle_log.setText("Activity log  [hide]" if checked else "Activity log  [show]")
 
     # ═══ MEDIA METADATA → TAG LIBRARY ═══════════════════════════════════════
@@ -4569,18 +4577,16 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
 
     def _refresh_inbox_badge(self):
         """Update the physical inbox count in the sidebar and inbox panel."""
-        try:
-            from unifile.inbox import get_inbox_count
-            count = get_inbox_count()
-        except Exception:
-            count = 0
+        from unifile.inbox import get_inbox_count
+        count = get_inbox_count()
+        shown = "?" if count is None else count
         if hasattr(self, '_inbox_nav_button'):
-            self._inbox_nav_button.setText(f"  Inbox / Archive ({count})")
+            self._inbox_nav_button.setText(f"  Inbox / Archive ({shown})")
         if hasattr(self, 'btn_inbox_count'):
             self.btn_inbox_count.setText(
-                f"{count} file{'s' if count != 1 else ''} in inbox")
+                "Inbox can't be read" if count is None else f"{count} file{'s' if count != 1 else ''} in inbox")
         if hasattr(self, 'btn_dash_inbox'):
-            self.btn_dash_inbox.setText(f"Inbox: {count}")
+            self.btn_dash_inbox.setText(f"Inbox: {shown}")
 
     def _open_inbox_filter(self):
         """Open the Tag Library filtered to physical inbox entries."""
@@ -4771,9 +4777,9 @@ class UniFile(ScanMixin, ApplyMixin, ThemeMixin, UndoMixin, FilterMixin,
         from unifile.ocr_indexer import OcrDialog
         panel = getattr(self, '_tag_panel', None)
         dlg = OcrDialog(panel.library if panel else None, parent=self)
+        if panel:
+            dlg.library_changed.connect(panel._on_entry_selection_changed)  # the preview shows what was read
         dlg.exec()
-        if dlg.changed:
-            panel._on_entry_selection_changed()  # the preview shows what was read
 
     # Theme methods are provided by ThemeMixin (theme_mixin.py)
 

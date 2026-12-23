@@ -151,6 +151,7 @@ class FolderRulesDialog(QDialog):
         self._held: Any = None
         self._replaced: list[FolderUse] = []
         self._draft_file = f"{service.store.path}.draft"
+        self._closed = False  # a closed window stays around, and mustn't read files nobody looks at
         self.setWindowTitle("Folder Rules")
         self.setMinimumSize(980, 640)
         self.resize(1180, 760)
@@ -844,6 +845,8 @@ class FolderRulesDialog(QDialog):
 
     def _run_test(self) -> None:
         """List the files the selected rule would match right now."""
+        if self._closed:
+            return
         ruleset, rule = self.current, self.current_rule
         self._stop("test")  # it was about another rule, or about this one before it changed
         if self.lst_test.currentItem():
@@ -934,7 +937,7 @@ class FolderRulesDialog(QDialog):
         self._plan = None
         self.btn_apply.setEnabled(False)
         self.tbl_preview.setRowCount(0)
-        if ruleset is None:
+        if ruleset is None or self._closed:
             return
         self.lbl_preview.setText("Checking the folder...")
         chosen, document, redo = copy.deepcopy(ruleset), copy.deepcopy(self.draft), self.chk_redo.isChecked()
@@ -1420,6 +1423,7 @@ class FolderRulesDialog(QDialog):
             self._test_timer.start()
 
     def showEvent(self, event) -> None:
+        self._closed = False
         if not self.dirty and self._stored() not in (None, self._base):
             self.discard()
             self.say("")
@@ -1429,6 +1433,7 @@ class FolderRulesDialog(QDialog):
         super().showEvent(event)
 
     def _leave(self) -> None:
+        self._closed = True
         self.keep_draft()
         self._test_timer.stop()
         self._stop("test")

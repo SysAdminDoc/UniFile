@@ -23,7 +23,7 @@ from unifile import ocr
 from unifile.accessibility import ensure_accessible_metadata
 from unifile.cloud_storage import is_placeholder_file
 from unifile.config import get_active_stylesheet, get_active_theme
-from unifile.dialogs.common import build_dialog_header
+from unifile.dialogs.common import build_dialog_header, start_job
 from unifile.tagging.library import TagLibrary
 from unifile.tagging.models import Entry, TextField
 
@@ -46,10 +46,13 @@ class OcrWorker(QThread):
     progress = pyqtSignal(int, int, str)  # files done, all files, the file that's next
     ended = pyqtSignal(object)  # OcrResult
 
-    def __init__(self, library: TagLibrary, most: int = 500, engine: str = "auto", language: str = "", parent=None):
-        super().__init__(parent)
+    def __init__(self, library: TagLibrary, most: int = 500, engine: str = "auto", language: str = ""):
+        super().__init__()
         self._db_engine = library.engine  # not its session, which belongs to the window
         self._most, self._engine, self._language = most, engine, language
+
+    def cancel(self) -> None:
+        self.requestInterruption()
 
     def run(self) -> None:
         result = OcrResult()
@@ -107,8 +110,8 @@ class _LanguageWorker(QThread):
 
     answered = pyqtSignal(str, list, str)  # the engine, its languages, why it can't be used
 
-    def __init__(self, engine: str, parent=None):
-        super().__init__(parent)
+    def __init__(self, engine: str):
+        super().__init__()
         self._engine = engine
 
     def run(self) -> None:
@@ -134,13 +137,13 @@ def _count(number: int, one: str, many: str) -> str:
 class OcrDialog(QDialog):
     """Reads the text in the pictures and PDFs of the open tag library."""
 
+    library_changed = pyqtSignal()  # it can come after the window has closed, once the last page is done
+
     def __init__(self, library: TagLibrary | None = None, parent=None):
         super().__init__(parent)
         self._library = library if library is not None and library.is_open else None
         self._worker: OcrWorker | None = None
-        self._askers: set[_LanguageWorker] = set()
         self._ready = False
-        self.changed = False  # whether the library has something new to show
         self.setWindowTitle("OCR Indexer")
         self.setMinimumWidth(520)
         self.setStyleSheet(get_active_stylesheet())
@@ -215,16 +218,9 @@ class OcrDialog(QDialog):
         self.cmb_language.clear()
         self.lbl_status.setText("Looking for the installed languages...")
         self._update_controls()
-        worker = _LanguageWorker(self.cmb_engine.currentData(), self)
-        self._askers.add(worker)
+        worker = _LanguageWorker(self.cmb_engine.currentData())
         worker.answered.connect(self._show_languages)
-        worker.finished.connect(self._drop_askers)
-        worker.start()
-
-    def _drop_askers(self) -> None:
-        for worker in [worker for worker in self._askers if worker.isFinished()]:
-            self._askers.discard(worker)
-            worker.deleteLater()
+        start_job(worker)
 
     def _show_languages(self, engine: str, languages: list[str], problem: str) -> None:
         if engine != self.cmb_engine.currentData():
@@ -245,11 +241,11 @@ class OcrDialog(QDialog):
         self.progress.setRange(0, 0)
         self.progress.show()
         self._worker = OcrWorker(self._library, self.spn_most.value(), self.cmb_engine.currentData(),
-                                 self.cmb_language.currentData() or "", self)
+                                 self.cmb_language.currentData() or "")
         self._worker.progress.connect(self._show_progress)
         self._worker.ended.connect(self._show_result)
         self._worker.finished.connect(self._finished)
-        self._worker.start()
+        start_job(self._worker)
         self._update_controls()
 
     def stop(self) -> None:
@@ -265,7 +261,8 @@ class OcrDialog(QDialog):
             self.lbl_status.setText(f"Reading {name} ({done + 1:,} of {total:,})")
 
     def _show_result(self, result: OcrResult) -> None:
-        self.changed = self.changed or bool(result.stored or result.empty)
+        if result.stored or result.empty:
+            self.library_changed.emit()
         if result.ended not in ("", "stopped", "enough"):
             parts = [result.ended]
         else:
@@ -289,17 +286,12 @@ class OcrDialog(QDialog):
         self.lbl_status.setText(" ".join(parts))
 
     def _finished(self) -> None:
-        worker, self._worker = self._worker, None
-        if worker is not None:
-            worker.deleteLater()
+        self._worker = None
         self.progress.hide()
         self._update_controls()
 
     def done(self, code: int) -> None:
-        """Finish the page that's being read before closing."""
-        for worker in (*self._askers, *([self._worker] if self._worker else [])):
-            worker.requestInterruption()
-            worker.wait()
+        self.stop()  # after this page, which can take a while and needs no window
         super().done(code)
 
 

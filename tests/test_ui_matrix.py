@@ -389,6 +389,28 @@ def test_ampersands_show_in_buttons_and_menus(main_window):
     assert not [text for text in texts if " & " in text]
 
 
+@pytest.mark.parametrize("height", [800, 690])
+def test_a_short_screen_still_shows_files_after_a_scan(qapp, qtbot, main_window, height):
+    window = main_window
+    window.resize(1280, height)
+    qtbot.wait(200)
+
+    def files_in_view():
+        return window.virtual_tbl.viewport().visibleRegion().boundingRect().height() // 40
+
+    _scan_done(window)
+    qtbot.wait(200)
+    assert files_in_view() >= 4
+    for _ in ("open the log", "close it again"):
+        window.btn_toggle_log.click()
+        qtbot.wait(50)
+        assert files_in_view() >= 4
+    for page in range(window._content_stack.count()):  # an opened page adds to the least height the window needs
+        window._content_stack.setCurrentIndex(page)
+        qapp.processEvents()
+    assert window.height() == height
+
+
 def test_results_come_into_view_after_a_scan(qapp, qtbot, main_window):
     bar = main_window._organizer_scroll.verticalScrollBar()
     main_window.cmb_op.setCurrentIndex(main_window.OP_FILES)

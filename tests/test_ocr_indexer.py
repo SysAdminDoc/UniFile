@@ -1,4 +1,7 @@
 """The OCR Indexer: pages are drawn by pypdfium2, and what they say is stored in the tag library."""
+import threading
+import time
+
 import pytest
 
 from tests.folder_rules_kit import make_pdf
@@ -130,11 +133,13 @@ def test_run_ocr_on_library(library, scans, dialog, qtbot):
     names = [dialog.cmb_language.itemText(row) for row in range(dialog.cmb_language.count())]
     assert names == ["English, United States (en-US)", "German, Germany (de-DE)"]
     dialog.cmb_language.setCurrentIndex(1)
+    changed = []
+    dialog.library_changed.connect(lambda: changed.append(True))
     dialog.btn_run.click()
     assert not dialog.btn_run.isEnabled() and dialog.btn_stop.isEnabled()
     qtbot.waitUntil(dialog.btn_run.isEnabled, timeout=10000)
     assert dialog.lbl_status.text() == "New text from 3 files. 1 file has no text. 1 file couldn't be read:"
-    assert dialog.txt_problems.toPlainText().startswith("bad.png:") and dialog.changed
+    assert dialog.txt_problems.toPlainText().startswith("bad.png:") and changed
     assert set(scans.languages_used) == {"de-DE"}
     for control in (dialog.cmb_engine, dialog.cmb_language, dialog.spn_most, dialog.txt_problems, dialog.btn_run, dialog.btn_stop):
         assert control.accessibleName() and control.accessibleDescription()
@@ -156,9 +161,36 @@ def test_stop_and_close_end_the_reading(library, scans, dialog, qtbot, how):
         assert dialog.lbl_status.text().startswith("Stopped. New text from ")
     else:
         dialog.reject()
-        assert worker.isFinished()
+        qtbot.waitUntil(worker.isFinished, timeout=10000)
     count = len(scans.read_pages)
     assert count < 20 and len(library.search_entries("field:file_text=page")) == count
+
+
+def test_closing_never_waits_for_a_slow_page(library, scans, dialog, qtbot):
+    pages, go_on = [], threading.Event()
+
+    def before_page():
+        pages.append(1)
+        if len(pages) == 2:
+            go_on.wait(20)
+
+    scans.before_page = before_page
+    for name in ("a.png", "b.png"):
+        library.add_entry(str(scans.make(name, f"Page {name}", folder=scans.folder / "library")))
+    qtbot.waitUntil(dialog.btn_run.isEnabled, timeout=5000)
+    dialog.btn_run.click()
+    worker = dialog._worker
+    qtbot.waitUntil(lambda: len(pages) == 2, timeout=10000)
+    timer = threading.Timer(5, go_on.set)  # the old window waited for this
+    timer.start()
+    begin = time.monotonic()
+    dialog.reject()
+    took = time.monotonic() - begin
+    timer.cancel()
+    assert took < 2
+    with qtbot.waitSignal(dialog.library_changed, timeout=10000):  # the first file's text was stored
+        go_on.set()
+    qtbot.waitUntil(worker.isFinished, timeout=10000)
 
 
 def test_the_dialog_says_why_it_cannot_start(library, scans, qtbot):

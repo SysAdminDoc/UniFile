@@ -56,9 +56,11 @@ def is_inbox_enabled() -> bool:
     return bool(cfg['enabled'] and cfg['path'])
 
 
-def get_inbox_count() -> int:
-    """Count visible files in the configured inbox, including subfolders."""
-    return len(iter_inbox_files())
+def get_inbox_count() -> int | None:
+    """Count visible files in the configured inbox, including subfolders. None means it can't be read right now."""
+    skipped = Skipped()
+    count = len(iter_inbox_files(skipped=skipped))
+    return None if any(item.path == get_inbox_path() for item in skipped.items) else count
 
 
 def iter_inbox_files(*, recursive: bool = True, skipped: Skipped | None = None) -> list[str]:
