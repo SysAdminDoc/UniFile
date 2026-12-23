@@ -292,14 +292,16 @@ class _DupScanWorker(QThread):
         self._cancelled = False
         self.total_scanned = 0
         self.too_small = 0
+        self.unreadable = 0
         self.skipped = Skipped()
-        self.stopped = ""  # why there is no result, when the scan didn't get to the end
+        self.stopped = ""  # why the scan didn't get to the end
 
     def cancel(self):
         self._cancelled = True
 
     def run(self):
         from unifile.duplicates import ProgressiveDuplicateDetector, ScanCancelled
+        result = {}
         try:
             self.progress.emit("Collecting files...")
             min_size = self.opts.get('min_size', 1)
@@ -329,15 +331,18 @@ class _DupScanWorker(QThread):
             def _prog(cur, total):
                 self.stage.emit(cur, total)
 
-            result = det.detect(entries, log_cb=self.progress.emit,
-                                progress_cb=_prog, cancel=lambda: self._cancelled)
-            self.finished.emit(result)
+            result = det.dup_map  # still there when the scan is stopped
+            try:
+                det.detect(entries, log_cb=self.progress.emit,
+                           progress_cb=_prog, cancel=lambda: self._cancelled)
+            finally:
+                self.unreadable = len(det.unreadable)
         except ScanCancelled:
             self.stopped = "The scan was stopped."
-            self.finished.emit({})
         except Exception as e:
             self.stopped = f"The scan failed: {e}"
-            self.finished.emit({})
+            result = {}
+        self.finished.emit(result)
 
 
 @dataclass
@@ -556,6 +561,13 @@ class DuplicatePanel(QWidget):
         self.btn_scan.clicked.connect(self._start_scan)
         scan_row.addWidget(self.btn_scan)
 
+        self.btn_stop = QPushButton("Stop")
+        self.btn_stop.setFixedHeight(34)
+        self.btn_stop.setToolTip("Stop the scan and keep what it has found")
+        self.btn_stop.setVisible(False)
+        self.btn_stop.clicked.connect(self._stop_scan)
+        scan_row.addWidget(self.btn_stop)
+
         self.progress = QProgressBar()
         self.progress.setFixedHeight(18)
         self.progress.setVisible(False)
@@ -567,7 +579,8 @@ class DuplicatePanel(QWidget):
 
         self.lbl_status = QLabel("")
         self.lbl_status.setStyleSheet(f"color: {_t['muted']}; font-size: 11px;")
-        scan_row.addWidget(self.lbl_status)
+        self.lbl_status.setWordWrap(True)
+        scan_row.addWidget(self.lbl_status, 1)
         lay.addLayout(scan_row)
 
         # ── Results tabs (hash/audio vs semantic image matches) ───────────
@@ -683,6 +696,12 @@ class DuplicatePanel(QWidget):
         self._worker.stage.connect(self._on_stage_progress)
         self._worker.finished.connect(self._on_scan_done)
         self._worker.start()
+        self.btn_stop.setEnabled(True)
+        self.btn_stop.setVisible(True)
+
+    def _stop_scan(self):
+        self.btn_stop.setEnabled(False)
+        self._worker.cancel()
 
     def _on_stage_progress(self, cur, total):
         if total > 0:
@@ -693,6 +712,7 @@ class DuplicatePanel(QWidget):
         self._dup_map = dup_map
         self.btn_scan.setText("Scan for Duplicates")
         self.btn_scan.setEnabled(True)
+        self.btn_stop.setVisible(False)
         self.progress.setVisible(False)
         if not dup_map:
             self.lbl_status.setText(self._worker.stopped or self._nothing_found_text())
@@ -712,7 +732,8 @@ class DuplicatePanel(QWidget):
         _populate_duplicate_tree(self.tree, hash_groups)
         _populate_duplicate_tree(self.semantic_tree, semantic_groups)
         self._update_summary()
-        self.lbl_status.setText(f"Scan complete.{self._left_alone_text()}")
+        done = f"{self._worker.stopped} This is what it had found." if self._worker.stopped else "Scan complete."
+        self.lbl_status.setText(f"{done}{self._left_alone_text()}")
         self._set_actions_enabled(True)
         self.cmb_type_filter.blockSignals(True)
         self.cmb_type_filter.setCurrentIndex(0)
@@ -721,7 +742,7 @@ class DuplicatePanel(QWidget):
 
     def _nothing_found_text(self) -> str:
         """Say how many files were looked at and how, so an empty result can be trusted."""
-        scanned = getattr(self._worker, 'total_scanned', 0)
+        scanned = self._worker.total_scanned - self._worker.unreadable
         criteria = ["SHA-256 content hash"]
         if self.chk_perceptual.isChecked():
             criteria.append("perceptual image hash")
@@ -736,7 +757,11 @@ class DuplicatePanel(QWidget):
         parts = [self._worker.skipped.summary()] if self._worker.skipped.counts else []
         if self._worker.too_small:
             parts.append(f"{self._worker.too_small:,} below the minimum size")
-        return f" Left alone: {', '.join(parts)}." if parts else ""
+        text = f" Left alone: {', '.join(parts)}." if parts else ""
+        if unreadable := self._worker.unreadable:
+            text = (f" {unreadable:,} file{'' if unreadable == 1 else 's'} couldn't be read, maybe because another "
+                    f"program has {'it' if unreadable == 1 else 'them'} open.{text}")
+        return text
 
     def _update_summary(self):
         members = [member for group in self._groups.values() for member in group]

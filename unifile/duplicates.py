@@ -176,13 +176,15 @@ def _safe_size(filepath: str) -> int:
         return 0
 
 
-def cluster_semantic_embeddings(embeddings: dict[str, list[float]], threshold: float = 0.92):
+def cluster_semantic_embeddings(embeddings: dict[str, list[float]], threshold: float = 0.92,
+                                keep_going=lambda: None):
     """Cluster image embeddings by cosine similarity.
 
     Embeddings are compared in blocks so a large image collection does not
     allocate one unbounded all-pairs matrix.  Union-find keeps transitive
     matches together: if A matches B and B matches C, all three remain in one
-    review group even when A/C fall just below the threshold.
+    review group even when A/C fall just below the threshold.  *keep_going* is called
+    during the comparison and may raise to end it.
 
     Returns ``[(paths, strongest_similarity), ...]`` for groups containing at
     least two images.
@@ -223,6 +225,7 @@ def cluster_semantic_embeddings(embeddings: dict[str, list[float]], threshold: f
             matrix = matrix / np.clip(norms, 1e-12, None)
             block_size = 256
             for start in range(0, len(paths), block_size):
+                keep_going()
                 end = min(len(paths), start + block_size)
                 scores = matrix[start:end] @ matrix.T
                 for local_index in range(end - start):
@@ -242,6 +245,7 @@ def cluster_semantic_embeddings(embeddings: dict[str, list[float]], threshold: f
             if not norm_left:
                 continue
             for right in range(left + 1, len(values)):
+                keep_going()
                 vector_right = values[right][1]
                 if len(vector_left) != len(vector_right):
                     continue
@@ -267,7 +271,7 @@ def cluster_semantic_embeddings(embeddings: dict[str, list[float]], threshold: f
     ]
 
 
-def physical_files(file_entries: list) -> tuple[list, dict, dict]:
+def physical_files(file_entries: list, keep_going=lambda: None) -> tuple[list, dict, dict]:
     """Reduce *file_entries* to one entry for each file that is really on the disk.
 
     Returns the entries, the other hard-linked names of each, and the size and
@@ -278,6 +282,7 @@ def physical_files(file_entries: list) -> tuple[list, dict, dict]:
     entries, links, stamps = [], {}, {}
     first_path, names = {}, {}
     for path, size in file_entries:
+        keep_going()
         try:
             info = os.stat(path)
         except OSError:
@@ -346,6 +351,7 @@ class ProgressiveDuplicateDetector:
         self.semantic_provider = semantic_provider
         self.semantic_batch_size = max(1, int(semantic_batch_size))
         self.dup_map = {}        # filepath → DupInfo
+        self.unreadable = set()  # files nothing could be read from, so they weren't compared
         self._group_counter = 0
         self._cancel = None
 
@@ -364,28 +370,38 @@ class ProgressiveDuplicateDetector:
             file_entries: list of (filepath_str, file_size) for files only (no folders)
             log_cb:       optional logging callback
             progress_cb:  optional (current, total) progress callback
-            cancel:       optional check. ScanCancelled is raised soon after it returns True
+            cancel:       optional check. ScanCancelled is raised soon after it returns True,
+                          and ``dup_map`` holds what was found until then
 
         Returns:
             dict mapping filepath → DupInfo for ALL duplicates found.
             Files not in the dict are unique.
         """
         self.dup_map.clear()
+        self.unreadable.clear()
         self._group_counter = 0
         self._cancel = cancel
-        in_cloud = {entry[0] for entry in file_entries if is_placeholder_file(entry[0])}
+        in_cloud = set()
+        for path, _size in file_entries:
+            self._keep_going()
+            if is_placeholder_file(path):
+                in_cloud.add(path)
         if in_cloud:
             file_entries = [entry for entry in file_entries if entry[0] not in in_cloud]
             if log_cb:
                 log_cb(f"  [DEDUP] {len(in_cloud)} cloud only, not compared")
-        entries, links, stamps = physical_files(file_entries)
+        entries, links, stamps = physical_files(file_entries, self._keep_going)
         hidden = len(file_entries) - len(entries) - sum(len(names) for names in links.values())
         if log_cb and hidden:
             log_cb(f"  [DEDUP] {hidden} path(s) lead to a file that's already in the list")
-        self._find_duplicates(entries, log_cb, progress_cb)
-        self._add_links(links)
-        for path, info in self.dup_map.items():
-            info.stamp = stamps.get(path)
+        try:
+            self._find_duplicates(entries, log_cb, progress_cb)
+        finally:  # a stopped scan keeps what it found
+            self._add_links(links)
+            for path, info in self.dup_map.items():
+                info.stamp = stamps.get(path)
+        if log_cb and self.unreadable:
+            log_cb(f"  [DEDUP] {len(self.unreadable)} couldn't be read, not compared")
         return self.dup_map
 
     def _add_links(self, links: dict) -> None:
@@ -479,25 +495,8 @@ class ProgressiveDuplicateDetector:
         # ── Stage 4: Full content hash ───────────────────────────────────────
         if log_cb:
             log_cb(f"  [DEDUP] Stage 4: Full SHA-256 ({n_suffix} files)…")
-        full_groups = {}
-        for key, paths in suffix_groups.items():
-            sz = key[0]
-            if sz <= self.PARTIAL_SIZE:
-                # Prefix hash already covered entire file — no need to re-hash
-                full_groups[key] = paths
-                continue
-            bucket = {}
-            for fpath in paths:
-                h = self._hash_full(fpath)
-                if h:
-                    bucket.setdefault(h, []).append(fpath)
-            for fh, group_paths in bucket.items():
-                if len(group_paths) > 1:
-                    full_groups[fh] = group_paths
-
-        # ── Assign groups ────────────────────────────────────────────────────
         total_dup_files = 0
-        for fh, paths in full_groups.items():
+        for paths in self._identical(suffix_groups):
             gid = self._next_group()
             # First file is the "original" (keep), rest are duplicates
             # Sort by mtime descending — newest is "original"
@@ -515,11 +514,24 @@ class ProgressiveDuplicateDetector:
                     total_dup_files += 1
 
         if log_cb:
-            n_groups = len(full_groups)
-            log_cb(f"  [DEDUP] Stage 4: {n_groups} duplicate groups, "
+            log_cb(f"  [DEDUP] Stage 4: {self._group_counter} duplicate groups, "
                    f"{total_dup_files} duplicate files")
 
         self._run_optional_stages(file_entries, log_cb)
+
+    def _identical(self, suffix_groups: dict):
+        """Yield each group that's the same from the first byte to the last, as soon as it's known."""
+        for key, paths in suffix_groups.items():
+            if key[0] <= self.PARTIAL_SIZE:
+                # Prefix hash already covered entire file — no need to re-hash
+                yield paths
+                continue
+            bucket = {}
+            for fpath in paths:
+                h = self._hash_full(fpath)
+                if h:
+                    bucket.setdefault(h, []).append(fpath)
+            yield from (group for group in bucket.values() if len(group) > 1)
 
     def _run_optional_stages(self, file_entries: list, log_cb=None):
         """Run optional visual/audio stages in a stable, non-overwriting order."""
@@ -547,6 +559,8 @@ class ProgressiveDuplicateDetector:
             ph = _compute_phash(fpath)
             if ph:
                 phashes[fpath] = ph
+            else:
+                self._note_unreadable(fpath)
 
         if len(phashes) < 2:
             return
@@ -555,23 +569,20 @@ class ProgressiveDuplicateDetector:
         paths = list(phashes.keys())
         tree = _BKTree(lambda a, b: _hamming_distance(phashes[a], phashes[b]))
         for p in paths:
+            self._keep_going()
             tree.insert(p)
 
-        perceptual_groups = {}   # group of paths that are near-duplicates
         assigned = set()
-
+        n_perceptual = 0
         for p in paths:
             if p in assigned:
                 continue
+            self._keep_going()
             neighbors = tree.query(p, self.phash_threshold)
             group = [item for item, dist in neighbors if item not in assigned or item == p]
-            if len(group) > 1:
-                assigned.update(group)
-                perceptual_groups[p] = group
-
-        # Assign perceptual duplicate groups
-        n_perceptual = 0
-        for anchor, group in perceptual_groups.items():
+            if len(group) < 2:
+                continue
+            assigned.update(group)
             gid = self._next_group()
             # Keep the largest file as original
             try:
@@ -646,7 +657,7 @@ class ProgressiveDuplicateDetector:
             return
 
         size_by_path = dict(images)
-        groups = cluster_semantic_embeddings(embeddings, self.semantic_threshold)
+        groups = cluster_semantic_embeddings(embeddings, self.semantic_threshold, self._keep_going)
         n_semantic = 0
         for members, similarity in groups:
             members = [path for path in members if path not in self.dup_map]
@@ -702,6 +713,8 @@ class ProgressiveDuplicateDetector:
             dur, fp = _audio_fingerprint(fpath)
             if fp and dur > 5:  # skip very short clips
                 fingerprints[fpath] = (dur, fp)
+            elif not fp:
+                self._note_unreadable(fpath)
 
         if len(fingerprints) < 2:
             return
@@ -723,6 +736,7 @@ class ProgressiveDuplicateDetector:
         for bucket_paths in dur_buckets.values():
             for i in range(len(bucket_paths)):
                 for j in range(i + 1, len(bucket_paths)):
+                    self._keep_going()
                     p1, p2 = bucket_paths[i], bucket_paths[j]
                     pair_key = (min(p1, p2), max(p1, p2))
                     if pair_key in compared or p1 in assigned or p2 in assigned:
@@ -755,6 +769,14 @@ class ProgressiveDuplicateDetector:
         if log_cb and n_audio_dups > 0:
             log_cb(f"  [DEDUP] Stage 6: {n_audio_dups} similar audio pairs found")
 
+    def _note_unreadable(self, filepath: str) -> None:
+        """Count a file that gave no hash because it can't be opened, not one that's only damaged."""
+        try:
+            with open(filepath, 'rb') as f:
+                f.read(1)
+        except OSError:
+            self.unreadable.add(filepath)
+
     def _hash_partial(self, filepath: str, offset: int, size: int) -> str:
         """Hash a portion of a file. Returns hex digest or None."""
         self._keep_going()
@@ -770,7 +792,8 @@ class ProgressiveDuplicateDetector:
                     h.update(chunk)
                     remaining -= len(chunk)
             return h.hexdigest()
-        except (PermissionError, OSError):
+        except OSError:
+            self.unreadable.add(filepath)
             return None
 
     def _hash_full(self, filepath: str) -> str:
@@ -785,7 +808,8 @@ class ProgressiveDuplicateDetector:
                         break
                     h.update(chunk)
             return h.hexdigest()
-        except (PermissionError, OSError):
+        except OSError:
+            self.unreadable.add(filepath)
             return None
 
 

@@ -42,7 +42,7 @@ from unifile.classifier import tiered_classify
 from unifile.cloud_storage import is_placeholder_file
 from unifile.config import is_protected
 from unifile.csv_rules import check_csv_rules, preload_csv_rules
-from unifile.duplicates import _PHASH_IMAGE_EXTS, ProgressiveDuplicateDetector
+from unifile.duplicates import _PHASH_IMAGE_EXTS, ProgressiveDuplicateDetector, ScanCancelled
 from unifile.engine import RenameTemplateEngine, RuleEngine, apply_rule_delta
 from unifile.fileops import StepError
 from unifile.files import (
@@ -1409,9 +1409,13 @@ class ScanFilesWorker(QThread):
             if len(file_entries) >= 2:
                 detector = ProgressiveDuplicateDetector(
                     enable_perceptual=True, phash_threshold=4)
-                dup_map = detector.detect(
-                    file_entries, log_cb=self.log.emit,
-                    progress_cb=lambda c, t: self.progress.emit(c, t))
+                try:
+                    dup_map = detector.detect(
+                        file_entries, log_cb=self.log.emit,
+                        progress_cb=lambda c, t: self.progress.emit(c, t),
+                        cancel=lambda: self._cancelled)
+                except ScanCancelled:
+                    pass  # the loop below ends at once and says so
                 self.log.emit(f"  [DEDUP] Complete: {len(dup_map)} files in duplicate groups")
 
         # ── Classify and emit results ────────────────────────────────────────
@@ -2138,9 +2142,13 @@ class ScanFilesLLMWorker(QThread):
             if len(file_entries) >= 2:
                 detector = ProgressiveDuplicateDetector(
                     enable_perceptual=True, phash_threshold=4)
-                dup_map = detector.detect(
-                    file_entries, log_cb=self.log.emit,
-                    progress_cb=lambda c, t: self.progress.emit(c, t))
+                try:
+                    dup_map = detector.detect(
+                        file_entries, log_cb=self.log.emit,
+                        progress_cb=lambda c, t: self.progress.emit(c, t),
+                        cancel=lambda: self._cancelled)
+                except ScanCancelled:
+                    pass  # the loop below ends at once and says so
 
         self.phase.emit("AI Classify", f"LLM classifying {total:,} items…")
 

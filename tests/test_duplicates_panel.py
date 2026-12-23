@@ -1,10 +1,13 @@
 """The duplicate finder: what counts as a copy, and what happens to the ticked ones."""
 import os
+import random
 import subprocess
+import sys
+import time
 
 import pytest
 
-from unifile import cache, fileops
+from unifile import cache, duplicates, fileops, workers
 from unifile.dialogs import duplicates as module
 from unifile.dialogs.duplicates import DuplicatePanel
 from unifile.duplicates import ProgressiveDuplicateDetector, ScanCancelled
@@ -247,12 +250,12 @@ def test_closing_ends_a_scan_in_the_middle_of_a_big_file(home):
 
     def closed():
         checks.append(1)
-        return len(checks) > 6  # two files, first and last part each, then a few blocks of the first one
+        return len(checks) > 10  # two files: listed twice, first and last part each, then blocks of the first one
 
     with pytest.raises(ScanCancelled):
         ProgressiveDuplicateDetector().detect([(str(home / name), 1_000_000) for name in ("a.bin", "b.bin")],
                                               cancel=closed)
-    assert len(checks) == 7
+    assert len(checks) == 11
 
 
 def test_a_scan_that_fails_says_so_instead_of_no_duplicates(qtbot, home, monkeypatch):
@@ -267,3 +270,100 @@ def test_a_scan_that_fails_says_so_instead_of_no_duplicates(qtbot, home, monkeyp
     panel._start_scan()
     qtbot.waitUntil(panel.btn_scan.isEnabled, timeout=5000)
     assert panel.lbl_status.text() == "The scan failed: the drive went away"
+
+
+def test_stop_ends_a_big_picture_comparison_at_once_and_keeps_what_it_found(home, panel, qtbot, monkeypatch):
+    for name in ("a.txt", "b.txt"):
+        (home / name).write_text("the same text")
+    for number in range(2_000):
+        (home / f"{number}.jpg").write_bytes(b"%08d" % number)
+    dice, compared, query = random.Random(1), [], duplicates._BKTree.query
+    monkeypatch.setattr(duplicates, "_compute_phash", lambda _path: f"{dice.getrandbits(64):064b}")
+    monkeypatch.setattr(duplicates._BKTree, "query",
+                        lambda tree, *args: compared.append(1) or query(tree, *args))
+    panel.txt_path.setText(str(home))
+    panel.spn_min.setCurrentIndex(0)
+    assert panel.btn_stop.isHidden()
+    panel._start_scan()
+    assert not panel.btn_stop.isHidden()
+    qtbot.waitUntil(lambda: bool(compared), timeout=60_000)
+    before = time.process_time()
+    panel.btn_stop.click()
+    qtbot.waitUntil(panel.btn_scan.isEnabled, timeout=60_000)
+    assert time.process_time() - before < 1
+    assert len(compared) < 2_000
+    assert panel.lbl_status.text() == "The scan was stopped. This is what it had found."
+    assert sorted(rows(panel)) == ["a.txt", "b.txt"]
+    assert panel.btn_stop.isHidden()
+
+
+def test_a_scan_stopped_before_it_finds_anything_says_so(home, panel, qtbot):
+    (home / "a.txt").write_text("text")
+    panel.txt_path.setText(str(home))
+    panel._start_scan()
+    panel.btn_stop.click()
+    qtbot.waitUntil(panel.btn_scan.isEnabled, timeout=20_000)
+    assert panel.lbl_status.text() == "The scan was stopped."
+
+
+@pytest.mark.parametrize("kind", ["picture", "sound", "meaning"])
+def test_each_comparison_checks_for_a_stop(home, monkeypatch, kind):
+    paths = [home / f"{number}.{'mp3' if kind == 'sound' else 'jpg'}" for number in range(4)]
+    for number, path in enumerate(paths):
+        path.write_bytes(b"x" * (number + 1))
+    prepared = []  # once all four are ready, only comparing them is left
+    monkeypatch.setattr(duplicates, "_compute_phash", lambda path: prepared.append(path) or "01" * 32)
+    monkeypatch.setattr(duplicates, "_find_fpcalc", lambda: "fpcalc")
+    monkeypatch.setattr(duplicates, "_audio_fingerprint", lambda path: prepared.append(path) or (100, [1, 2, 3]))
+
+    class Embedder:
+        def embed_paths(self, batch):
+            prepared.extend(batch)
+            return {path: [1.0, 0.0] for path in batch}
+
+    detector = ProgressiveDuplicateDetector(
+        enable_perceptual=kind == "picture", enable_audio=kind == "sound",
+        enable_semantic=kind == "meaning", semantic_embedder=Embedder())
+    with pytest.raises(ScanCancelled):
+        detector.detect([(str(path), path.stat().st_size) for path in paths], cancel=lambda: len(prepared) == 4)
+    assert detector.dup_map == {}
+
+
+def test_cancelling_the_main_scan_ends_its_search_for_duplicates(home, monkeypatch):
+    for name in ("a.txt", "b.txt"):
+        (home / name).write_text("text")
+    worker = workers.ScanFilesWorker(str(home), "", [], check_hashes=True, include_folders=False)
+    results, log, hashed = [], [], []
+    worker.result_ready.connect(results.append)
+    worker.log.connect(log.append)
+    hash_partial = ProgressiveDuplicateDetector._hash_partial
+
+    def cancel_at_the_first(self, *args, **kwargs):
+        hashed.append(1)
+        worker.cancel()
+        return hash_partial(self, *args, **kwargs)
+
+    monkeypatch.setattr(ProgressiveDuplicateDetector, "_hash_partial", cancel_at_the_first)
+    worker.run()
+    assert (len(hashed), results) == (1, [])
+    assert "  Scan cancelled at 0/2" in log
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows locks a file that's open elsewhere")
+def test_files_another_program_has_locked_are_not_called_compared(home, panel, qtbot):
+    paths = [home / name for name in ("a.txt", "b.txt", "locked.png")]
+    for path in paths:
+        path.write_text("text" * (1 + (path.suffix == ".png")))
+    (home / "damaged.png").write_bytes(b"not a picture")
+    code = ("import ctypes,sys;k=ctypes.windll.kernel32;k.CreateFileW.restype=ctypes.c_void_p;"
+            "print([k.CreateFileW(p,0x80000000,0,None,3,0,None) for p in sys.argv[1:]],flush=True);input()")
+    with subprocess.Popen([sys.executable, "-c", code, *map(str, paths)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as other:
+        other.stdout.readline()
+        scan(panel, qtbot, home)
+        other.communicate(b"\n")
+    assert panel.lbl_status.text().startswith(
+        "No duplicates found among 1 file. 3 files couldn't be read, maybe because another program has them open.")
+    scan(panel, qtbot, home)
+    assert "couldn't be read" not in panel.lbl_status.text()
+    assert sorted(rows(panel)) == ["a.txt", "b.txt"]
