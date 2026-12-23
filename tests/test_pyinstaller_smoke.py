@@ -80,6 +80,9 @@ def frozen_app(tmp_path):
     (app / "_internal" / "cv2" / "cv2.pyd").write_bytes(b"MZ")
     (app / "_internal" / "winrt" / "windows" / "media" / "ocr").mkdir(parents=True)
     (app / "_internal" / "winrt" / "windows" / "media" / "ocr" / "_table.pywinrt").write_bytes(b"table")
+    for name in ("propsys", "shell"):
+        (app / "_internal" / "win32com" / name).mkdir(parents=True)
+        (app / "_internal" / "win32com" / name / f"{name}.pyd").write_bytes(b"MZ")
     (app / "_internal" / "unifile" / "models").mkdir(parents=True)
     for name in ("face_detection_yunet_2026may.onnx", "face_recognition_sface_2021dec_int8bq.onnx"):
         (app / "_internal" / "unifile" / "models" / name).write_bytes(b"model")
@@ -104,6 +107,7 @@ def test_bundle_check_accepts_a_clean_app(frozen_app):
     (lambda app: (app / "_internal/winrt/windows/media/ocr/_table.pywinrt").unlink(), "scans can't be read"),
     (lambda app: (app / "_internal" / "face_recognition_models").mkdir(), "face_recognition_models should not be"),
     (lambda app: next(app.rglob("face_recognition_sface*")).unlink(), "sface_2021dec_int8bq.onnx is missing"),
+    (lambda app: next(app.rglob("propsys.pyd")).unlink(), "propsys.pyd is missing"),
 ])
 def test_bundle_check_refuses(frozen_app, spoil, message):
     module = _load_module(ROOT / "tools" / "smoke_pyinstaller_build.py", "smoke_contents_refuse_test")

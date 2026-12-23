@@ -49,11 +49,6 @@ def _source_arguments(source_token: str, *, show_preview: bool = True) -> str:
     return " ".join(parts)
 
 
-def _ps_string(value: str) -> str:
-    """Return a PowerShell single-quoted string literal."""
-    return "'" + value.replace("'", "''") + "'"
-
-
 def _menu_root() -> str:
     return r"Software\Classes\Directory\shell\UniFile"
 
@@ -121,29 +116,27 @@ def _reg_value_exists(key_path: str, name: str) -> bool:
 # ── Send To shortcut ──────────────────────────────────────────────────────────
 
 def _create_shortcut(link: Path, target: str, arguments: str, description: str) -> bool:
-    """Create a .lnk with arguments through Windows' own scripting object."""
-    import subprocess
-    script = (
-        f'$ws = New-Object -ComObject WScript.Shell; '
-        f'$lnk = $ws.CreateShortcut({_ps_string(str(link))}); '
-        f'$lnk.TargetPath = {_ps_string(target)}; '
-        f'$lnk.Arguments = {_ps_string(arguments)}; '
-        f'$lnk.Description = {_ps_string(description)}; '
-        f'$lnk.Save()'
-    )
-    # PowerShell 7's module path keeps Windows PowerShell from finding its own commands.
-    env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
+    """Create a .lnk with arguments. Paths go to Windows as they are, never through a script."""
     try:
-        subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            timeout=30,
-            env=env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return link.exists()
-    except (OSError, subprocess.SubprocessError):
+        import pythoncom
+        from win32com.shell import shell
+    except ImportError:
         return False
+    pythoncom.CoInitialize()  # every thread that uses COM needs its own
+    shortcut = None
+    try:
+        shortcut = pythoncom.CoCreateInstance(
+            shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+        shortcut.SetPath(target)
+        shortcut.SetArguments(arguments)
+        shortcut.SetDescription(description)
+        shortcut.QueryInterface(pythoncom.IID_IPersistFile).Save(str(link), True)
+        return link.exists()
+    except (pythoncom.com_error, OSError):
+        return False
+    finally:
+        shortcut = None
+        pythoncom.CoUninitialize()
 
 
 def _startup_lnk() -> Path:
@@ -195,7 +188,7 @@ def install_sendto() -> bool:
                 lnk.icon_location = (icon, 0)
         return True
     except ImportError:
-        # winshell not available — create shortcut via PowerShell
+        # winshell isn't installed
         exe, _extra = _exe_and_args()
         return _create_shortcut(_sendto_lnk(), exe, _source_arguments("%1"), "Organize with UniFile")
     except Exception:

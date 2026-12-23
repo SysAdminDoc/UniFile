@@ -26,6 +26,7 @@ LEFTOVERS = (
 )
 FFMPEG_FILE = re.compile(r"ffmpeg|^(avcodec|avformat|avutil|swresample|swscale)\b", re.IGNORECASE)
 NEEDED = ("isbnlib", "puremagic", "pypdfium2", "win32com", "winrt")
+WINDOWS_PARTS = ("propsys.pyd", "shell.pyd")
 FACE_MODELS = ("face_detection_yunet_2026may.onnx", "face_recognition_sface_2021dec_int8bq.onnx")
 
 
@@ -154,6 +155,8 @@ def check_contents(app_dir: Path, modules: set[str]) -> None:
     packages.update(path.name.removesuffix(".libs") for path in (app_dir / "_internal").glob("*"))
     if not (app_dir / "_internal" / "winrt" / "windows" / "media" / "ocr" / "_table.pywinrt").is_file():
         problems.append("the table for Windows text recognition is missing, so scans can't be read")
+    problems += [f"{name} is missing, so file details or shortcuts won't work" for name in WINDOWS_PARTS
+                 if not next((app_dir / "_internal").rglob(name), None)]
     for path in app_dir.rglob("*"):
         if path.suffix.lower() in {".exe", ".dll", ".pyd"}:
             if FFMPEG_FILE.search(path.name):

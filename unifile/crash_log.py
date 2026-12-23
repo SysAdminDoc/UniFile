@@ -9,6 +9,7 @@ from __future__ import annotations
 import faulthandler
 import glob
 import os
+import re
 import sys
 import threading
 import traceback
@@ -19,6 +20,10 @@ from unifile import __version__
 
 MAX_BYTES = 512 * 1024
 _MAX_TRACE_BYTES = 64 * 1024
+# faulthandler also notes errors that Windows raises and handles itself, such as "not implemented" from
+# its picture reader on a damaged photo, or a COM call that is refused. UniFile goes on after those.
+_HANDLED = re.compile(r"Windows fatal exception: code 0x(c0000002|800[17][0-9a-f]{4})\b")
+_ENTRY = re.compile(r"^(?=Windows fatal exception: |Fatal Python error: |Qt stopped UniFile: )", re.MULTILINE)
 
 _folder = ""
 _trace: TextIO | None = None
@@ -145,6 +150,7 @@ def _collect_traces() -> datetime | None:
             os.remove(path)
         except OSError:  # another UniFile window is using it
             continue
+        text = "".join(part for part in _ENTRY.split(text) if not _HANDLED.match(part))
         if text.strip():
             record("Closed by a crash", text, when)
             latest = max(when, latest or when)

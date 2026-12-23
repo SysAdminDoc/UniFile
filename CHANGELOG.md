@@ -51,6 +51,8 @@ All notable changes to UniFile will be documented in this file.
 - The Nexa SDK backend. The package it needs changed and it could no longer load a model. If you had it turned on, UniFile tells you once and uses Ollama.
 
 ### Fixed
+- Reading a file's Windows details (title, author, comments, tags and rating) no longer starts PowerShell. A file with an unusual name could make it run something else, so please update if you sort files from other people. Scans are also faster, since each file used to wait a second or two.
+- Windows ratings show up as 1 to 5 stars.
 - Saving tags or a rating to an `.xmp` file keeps the color label and capture date that Lightroom wrote there. The old category goes away when you pick another one.
 - An `.xmp` file that's damaged is left as it is. Saving tags used to replace it, along with everything another app had put in it.
 - Tags saved after a scan go along when the file is moved. They used to stay behind in the old folder.

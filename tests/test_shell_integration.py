@@ -3,6 +3,8 @@
 import subprocess
 import sys
 
+import pytest
+
 
 def test_source_arguments_quotes_path_token_and_enables_preview(monkeypatch):
     from unifile import shell_integration as si
@@ -13,11 +15,26 @@ def test_source_arguments_quotes_path_token_and_enables_preview(monkeypatch):
     assert si._source_arguments("%V", show_preview=False) == '"C:/repo/run.py" --source "%V"'
 
 
-def test_powershell_string_escapes_embedded_quotes_and_apostrophes():
+# The straight quotes and every curly one that PowerShell reads as a quote.
+QUOTES = "it's \u2018a\u2019 \u201ab\u201b $(1) `n; &"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only")
+def test_shortcut_keeps_names_with_quotes_and_letters_from_every_alphabet(tmp_path, monkeypatch):
+    from unifile import cleanup
     from unifile import shell_integration as si
 
-    assert si._ps_string('--source "%1" --show-preview') == "'--source \"%1\" --show-preview'"
-    assert si._ps_string("C:/User's Apps/UniFile.exe") == "'C:/User''s Apps/UniFile.exe'"
+    def no_program(*_args, **_options):
+        raise AssertionError("a shortcut must not start another program")
+
+    monkeypatch.setattr(subprocess, "Popen", no_program)
+    folder = tmp_path / f"{QUOTES} \u017b\u00f3\u0142\u0107 \u5199\u771f"
+    folder.mkdir()
+    target = folder / "UniFile.exe"
+    target.write_bytes(b"")
+    link = folder / "UniFile.lnk"
+    assert si._create_shortcut(link, str(target), f'--source "{folder}"', "Start UniFile") is True
+    assert cleanup._shortcut_targets(str(link)) == [str(target)]
 
 
 def test_install_context_menu_registers_preview_commands(monkeypatch):

@@ -94,6 +94,30 @@ def test_a_closed_run_without_a_crash_is_not_reported(tmp_path):
     assert not (tmp_path / "crash-1.trace").exists()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only")
+def test_errors_windows_handled_are_not_reported(tmp_path):
+    body = '''
+        from unifile.win_properties import read_shell_properties
+        photo = os.path.join(sys.argv[1], "broken.jpg")
+        with open(photo, "wb") as file:
+            file.write(b"\\xff\\xd8\\xff\\xe1\\xff\\xff" + bytes(40))
+        read_shell_properties(photo)
+        crash_log._trace.flush()
+        print(os.path.getsize(crash_log._trace.name), flush=True)
+        '''
+    process = child(tmp_path, body + "os._exit(0)")  # Windows shuts down
+    noted, _ = process.communicate(timeout=60)
+    assert int(noted) > 0
+    assert crash_log.start(str(tmp_path)) is None
+    assert not (tmp_path / "crash.log").exists()
+    crash_log.stop()
+
+    child(tmp_path, body + "faulthandler._sigsegv()").communicate(timeout=60)
+    assert crash_log.start(str(tmp_path)) is not None
+    log = (tmp_path / "crash.log").read_text(encoding="utf-8")
+    assert "Segmentation fault" in log and "0xc0000002" not in log
+
+
 def test_errors_in_any_thread_are_logged_and_shown_in_the_window_thread(tmp_path, qapp, monkeypatch):
     from PyQt6.QtWidgets import QMessageBox
 
